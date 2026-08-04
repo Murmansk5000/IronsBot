@@ -212,64 +212,11 @@
             object-fit: contain;
         }
 
-        .special-effects {
-            display: grid;
-            gap: 8px;
-        }
-
-        .special-effect {
-            background-color: #2a5a9a;
-            padding: 15px;
-            border-left: 4px solid #ffffff;
-            border-radius: 0 4px 4px 0;
-            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
-            display: flex;
-            align-items: flex-start;
-            gap: 12px;
-        }
-
-.special-effect-icon {
-    width: 32px;
-    height: 32px;
-    flex: 0 0 32px;
-            object-fit: contain;
-        }
-
-        .special-effect-body {
-            min-width: 0;
-            flex: 1;
-        }
-
         .sm-upgrade-title {
             color: #60e0ff;
             font-size: 20px;
             font-weight: bold;
             margin-bottom: 10px;
-        }
-
-        .special-effect-head {
-            display: flex;
-            align-items: baseline;
-            flex-wrap: wrap;
-            gap: 8px;
-        }
-
-        .special-effect-name {
-            font-size: 18px;
-            font-weight: bold;
-        }
-
-        .special-effect-sources {
-            color: #a8c9ed;
-            font-size: 13px;
-        }
-
-        .special-effect-desc {
-            margin-top: 4px;
-            color: #e0f0ff;
-            font-size: 16px;
-            line-height: 1.55;
-            white-space: pre-line;
         }
 
         /* ========== 刻印卡片 ========== */
@@ -568,30 +515,6 @@
                             {% endif %}
                         </div>
                         {% endfor %}
-                    </div>
-                    {% endif %}
-
-                    {% if special_effects %}
-                    <div class="section">
-                        <div class="sec-title">专属效果</div>
-                        <div class="special-effects">
-                            {% for effect in special_effects %}
-                            <div class="special-effect">
-                                {% if effect.icon %}
-                                <img class="special-effect-icon" src="{{ effect.icon }}" />
-                                {% endif %}
-                                <div class="special-effect-body">
-                                <div class="special-effect-head">
-                                    <span class="special-effect-name" style="color: {{ effect.color | default('#f35555') }}">{{ effect.name }}</span>
-                                    <span class="special-effect-sources">{{ effect.sources | join("、") }}</span>
-                                </div>
-                                {% if effect.desc %}
-                                <div class="special-effect-desc">{{ effect.desc }}</div>
-                                {% endif %}
-                                </div>
-                            </div>
-                            {% endfor %}
-                        </div>
                     </div>
                     {% endif %}
 
