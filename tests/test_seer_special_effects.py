@@ -27,6 +27,16 @@ def _create_published_fact_tables(session: Session) -> None:
     session.execute(
         text(
             """
+            CREATE TABLE pet_special_effect (
+                pet_id INTEGER NOT NULL, effect_key TEXT NOT NULL, sort_id INTEGER,
+                name TEXT NOT NULL, description TEXT
+            )
+            """
+        )
+    )
+    session.execute(
+        text(
+            """
             CREATE TABLE pet_soulmark_display (
                 pet_id INTEGER NOT NULL, soulmark_id INTEGER NOT NULL,
                 display_order INTEGER NOT NULL,
@@ -48,7 +58,7 @@ def _create_published_fact_tables(session: Session) -> None:
     )
 
 
-def test_published_soulmark_display_and_icons_need_no_effect_tables() -> None:
+def test_published_soulmark_display_and_icons_do_not_depend_on_effect_rows() -> None:
     engine = create_engine("sqlite://")
     with Session(engine) as session:
         _create_published_fact_tables(session)
@@ -83,6 +93,27 @@ def test_published_soulmark_display_and_icons_need_no_effect_tables() -> None:
     icon = display.soulmark_icon_by_id[BASE_SOULMARK_ID]
     assert (icon.icon_id, icon.png) == (SOULMARK_ICON_ID, b"published-png")
     assert UPGRADED_SOULMARK_ID not in display.soulmark_icon_by_id
+
+
+def test_dedicated_cards_read_distinct_published_identities() -> None:
+    engine = create_engine("sqlite://")
+    with Session(engine) as session:
+        _create_published_fact_tables(session)
+        session.execute(
+            text(
+                """
+                INSERT INTO pet_special_effect VALUES
+                    (51, 'g:5', 5, '<A>', 'Second'),
+                    (51, 'g:4', 4, '<A>', 'First'),
+                    (52, 'g:4', 4, '<A>', 'Other pet')
+                """
+            )
+        )
+        result = load_pet_derived_display_data(session, pet_id=51, soulmark_ids=())
+    assert [(card.effect_key, card.description) for card in result.special_effects] == [
+        ("g:4", "First"),
+        ("g:5", "Second"),
+    ]
 
 
 def test_presentation_formats_plain_mentions_and_unity_soulmark_markup() -> None:

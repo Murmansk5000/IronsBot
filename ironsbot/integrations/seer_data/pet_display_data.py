@@ -11,6 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ironsbot.services.seer.rendering.pet_info_models import (
     PetDerivedDisplayData,
+    PetSpecialEffectView,
     SoulmarkIconAsset,
 )
 
@@ -36,6 +37,27 @@ def load_pet_derived_display_data(
         soulmark_icons=tuple(
             _load_soulmark_icons(session, pet_id, soulmark_ids).items()
         ),
+        special_effects=_load_special_effects(session, pet_id),
+    )
+
+
+def _load_special_effects(
+    session: Session, pet_id: int
+) -> tuple[PetSpecialEffectView, ...]:
+    rows = session.execute(
+        text(
+            """
+            SELECT effect_key, name, description
+            FROM pet_special_effect
+            WHERE pet_id = :pet_id
+            ORDER BY sort_id IS NULL, sort_id, effect_key
+            """
+        ),
+        {"pet_id": pet_id},
+    )
+    return tuple(
+        PetSpecialEffectView(str(key), str(name), description)
+        for key, name, description in rows
     )
 
 

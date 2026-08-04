@@ -518,6 +518,22 @@
                     </div>
                     {% endif %}
 
+                    {% if special_effects %}
+                    <div class="section">
+                        <div class="sec-title">&#19987;&#23646;&#25928;&#26524;</div>
+                        {% for effect in special_effects %}
+                        <div class="mm-item">
+                            <div class="mm-content">
+                                <div class="mm-name">{{ effect.name | e }}</div>
+                                {% if effect.description %}
+                                <div class="mm-desc">{{ effect.description | e }}</div>
+                                {% endif %}
+                            </div>
+                        </div>
+                        {% endfor %}
+                    </div>
+                    {% endif %}
+
                     {% if skill_marks %}
                     <div class="section">
                         <div class="sec-title">刻印</div>

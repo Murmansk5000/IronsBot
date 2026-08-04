@@ -136,11 +136,21 @@ class SoulmarkIconAsset:
 
 
 @dataclass(frozen=True, slots=True)
+class PetSpecialEffectView:
+    """One source-backed glossary reference in the pet profile."""
+
+    effect_key: str
+    name: str
+    description: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class PetDerivedDisplayData:
     """Published facts consumed without renderer-side inference."""
 
     soulmark_display_order: tuple[tuple[int, int], ...]
     soulmark_icons: tuple[tuple[int, SoulmarkIconAsset], ...]
+    special_effects: tuple[PetSpecialEffectView, ...] = ()
 
     @property
     def soulmark_order_by_id(self) -> Mapping[int, int]:

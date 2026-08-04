@@ -112,6 +112,7 @@ def present_pet_info(
         "base_soulmarks": tuple(base_soulmarks),
         "upgraded_soulmarks": tuple(upgraded_soulmarks),
         "pet_partner": partner,
+        "special_effects": snapshot.display.special_effects,
         "skill_marks": tuple(_skill_mintmark_views(snapshot, assets)),
         "fifth_skills": tuple(reversed(fifth_skills)),
         "advanced_skills": tuple(reversed(advanced_skills)),
