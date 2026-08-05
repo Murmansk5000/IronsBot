@@ -1,106 +1,113 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
-from sqlalchemy import text
-from sqlmodel import Session, create_engine
+from types import SimpleNamespace
+from typing import Any, cast
 
-from ironsbot.integrations.seer_data.pet_display_data import (
-    load_pet_derived_display_data,
+from jinja2 import Environment, FileSystemLoader
+
+from ironsbot.services.seer.render_paths import (
+    CUSTOM_PET_INFO_TEMPLATE_PATH,
+    SHARED_TEMPLATE_PATH,
 )
-from ironsbot.services.seer.rendering.analyze_description import (
-    format_analyze_description,
+from ironsbot.services.seer.rendering.custom_pet_info import (
+    _extract_soulmark,
+    _format_analyze_desc,
 )
-from ironsbot.services.seer.rendering.pet_info_models import PetSoulmarkSnapshot
-from ironsbot.services.seer.rendering.pet_info_presentation import (
-    _format_soulmark_description,
-)
-
-EXPECTED_LIUMANGZHEN_HIGHLIGHT_COUNT = 2
-
-SARMON_PET_ID = 3549
-BASE_SOULMARK_ID = 9
-UPGRADED_SOULMARK_ID = 10
-SOULMARK_ICON_ID = 32
+EXPECTED_SOULMARK_COUNT = 2
+REPEATED_EFFECT_COUNT = 2
 
 
-def _create_published_fact_tables(session: Session) -> None:
-    session.execute(
-        text(
-            """
-            CREATE TABLE pet_soulmark_display (
-                pet_id INTEGER NOT NULL, soulmark_id INTEGER NOT NULL,
-                display_order INTEGER NOT NULL,
-                PRIMARY KEY (pet_id, soulmark_id)
-            )
-            """
-        )
+def _template() -> Any:
+    environment = Environment(
+        loader=FileSystemLoader([CUSTOM_PET_INFO_TEMPLATE_PATH, SHARED_TEMPLATE_PATH])
     )
-    session.execute(
-        text(
-            """
-            CREATE TABLE soulmark_icon (
-                pet_id INTEGER NOT NULL, soulmark_id INTEGER NOT NULL,
-                icon_id INTEGER NOT NULL, icon_png BLOB,
-                icon_png_available INTEGER NOT NULL, icon_png_content_type TEXT
-            )
-            """
-        )
-    )
+    return environment.get_template("template.html.j2")
 
 
-def test_published_soulmark_display_and_icons_need_no_effect_tables() -> None:
-    engine = create_engine("sqlite://")
-    with Session(engine) as session:
-        _create_published_fact_tables(session)
-        session.execute(
-            text(
-                """
-                INSERT INTO pet_soulmark_display VALUES (3549, 10, 2), (3549, 9, 1)
-                """
-            )
-        )
-        session.execute(
-            text(
-                """
-                INSERT INTO soulmark_icon VALUES
-                (3549, 9, 32, :png, 1, 'image/png'),
-                (3549, 10, 33, NULL, 0, 'image/png')
-                """
-            ),
-            {"png": b"published-png"},
-        )
-        session.commit()
-        display = load_pet_derived_display_data(
-            session,
-            pet_id=SARMON_PET_ID,
-            soulmark_ids=(BASE_SOULMARK_ID, UPGRADED_SOULMARK_ID),
-        )
-
-    assert display.soulmark_order_by_id == {
-        BASE_SOULMARK_ID: 1,
-        UPGRADED_SOULMARK_ID: 2,
+def _template_context(**overrides: Any) -> dict[str, Any]:
+    context: dict[str, Any] = {
+        "pet_name": "test-pet",
+        "pet_id": 1,
+        "pet_gender_id": 0,
+        "pet_gender_icon": "gender.png",
+        "pet_type_id": 1,
+        "pet_type_name": "test-type",
+        "pet_head_img": "head.png",
+        "pet_body_img": "body.png",
+        "type_icons": {1: "type.png", "prop": "prop.png"},
+        "pet_introduction": "",
+        "stats": {
+            "atk": 1,
+            "def_": 1,
+            "sp_atk": 1,
+            "sp_def": 1,
+            "spd": 1,
+            "hp": 1,
+            "total": 6,
+        },
+        "advance_stats": None,
+        "base_soulmarks": [],
+        "upgraded_soulmarks": [],
+        "pet_partner": None,
+        "skill_marks": [],
+        "fifth_skills": [],
+        "advanced_skills": [],
+        "special_skills": [],
+        "level_skills": [],
     }
-    icon = display.soulmark_icon_by_id[BASE_SOULMARK_ID]
-    assert (icon.icon_id, icon.png) == (SOULMARK_ICON_ID, b"published-png")
-    assert UPGRADED_SOULMARK_ID not in display.soulmark_icon_by_id
+    context.update(overrides)
+    return context
 
 
-def test_presentation_formats_plain_mentions_and_unity_soulmark_markup() -> None:
-    rendered = format_analyze_description(
+def _soulmark(description: str, *, intensified: bool) -> dict[str, Any]:
+    return {
+        "id": 1,
+        "desc": description,
+        "intensified": intensified,
+        "intensified_to_id": None,
+        "is_adv": False,
+        "pve_effective": None,
+        "tags": [],
+        "icon_id": None,
+        "icon_asset_url": None,
+        "icon": None,
+    }
+
+
+def test_plain_effect_mentions_are_highlighted_every_time() -> None:
+    rendered = _format_analyze_desc(
         "六芒阵与八方圻，六芒阵再次出现",
         {"六芒阵": "#f35555", "八方圻": "#f35555"},
     )
-    assert (
-        rendered.count('style="color:#f35555">六芒阵</b>')
-        == EXPECTED_LIUMANGZHEN_HIGHLIGHT_COUNT
-    )
+
+    assert rendered.count('style="color:#f35555">六芒阵</b>') == REPEATED_EFFECT_COUNT
     assert rendered.count('style="color:#f35555">八方圻</b>') == 1
 
-    soulmark = PetSoulmarkSnapshot(
-        id=2,
+
+def test_soulmark_does_not_repeat_glossary_descriptions() -> None:
+    soulmark = SimpleNamespace(
+        id=1,
+        analyze_desc="[color=#f35555]direct-effect[/color]",
+        desc="direct-effect",
+        intensified=False,
+        intensified_to_id=None,
+        is_adv=False,
+        pve_effective=False,
+        tag=[],
+    )
+
+    rendered = _extract_soulmark([cast("Any", soulmark)])
+
+    assert "glossaries" not in rendered[0]
+
+
+def test_soulmark_formatting_description_keeps_official_yellow() -> None:
+    soulmark = SimpleNamespace(
+        id=1,
+        analyze_desc="",
         desc="plain description",
-        analyze_desc=None,
-        formatting_adjustment=(
+        desc_formatting_adjustment=(
             "<indent=0><sprite=0><indent=16>获得"
             "<color=#FFF779>不破诛罚</color>\r\n"
             "<indent=16><sprite=3><indent=32>并"
@@ -110,11 +117,70 @@ def test_presentation_formats_plain_mentions_and_unity_soulmark_markup() -> None
         intensified_to_id=None,
         is_adv=False,
         pve_effective=False,
-        tags=(),
+        tag=[],
     )
-    description = _format_soulmark_description(soulmark, {})
 
-    assert 'style="color:#FFF779">不破诛罚</b>' in description
-    assert 'style="color:#64F9FA">恢复</b>' in description
-    assert "<indent=" not in description
-    assert "<sprite=" not in description
+    rendered = _extract_soulmark([cast("Any", soulmark)])
+
+    assert 'style="color:#FFF779">不破诛罚</b>' in rendered[0]["desc"]
+    assert 'style="color:#64F9FA">恢复</b>' in rendered[0]["desc"]
+    assert "<indent=" not in rendered[0]["desc"]
+    assert "<sprite=" not in rendered[0]["desc"]
+    assert "<b>" not in rendered[0]["desc"]
+
+
+def test_soulmark_prefers_analyze_description_over_long_formatting() -> None:
+    soulmark = SimpleNamespace(
+        id=1,
+        analyze_desc="[color=#f35555]短版机制[/color]",
+        desc="plain description",
+        desc_formatting_adjustment=(
+            "<indent=0><sprite=0><indent=16><color=#FFF779>很长的U端机制</color>"
+        ),
+        intensified=False,
+        intensified_to_id=None,
+        is_adv=False,
+        pve_effective=False,
+        tag=[],
+    )
+
+    rendered = _extract_soulmark([cast("Any", soulmark)])
+
+    assert "短版机制" in rendered[0]["desc"]
+    assert "很长的U端机制" not in rendered[0]["desc"]
+
+
+def test_partner_upgrade_template_places_partner_header_once() -> None:
+    html = _template().render(
+        **_template_context(
+            base_soulmarks=[_soulmark("base", intensified=False)],
+            upgraded_soulmarks=[_soulmark("upgraded", intensified=True)],
+            pet_partner={
+                "name": "partner-upgrade",
+                "cost_item": {
+                    "id": 1,
+                    "name": "contract-item",
+                    "quantity": 8,
+                    "icon": None,
+                    "prices": [],
+                },
+                "skill": {
+                    "id": 2,
+                    "name": "partner-skill",
+                    "activation_item": {
+                        "id": 3,
+                        "name": "skill-item",
+                        "quantity": 1,
+                        "icon": None,
+                        "prices": [],
+                    },
+                },
+            },
+        )
+    )
+
+    assert html.count('class="sm-item"') == EXPECTED_SOULMARK_COUNT
+    assert html.count('class="sm-upgrade-title"') == 1
+    assert html.index("base") < html.index("partner-upgrade") < html.index("upgraded")
+    assert "contract-item" in html
+    assert "skill-item" in html
