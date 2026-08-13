@@ -6,11 +6,13 @@ from datetime import date, datetime
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from ironsbot.core.time import TZ_CN
+from ironsbot.services.seer.external_references import SeerInfoReference
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from ironsbot.core.platform import ActorRef
+    from ironsbot.services.seer.external_references import SeerInfoReferences
     from ironsbot.services.seer.player_binding import PlayerBindingStore
 
 PlayerQueryQuotaScope = Literal["bound_default", "other_target_action", "unbound"]
@@ -74,7 +76,7 @@ class PlayerQueryQuotaDecision:
 class PlayerQueryQuotaService:
     """Apply persistent daily budgets only after a live lookup succeeds."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - explicit quota dependencies
         self,
         config: PlayerQueryLimitsConfig,
         bindings: PlayerBindingStore,
@@ -82,12 +84,14 @@ class PlayerQueryQuotaService:
         store: PlayerQueryLimitStore,
         *,
         now: Callable[[], datetime] | None = None,
+        external_references: SeerInfoReferences | None = None,
     ) -> None:
         self._config = config
         self._bindings = bindings
         self._features = features
         self._store = store
         self._now = now or _now_cn
+        self._external_references = external_references
 
     def check(
         self,
@@ -121,13 +125,10 @@ class PlayerQueryQuotaService:
             return PlayerQueryQuotaDecision(allowed=True)
         return PlayerQueryQuotaDecision(
             allowed=False,
-            message=_quota_exhausted_message(
+            message=self._exhausted_message(
                 scope=scope,
                 player_id=player_id,
                 limit=usage.limit,
-                bound_default_daily_limit=(
-                    self._config.bound_default_daily_limit
-                ),
             ),
         )
 
@@ -163,15 +164,25 @@ class PlayerQueryQuotaService:
             return PlayerQueryQuotaDecision(allowed=True)
         return PlayerQueryQuotaDecision(
             allowed=False,
-            message=_quota_exhausted_message(
+            message=self._exhausted_message(
                 scope=scope,
                 player_id=player_id,
                 limit=usage.limit,
-                bound_default_daily_limit=(
-                    self._config.bound_default_daily_limit
-                ),
             ),
         )
+
+    def _exhausted_message(
+        self, *, scope: PlayerQueryQuotaScope, player_id: int, limit: int
+    ) -> str:
+        message = _quota_exhausted_message(
+            scope=scope,
+            player_id=player_id,
+            limit=limit,
+            bound_default_daily_limit=self._config.bound_default_daily_limit,
+        )
+        if self._external_references is None:
+            return message
+        return self._external_references.append(message, SeerInfoReference.PLAYER_QUERY)
 
     def _quota_key(
         self,

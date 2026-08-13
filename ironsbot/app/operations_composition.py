@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
+from ironsbot.services.seer.external_references import SeerInfoReferences
 from ironsbot.integrations.db_sync.runner import DatabaseSync
 from ironsbot.integrations.docker.client import DockerClient
 from ironsbot.integrations.headless_seer.client import ClientManager
@@ -95,6 +96,7 @@ def build_operations_components(  # noqa: PLR0913 - application composition boun
             headless,
             HttpServerNoticeSource(http_clients.origin),
             dedicated_sessions=headless_sessions,
+            external_references=SeerInfoReferences(settings.seer.external_references),
         ),
         docker_update=DockerUpdateService(
             settings.operations.docker_update,

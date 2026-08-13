@@ -51,6 +51,7 @@ from ironsbot.services.seer.battle_effect import BattleEffectQueryService
 from ironsbot.services.seer.countermark_stat_rank import CountermarkStatRankService
 from ironsbot.services.seer.data_queries import SeerDataQueryService
 from ironsbot.services.seer.equipment import EquipmentQueryService
+from ironsbot.services.seer.external_references import SeerInfoReferences
 from ironsbot.services.seer.local_rank import LocalRankService
 from ironsbot.services.seer.lucky_skin_window import LuckySkinWindowService
 from ironsbot.services.seer.lucky_skin_window_delivery import (
@@ -195,11 +196,13 @@ def build_seer_components(  # noqa: PLR0913 - composition boundary
         settings.seer.render,
         seer_database,
     )
+    external_references = SeerInfoReferences(settings.seer.external_references)
     player_query_quotas = PlayerQueryQuotaService(
         settings.seer.player.query_limits,
         player_bindings,
         features,
         SqlitePlayerQueryLimitStore(settings.paths.qq_state),
+        external_references=external_references,
     )
     player_requests = PlayerRequestProtectionService(
         settings.seer.player.request_protection,
@@ -278,6 +281,7 @@ def build_seer_components(  # noqa: PLR0913 - composition boundary
         ),
         player_query_quotas,
         player_requests,
+        external_references=external_references,
     )
     rank_admin = RankAdminService(
         RankAdminPolicy(
@@ -312,6 +316,7 @@ def build_seer_components(  # noqa: PLR0913 - composition boundary
                 headless,
                 seer_database.error_message,
                 team_resource,
+                external_references=external_references,
             ),
             EquipmentQueryService(seer_database, images),
             TypeQueryService(
@@ -374,6 +379,7 @@ def build_seer_components(  # noqa: PLR0913 - composition boundary
                 autocard,
                 render_coordinator.render,
             ),
+            external_references,
         ),
         lucky_skin_window=lucky_skin_window,
         team_resource=team_resource,

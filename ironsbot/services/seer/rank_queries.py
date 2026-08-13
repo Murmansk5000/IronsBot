@@ -6,6 +6,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeVar
 
+from ironsbot.services.seer.external_references import SeerInfoReferences, peak_rank_reference
 from ironsbot.core.semantic_requests import (
     ActionDefinition,
     SemanticRequest,
@@ -94,6 +95,8 @@ class RankQueryService:
         policy: RankQueryPolicy,
         quotas: PlayerQueryQuotaService | None = None,
         requests: PlayerRequestProtectionService | None = None,
+        *,
+        external_references: SeerInfoReferences | None = None,
     ) -> None:
         self._rank = rank
         self._local_rank = local_rank
@@ -102,6 +105,17 @@ class RankQueryService:
         self._policy = policy
         self._quotas = quotas
         self._requests = requests
+        self._external_references = external_references
+
+    def _with_peak_reference(self, message: str, rank_key: str) -> str:
+        mode = {"竞技段位": 1, "狂野段位": 2, "专家段位": 3, "大师段位": 4}.get(rank_key)
+        if self._external_references is None or mode is None:
+            return message
+        try:
+            reference = peak_rank_reference(peak_type=mode, category="player")
+        except (KeyError, ValueError):
+            return message
+        return self._external_references.append(message, reference)
 
     def default_limit(self, conversation: ConversationRef | None) -> int:
         return self._display.limit_for_conversation(conversation)
@@ -212,7 +226,7 @@ class RankQueryService:
             and not result.lookup.cost.lightweight_confirmed
         ):
             self._record_successful_player_quota(command, actor)
-        return result.message
+        return self._with_peak_reference(result.message, command.rank_key) if result.lookup.failure is None else result.message
 
     async def _fetch_player_message(
         self,
@@ -280,13 +294,13 @@ class RankQueryService:
                 start_rank=command.start_rank,
                 count=command.limit,
             )
-        return format_global_rank_message(
+        return self._with_peak_reference(format_global_rank_message(
             spec,
             result.items,
             timestamp=timestamp_text(result.fetched_at),
             start_rank=command.start_rank,
             requested_count=command.limit,
-        )
+        ), command.rank_key)
 
     async def _score_message(
         self,
@@ -329,14 +343,14 @@ class RankQueryService:
             result.searched_limit,
             result.truncated,
         )
-        return format_global_rank_score_message(
+        return self._with_peak_reference(format_global_rank_score_message(
             spec,
             result,
             timestamp=(
                 timestamp_text(result.fetched_at) if result.fetched_at else None
             ),
             display_limit=display_limit,
-        )
+        ), command.rank_key)
 
     async def _player_message(
         self,
