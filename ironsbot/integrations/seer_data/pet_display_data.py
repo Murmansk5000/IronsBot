@@ -4,12 +4,11 @@
 from __future__ import annotations
 
 import json
-import logging
 from typing import TYPE_CHECKING
 
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
 
+from ironsbot.core.value_coercion import require_bool_flag
 from ironsbot.services.seer.pet_info_views import (
     PetDerivedDisplayData,
     PetSoulmarkDisplayAddition,
@@ -20,9 +19,6 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from sqlalchemy.orm import Session
-
-logger = logging.getLogger(__name__)
-
 
 def load_pet_derived_display_data(
     session: Session,
@@ -49,23 +45,19 @@ def _load_soulmark_display_data(
     session: Session,
     pet_id: int,
 ) -> tuple[dict[int, int], dict[int, str]]:
-    try:
-        rows = tuple(
-            session.execute(
-                text(
-                    """
-                    SELECT soulmark_id, display_order, display_kind
-                    FROM pet_soulmark_display
-                    WHERE pet_id = :pet_id
-                    ORDER BY display_order, soulmark_id
-                    """
-                ),
-                {"pet_id": pet_id},
-            )
+    rows = tuple(
+        session.execute(
+            text(
+                """
+                SELECT soulmark_id, display_order, display_kind
+                FROM pet_soulmark_display
+                WHERE pet_id = :pet_id
+                ORDER BY display_order, soulmark_id
+                """
+            ),
+            {"pet_id": pet_id},
         )
-    except SQLAlchemyError:
-        logger.debug("pet soulmark display facts are unavailable", exc_info=True)
-        return {}, {}
+    )
     return (
         {int(row[0]): int(row[1]) for row in rows},
         {int(row[0]): str(row[2]) for row in rows},
@@ -87,24 +79,20 @@ def _load_soulmark_icons(
     params.update(
         {f"soulmark_{index}": soulmark_id for index, soulmark_id in enumerate(ids)}
     )
-    try:
-        rows = session.execute(
-            text(
-                f"""
-                SELECT soulmark_id, icon_id, icon_png, icon_png_content_type
-                FROM soulmark_icon
-                WHERE pet_id = :pet_id
-                  AND soulmark_id IN ({placeholders})
-                  AND icon_png_available = 1
-                  AND icon_png IS NOT NULL
-                ORDER BY soulmark_id, icon_id
-                """
-            ),
-            params,
-        ).mappings()
-    except SQLAlchemyError:
-        logger.debug("pre-rendered soulmark icon facts are unavailable", exc_info=True)
-        return {}
+    rows = session.execute(
+        text(
+            f"""
+            SELECT soulmark_id, icon_id, icon_png, icon_png_content_type
+            FROM soulmark_icon
+            WHERE pet_id = :pet_id
+              AND soulmark_id IN ({placeholders})
+              AND icon_png_available = 1
+              AND icon_png IS NOT NULL
+            ORDER BY soulmark_id, icon_id
+            """
+        ),
+        params,
+    ).mappings()
 
     result: dict[int, SoulmarkIconAsset] = {}
     for row in rows:
@@ -123,23 +111,19 @@ def _load_soulmark_display_additions(
     pet_id: int,
 ) -> tuple[PetSoulmarkDisplayAddition, ...]:
     """Load explicit build-time corrections without renderer-side pet branches."""
-    try:
-        rows = session.execute(
-            text(
-                """
-                SELECT display_id, description, analyze_description,
-                       formatting_adjustment, intensified, intensified_to_id,
-                       is_adv, pve_effective, tags_json
-                FROM pet_soulmark_display_addition
-                WHERE pet_id = :pet_id
-                ORDER BY display_order, display_id
-                """
-            ),
-            {"pet_id": pet_id},
-        ).mappings()
-    except SQLAlchemyError:
-        logger.debug("soulmark display additions are unavailable", exc_info=True)
-        return ()
+    rows = session.execute(
+        text(
+            """
+            SELECT display_id, description, analyze_description,
+                   formatting_adjustment, intensified, intensified_to_id,
+                   is_adv, pve_effective, tags_json
+            FROM pet_soulmark_display_addition
+            WHERE pet_id = :pet_id
+            ORDER BY display_order, display_id
+            """
+        ),
+        {"pet_id": pet_id},
+    ).mappings()
     return tuple(
         PetSoulmarkDisplayAddition(
             id=int(row["display_id"]),
@@ -154,15 +138,22 @@ def _load_soulmark_display_additions(
                 if row["formatting_adjustment"] is not None
                 else None
             ),
-            intensified=bool(row["intensified"]),
+            intensified=require_bool_flag(
+                row["intensified"], field="pet_soulmark_display_addition.intensified"
+            ),
             intensified_to_id=(
                 int(row["intensified_to_id"])
                 if row["intensified_to_id"] is not None
                 else None
             ),
-            is_adv=bool(row["is_adv"]),
+            is_adv=require_bool_flag(
+                row["is_adv"], field="pet_soulmark_display_addition.is_adv"
+            ),
             pve_effective=(
-                bool(row["pve_effective"])
+                require_bool_flag(
+                    row["pve_effective"],
+                    field="pet_soulmark_display_addition.pve_effective",
+                )
                 if row["pve_effective"] is not None
                 else None
             ),
@@ -173,8 +164,9 @@ def _load_soulmark_display_additions(
 
 
 def _tags_from_json(value: object) -> tuple[str, ...]:
-    try:
-        parsed = json.loads(str(value))
-    except (TypeError, ValueError):
-        return ()
-    return tuple(str(tag) for tag in parsed) if isinstance(parsed, list) else ()
+    parsed = json.loads(str(value))
+    if not isinstance(parsed, list) or not all(
+        isinstance(tag, str) for tag in parsed
+    ):
+        raise TypeError("pet_soulmark_display_addition.tags_json")
+    return tuple(parsed)
