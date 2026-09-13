@@ -3,16 +3,20 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal
 
 from nonebot.adapters import Event  # noqa: TC002 - NoneBot resolves it at runtime
 from nonebot.matcher import Matcher  # noqa: TC002 - NoneBot resolves it at runtime
-from nonebot_plugin_saa import Image, MessageFactory
 
 from ironsbot.services.seer.peak import parse_peak_type
+from ironsbot.core.outbound import TextPart
 from ironsbot.services.seer.external_references import SeerInfoReference, SeerInfoReferences, peak_rank_reference
 from ironsbot.integrations.onebot.matchers import CommandPolicy, bind_async
+from ironsbot.integrations.onebot.message_rendering import (
+    render_onebot_outbound_message,
+)
 from ironsbot.integrations.onebot.rules import explicit_command
 from ironsbot.services.seer.data import DataUnavailableError
 from ironsbot.services.seer.errors import DATABASE_UNAVAILABLE_MESSAGE
@@ -45,17 +49,7 @@ async def _finish_result(
     *,
     url: str,
 ) -> None:
-    if result.message:
-        await matcher.finish(result.message)
-        return
-    if result.text:
-        await matcher.finish(f"{result.text}\n\n相关查询：{url}" if url else result.text)
-        return
-    if result.image is not None:
-        message = MessageFactory(Image(result.image))
-        if url:
-            message += f"\n相关查询：{url}"
-        await message.finish(at_sender=False)
+    await matcher.finish(render_onebot_outbound_message(result.to_outbound()))
 
 
 async def _handle_pool(
