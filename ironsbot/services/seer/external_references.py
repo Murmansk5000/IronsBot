@@ -73,7 +73,7 @@ _CONFIG_FIELDS: dict[SeerInfoReference, str] = {
     SeerInfoReference.WEEKLY_PREVIEW: "weekly_preview",
     SeerInfoReference.BILIBILI_HISTORY: "bilibili_history",
     SeerInfoReference.PEAK_POOL: "peak_pool",
-    SeerInfoReference.PEAK_MASTER_POOL: "peak_pool",
+    SeerInfoReference.PEAK_MASTER_POOL: "peak_master_pool",
     SeerInfoReference.PEAK_VOTE: "peak_vote",
     **dict.fromkeys(
         (
