@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
     from sqlalchemy.orm import Session
 
+
 def load_pet_derived_display_data(
     session: Session,
     *,
@@ -165,8 +166,6 @@ def _load_soulmark_display_additions(
 
 def _tags_from_json(value: object) -> tuple[str, ...]:
     parsed = json.loads(str(value))
-    if not isinstance(parsed, list) or not all(
-        isinstance(tag, str) for tag in parsed
-    ):
+    if not isinstance(parsed, list) or not all(isinstance(tag, str) for tag in parsed):
         raise TypeError("pet_soulmark_display_addition.tags_json")
     return tuple(parsed)
