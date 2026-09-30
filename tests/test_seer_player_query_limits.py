@@ -5,13 +5,16 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
-from ironsbot.config.models.seer import SeerConfig
+import pytest
+
+from ironsbot.config.models.seer import ExternalReferencesConfig, SeerConfig
 from ironsbot.core.platform import ActorRef, Platform
 from ironsbot.core.time import TZ_CN, now
 from ironsbot.integrations.storage.player_bindings import SqlitePlayerBindingStore
 from ironsbot.integrations.storage.player_query_limits import (
     SqlitePlayerQueryLimitStore,
 )
+from ironsbot.services.seer.external_references import SeerInfoReferences
 from ironsbot.services.seer.player_query_limits import PlayerQueryQuotaService
 from ironsbot.services.seer.player_service import (
     PendingPlayerQuery,
@@ -22,6 +25,7 @@ from ironsbot.services.seer.player_service_models import PlayerBaseSnapshot
 from ironsbot.services.seer.player_shortcut_contracts import PlayerShortcutCommand
 from ironsbot.services.seer.query_result import QueryReply
 from ironsbot.services.seer.rank_models import RankLookupCost, RankLookupResult
+from tests.helpers.outbound_text import render_outbound_text
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -100,7 +104,37 @@ def test_unbound_daily_quota_is_recorded_only_when_consumed(tmp_path: Path) -> N
     assert "额度已用完（1 次）" in denied.message
     assert "仍可查看已有缓存" in denied.message
     assert "可从 1 次提升至 10 次" in denied.message
-    assert "首次成功查询时可按提示设为默认米米号" in denied.message
+    assert "成功查询时可按提示设为默认米米号" in denied.message
+
+
+@pytest.mark.parametrize("platform", [Platform.ONEBOT, Platform.QQ_OFFICIAL])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_quota_reference_on_check_and_consume(
+    tmp_path: Path, platform: Platform, *, enabled: bool
+) -> None:
+    actor = ActorRef(platform, "10001", account_id="test-app")
+    quota = PlayerQueryQuotaService(
+        cast("Any", _config()),
+        SqlitePlayerBindingStore(tmp_path / "bindings.sqlite"),
+        _Features(),
+        SqlitePlayerQueryLimitStore(tmp_path / "limits.sqlite"),
+        now=lambda: NOW,
+        external_references=SeerInfoReferences(
+            ExternalReferencesConfig(player_query=enabled)
+        ),
+    )
+    assert quota.consume(
+        actor=actor, player_id=DEFAULT_PLAYER_ID, action_key="player"
+    ).allowed
+    for evaluate in (quota.check, quota.consume):
+        decision = evaluate(
+            actor=actor, player_id=DEFAULT_PLAYER_ID, action_key="player"
+        )
+        assert not decision.allowed
+        assert render_outbound_text(platform, decision.message) == decision.message
+        assert (
+            "相关查询：https://seerinfo.yuyuqaq.cn/query" in decision.message
+        ) is enabled
 
 
 def test_unbound_quota_omits_upgrade_hint_when_binding_does_not_increase_limit(
@@ -131,7 +165,7 @@ def test_unbound_quota_omits_upgrade_hint_when_binding_does_not_increase_limit(
     )
 
     assert not denied.allowed
-    assert "首次成功查询时可按提示设为默认米米号" not in denied.message
+    assert "成功查询时可按提示设为默认米米号" not in denied.message
 
 
 def test_bound_default_budget_is_shared_by_player_actions(tmp_path: Path) -> None:
