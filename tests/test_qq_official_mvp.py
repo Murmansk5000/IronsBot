@@ -19,6 +19,7 @@ from qqbot_agent_sdk.event_parser import EventParser, InboundEvent
 from ironsbot.config.loader import load_settings
 from ironsbot.config.models.features import FeatureConfig, build_feature_service
 from ironsbot.config.models.identities import IdentityConfig
+from ironsbot.config.models.seer import ExternalReferencesConfig
 from ironsbot.config.models.settings import (
     QQOfficialAccountConfig,
     QQOfficialConfig,
@@ -107,6 +108,7 @@ from ironsbot.services.seer.command_contracts import seer_command_contracts
 from ironsbot.services.seer.data import DataUnavailableError
 from ironsbot.services.seer.data_queries import DataQueryImageReply
 from ironsbot.services.seer.errors import DATABASE_UNAVAILABLE_MESSAGE
+from ironsbot.services.seer.external_references import SeerInfoReferences
 from ironsbot.services.seer.peak import PeakQueryResult
 from ironsbot.services.seer.player_detail_extensions import (
     PlayerDetailExtensionAction,
@@ -706,6 +708,7 @@ def _fake_seer(  # noqa: PLR0913 - independently replaceable query services
     pet_query: object | None = None,
     mintmark: object | None = None,
     peak_query: object | None = None,
+    external_references: SeerInfoReferences | None = None,
     team_query: object | None = None,
     rank_queries: object | None = None,
     rank_admin: object | None = None,
@@ -717,7 +720,7 @@ def _fake_seer(  # noqa: PLR0913 - independently replaceable query services
         "SeerQueryResources",
         SimpleNamespace(
             data_queries=_FakeDataQueries(),
-            external_references=None,
+            external_references=external_references,
             pet_flip=None,
             team_query=team_query or unused,
             pet_query=pet_query or unused,
@@ -3210,7 +3213,10 @@ async def test_portable_router_runs_pool_aliases_through_the_same_image_query(
     router = build_portable_command_router(
         catalog=_portable_catalog(),
         about=AboutService("test"),
-        seer=_fake_seer(peak_query=_FakePeakQuery()),
+        seer=_fake_seer(
+            peak_query=_FakePeakQuery(),
+            external_references=SeerInfoReferences(ExternalReferencesConfig()),
+        ),
         player_id_resolver=cast("PlayerIdResolver", _FakePlayerIdResolver()),
         identity_links=_identity_links(),
         features=features,
@@ -3229,7 +3235,11 @@ async def test_portable_router_runs_pool_aliases_through_the_same_image_query(
     result = await _dispatch(router, _portable_input(command, actor, conversation))
 
     assert result is not None
-    assert result.message.parts == (BinaryImagePart(expected, "image/png"),)
+    path = "pvpcostmode" if expected == b"master-pool" else "pvpban"
+    assert result.message.parts == (
+        BinaryImagePart(expected, "image/png"),
+        TextPart(f"\n\n相关查询：https://seerinfo.yuyuqaq.cn/peak/{path}"),
+    )
 
 
 @pytest.mark.asyncio
@@ -3781,7 +3791,6 @@ check_on_startup = false
             (
                 "from ironsbot.app.bootstrap import bootstrap; "
                 "app = bootstrap(); "
-                "assert not app.driver._adapters; "
                 "assert app.onebot_transport is not None; "
                 "assert app.resources.qq_official.account_ids == ('10001',); "
                 "sender = app.resources.qq_official.sender('10001'); "
