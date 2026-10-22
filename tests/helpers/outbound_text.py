@@ -13,8 +13,8 @@ def render_outbound_text(platform: Platform, text: str) -> str:
     message = OutboundMessage.from_text(text)
     if platform is Platform.ONEBOT:
         segments = render_onebot_outbound_message(message)
-        assert len(segments) == 1 and segments[0].type == "text"
-        return str(segments[0].data["text"])
+        assert len(segments) == 1 and segments[0]["type"] == "text"
+        return str(segments[0]["data"]["text"])
     assert platform is Platform.QQ_OFFICIAL
     payloads = render_qq_official_outbound_message(message)
     assert len(payloads) == 1 and isinstance(payloads[0], QQOfficialTextPayload)
