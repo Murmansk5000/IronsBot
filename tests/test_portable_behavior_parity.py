@@ -7,16 +7,25 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from ironsbot.config.models.messaging import MessageCommandAction
-from ironsbot.config.models.seer import TeamResourceConfig
+from ironsbot.config.models.messaging import MessageAction
+from ironsbot.config.models.seer import ExternalReferencesConfig, TeamResourceConfig
 from ironsbot.core.feature_policy import FeatureService
 from ironsbot.core.message_input import MessageInputContext
-from ironsbot.core.outbound import MentionPart, OutboundMessage, SendResult, TextPart
+from ironsbot.core.outbound import (
+    BinaryImagePart,
+    MentionPart,
+    OutboundMessage,
+    SendResult,
+    TextPart,
+)
 from ironsbot.core.platform import (
     ActorRef,
     ConversationRef,
     IncomingMessageRef,
     Platform,
+)
+from ironsbot.integrations.onebot.message_rendering import (
+    render_onebot_outbound_message,
 )
 from ironsbot.integrations.storage.team_resources import TeamResourceSubscriptionStore
 from ironsbot.services.operations.request_feedback import acknowledged_request_scope
@@ -27,9 +36,14 @@ from ironsbot.services.portable_reply import (
     deliver_portable_reply,
     slow_operation_reply,
 )
-from ironsbot.services.portable_seer_commands import build_peak_query_operation
+from ironsbot.services.portable_seer_commands import (
+    build_peak_query_operation,
+    build_peak_rank_operation,
+)
 from ironsbot.services.seer.data import DataUnavailableError
 from ironsbot.services.seer.errors import DATABASE_UNAVAILABLE_MESSAGE
+from ironsbot.services.seer.external_references import SeerInfoReferences
+from ironsbot.services.seer.peak import PeakQueryResult
 from ironsbot.services.team.resource import TeamResourceService
 from ironsbot.services.team.resource_subscriptions import (
     TeamResourceSubscriptionTarget,
@@ -75,7 +89,7 @@ async def test_text_target_priority_and_no_extra_sender(
         ),
     )
     operation = build_portable_text_operation(
-        MessageCommandAction(id="example", commands=["示例"], messages=["示例文本"]),
+        MessageAction(id="example", commands=["示例"], messages=["示例文本"]),
         (configured,),
         principals,
     )
@@ -97,7 +111,7 @@ async def test_text_target_priority_and_no_extra_sender(
 @pytest.mark.asyncio
 async def test_missing_official_mention_does_not_send_configured_body() -> None:
     operation = build_portable_text_operation(
-        MessageCommandAction(id="example", commands=["示例"], messages=["不应发送"]),
+        MessageAction(id="example", commands=["示例"], messages=["不应发送"]),
         (ActorRef(Platform.ONEBOT, "710002"),),
         Mock(official_group_member_for_qq=Mock(return_value=None)),
     )
@@ -317,3 +331,64 @@ async def test_slow_peak_data_failure_uses_the_shared_error_message() -> None:
     assert _text(await reply.follow_up()) == DATABASE_UNAVAILABLE_MESSAGE
     if reply.on_finished is not None:
         reply.on_finished()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", [Platform.ONEBOT, Platform.QQ_OFFICIAL])
+@pytest.mark.parametrize(
+    ("command", "method", "suffix", "toggle"),
+    [
+        ("竞技池", "pool", "pvpban", "peak_pool"),
+        ("专家池", "pool", "pvpban", "peak_pool"),
+        ("专家池变化", "pool", "pvpban", "peak_pool"),
+        ("大师池", "master_pool", "pvpcostmode", "peak_pool"),
+        ("巅峰投票", "vote", "pvpvote", "peak_vote"),
+        ("专家精灵总榜", "pet_rank", "pvprank/expert/monster", "peak_pet_rank"),
+        ("竞技套装榜", "item_rank", "pvprank/sports/suit", "peak_suit_rank"),
+        ("大师称号榜", "item_rank", "pvprank/master/title", "peak_title_rank"),
+    ],
+)
+async def test_peak_companion_links(
+    platform: Platform, command: str, method: str, suffix: str, toggle: str
+) -> None:
+    build = (
+        build_peak_rank_operation
+        if method in {"item_rank", "pet_rank"}
+        else build_peak_query_operation
+    )
+    payload = (
+        PeakQueryResult(text="榜单")
+        if method == "item_rank"
+        else PeakQueryResult(image=b"peak")
+    )
+    base_parts = (
+        (TextPart("榜单"),)
+        if method == "item_rank"
+        else (BinaryImagePart(b"peak", "image/png"),)
+    )
+    result = AsyncMock(return_value=payload)
+    service = Mock(**{method: result})
+    for enabled in (True, False):
+        config = ExternalReferencesConfig.model_validate({toggle: enabled})
+        reply = await build(service, SeerInfoReferences(config))(
+            command, _context(platform)
+        )
+        assert isinstance(reply, PortableReply)
+        expected = TextPart(f"\n\n相关查询：https://seerinfo.yuyuqaq.cn/peak/{suffix}")
+        assert reply.message.parts == (
+            (*base_parts, expected) if enabled else base_parts
+        )
+        assert reply.follow_up is None
+
+        if platform is Platform.ONEBOT and enabled:
+            wire = render_onebot_outbound_message(reply.message)
+            assert wire[-1] == {"type": "text", "data": {"text": expected.text}}
+
+    result.return_value = PeakQueryResult(message="查询失败", failed=True)
+    reply = await build(service, SeerInfoReferences(ExternalReferencesConfig()))(
+        command, _context(platform)
+    )
+    assert isinstance(reply, PortableReply)
+    assert reply.message == OutboundMessage.from_text(
+        "查询失败", request_succeeded=False
+    )
