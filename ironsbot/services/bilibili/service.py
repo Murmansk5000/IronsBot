@@ -6,7 +6,6 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
-from ironsbot.services.seer.external_references import SeerInfoReference, SeerInfoReferences
 from ironsbot.core.platform import reference_digest
 from ironsbot.services.bilibili.auth import is_bili_auth_invalid
 from ironsbot.services.bilibili.content import (
@@ -36,6 +35,7 @@ from ironsbot.services.bilibili.parser import (
 )
 from ironsbot.services.bilibili.push import build_dynamic_history_snapshot
 from ironsbot.services.bilibili.schedule import AutoCheckState, BoostSlot
+from ironsbot.services.seer.external_references import SeerInfoReference
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
@@ -46,9 +46,11 @@ if TYPE_CHECKING:
         BiliDynamicHistoryStore,
         DynamicHistoryRecord,
     )
+    from ironsbot.services.bilibili.edit_monitor import BiliEditMonitor
     from ironsbot.services.bilibili.live import BiliLiveMonitor
     from ironsbot.services.bilibili.targets import BiliTargetService
     from ironsbot.services.messaging.image_collage import ImageCollageService
+    from ironsbot.services.seer.external_references import SeerInfoReferences
 
 logger = logging.getLogger(__name__)
 HTTP_OK = 200
@@ -95,6 +97,7 @@ class BilibiliService:
     content_compactor: DynamicContentCompactor | None = None
     image_collage: ImageCollageService | None = None
     live: BiliLiveMonitor | None = None
+    edits: BiliEditMonitor | None = None
     fetch_live: Callable[[list[int]], Awaitable[dict[int, LiveObservation]]] = (
         _unavailable_live_status
     )
@@ -123,6 +126,10 @@ class BilibiliService:
                 self.live.ingest(item)
             except Exception:
                 logger.exception("Bilibili live preview persistence failed")
+
+    def observe_edit(self, item: dict[str, Any], pub_ts: int, uid: int) -> None:
+        if self.edits is not None:
+            self.edits.observe(item, pub_ts, uid)
 
     async def resolve_dynamic_item(
         self,
@@ -273,7 +280,9 @@ class BilibiliService:
 
         prompt = build_dynamic_menu_text(records)
         if self.external_references is not None:
-            prompt = self.external_references.append(prompt, SeerInfoReference.BILIBILI_HISTORY)
+            prompt = self.external_references.append(
+                prompt, SeerInfoReference.BILIBILI_HISTORY
+            )
         return DynamicMenuResult(
             status="ok",
             dynamic_ids=tuple(dynamic_record_ids(records)),
