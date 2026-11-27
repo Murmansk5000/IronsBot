@@ -48,8 +48,9 @@ class RenderCoordinator:
         started = monotonic()
         outcome = "cancelled"
         token = current_render.set(execution)
-        logger.info(
-            "Render started: template=%s version=%s",
+        logger.debug(
+            "Render started: render=%s template=%s version=%s",
+            execution.trace_id,
             request.template,
             request.data_version,
         )
@@ -61,10 +62,18 @@ class RenderCoordinator:
                 for write in execution.writes:
                     write()
             outcome = "degraded" if execution.degraded else "complete"
+            if execution.asset_issues:
+                logger.warning(
+                    "Render asset issues: render=%s assets=%s",
+                    execution.trace_id,
+                    " | ".join(execution.asset_issues),
+                )
             return RenderResult(
                 replace(request, cache_key=request.cache_key or execution.cache_key),
                 image,
                 "degraded" if execution.degraded else "complete",
+                trace_id=execution.trace_id,
+                asset_diagnostics=tuple(execution.asset_issues),
             )
         except (DataUnavailableError, RenderFailureError):
             outcome = "failed"
@@ -72,11 +81,14 @@ class RenderCoordinator:
         except Exception as error:  # noqa: BLE001 - one presentation failure boundary
             outcome = "failed"
             logger.warning(
-                "Render failed: template=%s version=%s stage=%s error_type=%s",
+                "Render failed: render=%s template=%s version=%s stage=%s "
+                "error_type=%s assets=%s",
+                execution.trace_id,
                 request.template,
                 request.data_version,
                 execution.stage,
                 type(error).__name__,
+                " | ".join(execution.asset_issues) or "未确定",
             )
             return RenderResult(
                 replace(request, cache_key=request.cache_key or execution.cache_key),
@@ -92,11 +104,15 @@ class RenderCoordinator:
                         "render_step", execution.step
                     )
                 ),
+                trace_id=execution.trace_id,
+                asset_diagnostics=tuple(execution.asset_issues),
             )
         finally:
             current_render.reset(token)
-            logger.info(
-                "Render finished: template=%s stage=%s outcome=%s elapsed=%.3fs",
+            logger.debug(
+                "Render finished: render=%s template=%s stage=%s "
+                "outcome=%s elapsed=%.3fs",
+                execution.trace_id,
                 request.template,
                 execution.stage,
                 outcome,

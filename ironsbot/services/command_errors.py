@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from ironsbot.core.command_catalog import CommandContext
     from ironsbot.services.messaging.admin_notice import AdminNoticeService
     from ironsbot.services.portable_reply import ExecutionFailureStage
+    from ironsbot.services.seer.render_pipeline import RenderResult
 
 logger = logging.getLogger(__name__)
 COMMAND_FAILED_MESSAGE = "❌ 命令执行失败，请稍后再试。"
@@ -99,25 +100,7 @@ class CommandErrorReporter:
         )
         detail = ""
         if isinstance(error, RenderFailureError):
-            result = error.result
-            elapsed = (
-                result.elapsed_seconds
-                if result.elapsed_seconds is not None
-                else "未提供"
-            )
-            budget = (
-                result.timeout_seconds
-                if result.timeout_seconds is not None
-                else "未提供"
-            )
-            detail = (
-                f"\n渲染模板：{result.request.template}"
-                f"\n失败阶段：{result.failure_stage}"
-                f"\n原始异常类型：{result.exception_type}"
-                f"\n原始位置：{result.failure_location or '未提供'}"
-                f"\n失败子步骤：{result.failure_step}"
-                f"\n耗时：{elapsed} 秒｜预算：{budget} 秒"
-            )
+            detail = _render_error_detail(error.result)
         if receipt is not None:
             location = receipt.request_endpoint or "平台未提供接口模板"
             identity = receipt.execution_identity
@@ -234,6 +217,24 @@ class CommandErrorReporter:
             logger.error(  # noqa: TRY400 - exception body may contain credentials
                 "Diagnostic summary failed: error_type=%s", type(error).__name__
             )
+
+
+def _render_error_detail(result: RenderResult) -> str:
+    elapsed = result.elapsed_seconds if result.elapsed_seconds is not None else "未提供"
+    budget = result.timeout_seconds if result.timeout_seconds is not None else "未提供"
+    detail = (
+        f"\n渲染模板：{result.request.template}"
+        f"\n失败阶段：{result.failure_stage}"
+        f"\n原始异常类型：{result.exception_type}"
+        f"\n原始位置：{result.failure_location or '未提供'}"
+        f"\n失败子步骤：{result.failure_step}"
+        f"\n耗时：{elapsed} 秒｜预算：{budget} 秒"
+    )
+    if result.trace_id:
+        detail += f"\n出图编号：{result.trace_id}"
+    if result.asset_diagnostics:
+        detail += "\n未完成素材：\n" + "\n".join(result.asset_diagnostics)
+    return detail
 
 
 def _diagnostic_event(

@@ -8,9 +8,9 @@ import logging
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
-from urllib.parse import urlsplit, urlunsplit
 
 from ironsbot.services.error_diagnostics import ErrorDiagnostic
+from ironsbot.services.seer.asset_diagnostics import safe_asset_identity
 
 if TYPE_CHECKING:
     from ironsbot.core.outbound import ExecutionIdentity
@@ -18,21 +18,14 @@ if TYPE_CHECKING:
     from ironsbot.services.seer.images import ImageFailureReporter, ImageSourceError
 
 logger = logging.getLogger(__name__)
-_MAX_ERROR_LENGTH = 800
+_MAX_ERROR_LENGTH = 2400
 _REPORT_TIMEOUT_SECONDS = 5.0
 
 
 def _safe_error_text(error: ImageSourceError) -> str:
-    def public_url(match: re.Match[str]) -> str:
-        try:
-            parts = urlsplit(match.group())
-            return urlunsplit(
-                (parts.scheme, parts.netloc.rsplit("@", 1)[-1], parts.path, "", "")
-            )
-        except ValueError:
-            return "<redacted-url>"
-
-    return re.sub(r"https?://[^\s)]+", public_url, str(error))[:_MAX_ERROR_LENGTH]
+    return re.sub(
+        r"https?://[^\s)]+", "<redacted-url>", str(error), flags=re.IGNORECASE
+    )[:_MAX_ERROR_LENGTH]
 
 
 @runtime_checkable
@@ -85,9 +78,10 @@ class AdminImageFailureReporter:
         if not failures:
             return
         lines = [
-            f"素材类型：{kind}\n资源标识：{key}\n"
+            f"素材类型：{safe_kind}\n资源标识：{safe_key}\n"
             f"异常：{type(error).__name__}: {_safe_error_text(error)}"
             for kind, key, error in failures
+            for safe_kind, safe_key in (safe_asset_identity(kind, key),)
         ]
         outcome = (
             "\n处理结果：失败素材已替换为占位图，资料图继续生成；本次结果不写入缓存。"
