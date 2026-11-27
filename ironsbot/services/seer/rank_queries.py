@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, TypeVar
 
-from ironsbot.services.seer.external_references import SeerInfoReferences, peak_rank_reference
 from ironsbot.core.platform import reference_digest
 from ironsbot.core.semantic_requests import (
     ActionDefinition,
@@ -21,10 +20,12 @@ from ironsbot.services.operations.headless_errors import (
     SocketRecvError,
 )
 from ironsbot.services.seer.data import DataUnavailableError
+from ironsbot.services.seer.external_references import peak_rank_reference
 from ironsbot.services.seer.ids import (
     PLAYER_ID_ERROR_MESSAGE,
     is_valid_player_id,
 )
+from ironsbot.services.seer.peak_modes import PEAK_MODES
 from ironsbot.services.seer.player_query_limits import (
     PlayerQueryQuotaExceededError,
 )
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
         HeadlessGame,
         HeadlessService,
     )
+    from ironsbot.services.seer.external_references import SeerInfoReferences
     from ironsbot.services.seer.local_rank import LocalRankService
     from ironsbot.services.seer.player_query_limits import PlayerQueryQuotaService
     from ironsbot.services.seer.player_request_protection import (
@@ -136,14 +138,14 @@ class RankQueryService:
         self._external_references = external_references
 
     def _with_peak_reference(self, message: str, rank_key: str) -> str:
-        mode = {"竞技段位": 1, "狂野段位": 2, "专家段位": 3, "大师段位": 4}.get(rank_key)
-        if self._external_references is None or mode is None:
-            return message
-        try:
-            reference = peak_rank_reference(peak_type=mode, category="player")
-        except (KeyError, ValueError):
-            return message
-        return self._external_references.append(message, reference)
+        if self._external_references is not None:
+            for mode, facts in PEAK_MODES.items():
+                if rank_key == f"{facts.name}段位":
+                    return self._external_references.append(
+                        message,
+                        peak_rank_reference(peak_type=mode.value, category="player"),
+                    )
+        return message
 
     def default_limit(self, conversation: ConversationRef | None) -> int:
         return self._display.limit_for_conversation(conversation)
@@ -189,17 +191,61 @@ class RankQueryService:
                 actor=actor,
                 label="榜单查询",
             )
+        except (
+            NotLoggedInError,
+            DisconnectedError,
+            ConnectionError,
+            TimeoutError,
+            SocketRecvError,
+        ) as error:
+            return self._offline_range_message(command, error)
         except _PLAYER_REQUEST_ERRORS as error:
             return RankListPreparedReply(
                 player_request_protection_message(error), request_succeeded=False
             )
         except (RankPageConflictError, DataUnavailableError, RankRangeError) as error:
             return RankListPreparedReply(str(error), request_succeeded=False)
-        except (TimeoutError, SocketRecvError, ValueError) as error:
+        except ValueError as error:
             return RankListPreparedReply(
                 range_failure(command.start_rank, command.end_rank, error),
                 request_succeeded=False,
             )
+
+    def _offline_range_message(
+        self, command: RankListCommand, error: Exception
+    ) -> RankListPreparedReply:
+        unavailable = RankListPreparedReply(
+            range_failure(command.start_rank, command.end_rank, error)
+            + "\n游戏连接暂不可用，且没有可用的榜单缓存。",
+            request_succeeded=False,
+        )
+        if command.kind == "local":
+            return unavailable
+        spec = self._rank.get_spec(command.rank_key)
+        if self._rank.spec_needs_sub_key(spec):
+            return unavailable
+        result = self._rank.cached_visible_range_result(
+            rank_key=command.rank_key,
+            key=spec.key,
+            sub_key=spec.sub_key,
+            start_rank=command.start_rank,
+            count=command.limit,
+            allow_stale=True,
+        )
+        if result is None or not result.items or result.fetched_at is None:
+            return unavailable
+        return RankListPreparedReply(
+            "⚠️ 游戏连接暂不可用，以下为历史缓存。\n"
+            + format_global_rank_message(
+                spec,
+                result.items,
+                timestamp=timestamp_text(result.fetched_at),
+                start_rank=command.start_rank,
+                requested_count=command.limit,
+                ranks=result.ranks,
+            ),
+            request_succeeded=False,
+        )
 
     async def score(
         self,
@@ -278,7 +324,10 @@ class RankQueryService:
             )
             if cached is not None:
                 return RankPlayerPreparedReply(
-                    f"{cached.message}\n\n⚠️ 今日查询额度已用完，以上为缓存数据。"
+                    self._with_peak_reference(
+                        f"{cached.message}\n\n⚠️ 今日查询额度已用完，以上为缓存数据。",
+                        command.rank_key,
+                    )
                 )
             return RankPlayerPreparedReply(quota_message, request_succeeded=False)
         anchor_only = bool(quota_message)
@@ -325,7 +374,7 @@ class RankQueryService:
             )
         if quota_message:
             return RankPlayerPreparedReply(
-                result.message
+                self._with_peak_reference(result.message, command.rank_key)
                 if result.lookup.cost.lightweight_confirmed
                 else quota_message
             )
@@ -335,7 +384,8 @@ class RankQueryService:
         )
         return RankPlayerPreparedReply(
             self._with_peak_reference(result.message, command.rank_key)
-            if result.lookup.failure is None else result.message,
+            if result.lookup.failure is None
+            else result.message,
             on_delivered=(
                 partial(self._record_successful_player_quota, command, actor)
                 if should_record_quota
@@ -412,28 +462,30 @@ class RankQueryService:
                 start_rank=command.start_rank,
                 count=count,
             )
+        message = format_global_rank_message(
+            spec,
+            result.items,
+            timestamp=timestamp_text(result.fetched_at),
+            start_rank=command.start_rank,
+            requested_count=count,
+            ranks=result.ranks,
+        ) + (
+            "\n"
+            + range_completion(
+                command.start_rank,
+                command.end_rank - command.start_rank + 1,
+                count,
+                len(result.items),
+                incomplete_reason=result.incomplete_reason
+                or "部分位置被榜单过滤规则排除。",
+            )
+            if command.requested_end_rank is not None or len(result.items) < count
+            else ""
+        )
         return RankListPreparedReply(
-            self._with_peak_reference(format_global_rank_message(
-                spec,
-                result.items,
-                timestamp=timestamp_text(result.fetched_at),
-                start_rank=command.start_rank,
-                requested_count=count,
-                ranks=result.ranks,
-            ), command.rank_key)
-            + (
-                "\n"
-                + range_completion(
-                    command.start_rank,
-                    command.end_rank - command.start_rank + 1,
-                    count,
-                    len(result.items),
-                    incomplete_reason=result.incomplete_reason
-                    or "部分位置被榜单过滤规则排除。",
-                )
-                if command.requested_end_rank is not None or len(result.items) < count
-                else ""
-            ),
+            self._with_peak_reference(message, command.rank_key)
+            if result.items
+            else message,
             tuple(
                 RankListSelection(
                     rank=result.ranks[offset]
@@ -492,12 +544,15 @@ class RankQueryService:
         )
         shown = score_player_items_for_display(result, display_limit)
         return RankListPreparedReply(
-            self._with_peak_reference(format_global_rank_score_message(
-                spec,
-                result,
-                timestamp=timestamp_text(result.fetched_at),
-                display_limit=display_limit,
-            ), command.rank_key),
+            self._with_peak_reference(
+                format_global_rank_score_message(
+                    spec,
+                    result,
+                    timestamp=timestamp_text(result.fetched_at),
+                    display_limit=display_limit,
+                ),
+                command.rank_key,
+            ),
             tuple(
                 RankListSelection(
                     rank=item.rank_index + 1,

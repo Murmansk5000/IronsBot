@@ -7,10 +7,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from ironsbot.config.models.seer import RankQueryConfig
+from ironsbot.config.models.seer import ExternalReferencesConfig, RankQueryConfig
+from ironsbot.core.platform import ActorRef, Platform
 from ironsbot.integrations.headless_seer.rank import fetch_rank_page
 from ironsbot.integrations.storage import rank_page_cache as storage
 from ironsbot.integrations.storage.sqlite import SqliteDatabase
+from ironsbot.services.seer.external_references import SeerInfoReferences
 from ironsbot.services.seer.rank import RankService
 from ironsbot.services.seer.rank_admin import RankAdminPolicy, RankAdminService
 from ironsbot.services.seer.rank_exclusions import RankExclusionPolicy
@@ -33,6 +35,7 @@ from ironsbot.services.seer.rank_ranges import (
     range_completion,
     validate_rank_interval,
 )
+from tests.helpers.outbound_text import render_outbound_text
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -180,10 +183,57 @@ async def test_local_samples_do_not_inherit_network_integer_boundary() -> None:
 
 
 @pytest.mark.asyncio
-async def test_public_query_reports_original_and_budgeted_window() -> None:
-    rows = [RankEntry(700001, "玩家甲", 10)]
+@pytest.mark.parametrize("has_cache", [False, True])
+async def test_offline_range_uses_cache_without_game_session(
+    *, has_cache: bool
+) -> None:
+    from ironsbot.services.operations.headless_errors import NotLoggedInError
+
+    cached = SimpleNamespace(
+        items=[RankEntry(700001, "玩家甲", 10)], fetched_at=1_700_000_000, ranks=[1]
+    )
     rank = SimpleNamespace(
         get_spec=lambda _key: GLOBAL_RANKS["苏摩"],
+        spec_needs_sub_key=lambda _spec: False,
+        cached_visible_range_result=lambda **_kwargs: cached if has_cache else None,
+    )
+
+    def offline() -> None:
+        raise NotLoggedInError
+
+    service = RankQueryService(
+        cast("Any", rank),
+        cast("Any", None),
+        cast("Any", None),
+        cast("Any", SimpleNamespace(get_game=offline)),
+        RankQueryPolicy(
+            player_error=lambda _id, error: str(error), player_timeout_seconds=1
+        ),
+    )
+    reply = await service.prepare_list(RankListCommand("global", "苏摩", 1, 1))
+    assert not reply.request_succeeded
+    assert ("历史缓存" if has_cache else "没有可用的榜单缓存") in reply.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", [Platform.ONEBOT, Platform.QQ_OFFICIAL])
+@pytest.mark.parametrize(
+    ("rank_key", "enabled", "mode"),
+    [
+        ("苏摩", True, None),
+        ("竞技段位", True, "sports"),
+        ("狂野段位", True, "wild"),
+        ("专家段位", True, "expert"),
+        ("大师段位", True, "master"),
+        ("专家段位", False, None),
+    ],
+)
+async def test_public_query_reports_original_and_budgeted_window(
+    platform: Platform, rank_key: str, mode: str | None, *, enabled: bool
+) -> None:
+    rows = [RankEntry(700001, "玩家甲", 10)]
+    rank = SimpleNamespace(
+        get_spec=lambda key: GLOBAL_RANKS[key],
         spec_needs_sub_key=lambda _spec: False,
         fetch_visible_range_result=AsyncMock(
             return_value=SimpleNamespace(
@@ -205,13 +255,24 @@ async def test_public_query_reports_original_and_budgeted_window() -> None:
         RankQueryPolicy(
             player_error=lambda _id, error: str(error), player_timeout_seconds=1
         ),
+        external_references=SeerInfoReferences(
+            ExternalReferencesConfig(peak_player_rank=enabled)
+        ),
     )
     reply = await service.prepare_list(
-        RankListCommand("global", "苏摩", 20001, 100, 30000)
+        RankListCommand("global", rank_key, 20001, 100, 30000),
+        actor=ActorRef(platform, "700002", account_id="test-app"),
     )
     assert "请求区间：第 20001-30000 名" in reply.message
     assert "执行区间：第 20001-20100 名" in reply.message
     assert "数量预算" in reply.message and "短页" in reply.message
+    assert render_outbound_text(platform, reply.message) == reply.message
+    if mode is None:
+        assert "seerinfo" not in reply.message
+    else:
+        assert (
+            f"https://seerinfo.yuyuqaq.cn/peak/pvprank/{mode}/player" in reply.message
+        )
     call = rank.fetch_visible_range_result.await_args
     assert call is not None and call.kwargs["count"] == DISPLAY_BUDGET
 
@@ -232,6 +293,7 @@ async def test_public_query_reports_failure_without_claiming_empty_page(
         get_spec=lambda _key: GLOBAL_RANKS["苏摩"],
         spec_needs_sub_key=lambda _spec: False,
         fetch_visible_range_result=AsyncMock(side_effect=error),
+        cached_visible_range_result=lambda **_kwargs: None,
     )
     game = SimpleNamespace(
         operations=SimpleNamespace(track=lambda *_a, **_kw: nullcontext())
