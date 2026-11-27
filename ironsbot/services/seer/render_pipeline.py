@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
+from uuid import uuid4
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -21,6 +22,8 @@ class RenderExecution:
     writes: list[Callable[[], None]] = field(default_factory=list)
     cache_key: str = ""
     step: str = "未确定"
+    trace_id: str = field(default_factory=lambda: uuid4().hex[:12])
+    asset_issues: list[str] = field(default_factory=list)
 
 
 current_render: ContextVar[RenderExecution | None] = ContextVar(
@@ -74,6 +77,8 @@ class RenderResult:
     elapsed_seconds: float | None = None
     timeout_seconds: float | None = None
     failure_step: str = "未确定"
+    trace_id: str = ""
+    asset_diagnostics: tuple[str, ...] = ()
 
     @property
     def fallback_text(self) -> str:

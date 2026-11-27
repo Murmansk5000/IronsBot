@@ -5,12 +5,25 @@ import hashlib
 import json
 import logging
 import re
+from contextlib import contextmanager
 from functools import partial
+from time import monotonic
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from httpx import AsyncClient, HTTPStatusError, RequestError
+from httpx import (
+    AsyncClient,
+    ConnectTimeout,
+    HTTPStatusError,
+    ReadTimeout,
+    RequestError,
+)
 
+from ironsbot.services.seer.asset_diagnostics import (
+    AssetAttempt,
+    asset_stage,
+    current_asset_progress,
+)
 from ironsbot.services.seer.images import (
     ImageSourceError,
     ImageSourceStatusError,
@@ -22,7 +35,7 @@ from ironsbot.services.seer.images import (
 from ironsbot.services.seer.render_pipeline import render_step
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from ironsbot.integrations.http.clients import HttpClients
     from ironsbot.services.seer.images import (
@@ -189,10 +202,16 @@ class HttpSeerImageSource:
         non_missing_error: ImageSourceError | None = None
         for url in urls:
             try:
-                with render_step(f"素材请求 {kind}/{key}"):
-                    data = await self._get(self._clients.cache, url)
-                with render_step(f"素材校验与解码 {kind}/{key}"):
-                    validate_image_data(data)
+                with _asset_attempt(
+                    "github-raw"
+                    if url.startswith(_PINNED_ASSET_ROOTS[0].split("{")[0])
+                    else "jsdelivr"
+                ):
+                    with render_step("素材请求"):
+                        data = await self._get(self._clients.cache, url)
+                    asset_stage("校验与解码")
+                    with render_step("素材校验与解码"):
+                        validate_image_data(data)
             except (HTTPStatusError, RequestError, ImageSourceError) as error:  # noqa: PERF203
                 last_error = (
                     error
@@ -213,10 +232,11 @@ class HttpSeerImageSource:
             and (expected_blob := self._asset_blob_getter(kind, key, snapshot))
         ):
             try:
-                data = await self._fetch_cnb(kind, cnb_url, expected_blob)
-                validate_image_data(data)
+                with _asset_attempt("cnb"):
+                    data = await self._fetch_cnb(kind, cnb_url, expected_blob)
+                    validate_image_data(data)
             except (HTTPStatusError, RequestError, ImageSourceError) as error:
-                _LOGGER.warning(
+                _LOGGER.debug(
                     "CNB image fallback failed: kind=%s error_type=%s",
                     kind,
                     type(error).__name__,
@@ -251,6 +271,7 @@ class HttpSeerImageSource:
 
     async def _fetch_cnb(self, kind: ImageKind, url: str, expected_blob: str) -> bytes:
         data = await self._get(self._clients.cache, url)
+        asset_stage("校验与解码")
         pointer_matches = _git_blob(data) == expected_blob
         if kind == "pet_body" and data.startswith(
             b"version https://git-lfs.github.com"
@@ -268,6 +289,16 @@ class HttpSeerImageSource:
             raise ImageSourceError(_CNB_INVALID_LFS_POINTER_MESSAGE)
         oid = match.group(1).decode("ascii")
         size = int(match.group(2))
+        with _asset_attempt("cnb-lfs-batch"):
+            download_url = await self._cnb_lfs_download_url(oid, size)
+        with _asset_attempt("cnb-lfs-download"):
+            data = await self._get(self._clients.cache, download_url)
+            asset_stage("校验与解码")
+            if len(data) != size or hashlib.sha256(data).hexdigest() != oid:
+                raise ImageSourceError(_CNB_LFS_CHECKSUM_MESSAGE)
+        return data
+
+    async def _cnb_lfs_download_url(self, oid: str, size: int) -> str:
         response = await self._clients.cache.post(
             f"https://cnb.cool/{_CNB_BODY_REPOSITORY}.git/info/lfs/objects/batch",
             headers={
@@ -281,6 +312,7 @@ class HttpSeerImageSource:
             },
         )
         response.raise_for_status()
+        asset_stage("校验与解码")
         try:
             payload = response.json()
             download_url = payload["objects"][0]["actions"]["download"]["href"]
@@ -291,10 +323,7 @@ class HttpSeerImageSource:
         parsed_url = urlsplit(download_url)
         if parsed_url.scheme != "https" or parsed_url.hostname != "lfs.cnb.cool":
             raise ImageSourceError(_CNB_INVALID_LFS_HOST_MESSAGE)
-        data = await self._get(self._clients.cache, download_url)
-        if len(data) != size or hashlib.sha256(data).hexdigest() != oid:
-            raise ImageSourceError(_CNB_LFS_CHECKSUM_MESSAGE)
-        return data
+        return download_url
 
     def _urls_for(
         self,
@@ -335,10 +364,41 @@ def _image_source_error(
     if isinstance(error, HTTPStatusError):
         return ImageSourceStatusError(
             error.response.status_code,
-            error.response.reason_phrase,
+            f"HTTP {error.response.status_code}",
         )
-    detail = str(error).strip() or type(error).__name__
-    return ImageSourceError(f"{detail} ({error.request.url})")
+    return ImageSourceError(_attempt_outcome(error))
+
+
+def _attempt_outcome(error: BaseException) -> str:
+    if isinstance(error, HTTPStatusError):
+        return f"HTTP {error.response.status_code}"
+    if isinstance(error, ConnectTimeout):
+        return "连接超时"
+    if isinstance(error, ReadTimeout):
+        return "读取超时"
+    if isinstance(error, ImageSourceError):
+        return "校验失败"
+    return type(error).__name__
+
+
+@contextmanager
+def _asset_attempt(source: str) -> Iterator[None]:
+    progress = current_asset_progress()
+    if progress is None:
+        yield
+        return
+    progress.enter("上游请求")
+    attempt = AssetAttempt(source)
+    progress.attempts.append(attempt)
+    try:
+        yield
+    except BaseException as error:
+        attempt.outcome = _attempt_outcome(error)
+        raise
+    else:
+        attempt.outcome = "成功"
+    finally:
+        attempt.elapsed = monotonic() - attempt.started
 
 
 def _git_blob(data: bytes) -> str:

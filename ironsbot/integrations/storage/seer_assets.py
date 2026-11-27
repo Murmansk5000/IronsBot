@@ -5,11 +5,18 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from ironsbot.services.seer.asset_diagnostics import (
+    AssetProgress,
+    asset_stage,
+    asset_wait,
+    shared_asset_progress,
+)
 from ironsbot.services.seer.images import (
     ImageKind,
     ImageSourceError,
@@ -28,6 +35,7 @@ if TYPE_CHECKING:
 
 
 _NEGATIVE_STATUS_CODES = frozenset({404, 410})
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +44,12 @@ class SeerAssetStoreLimits:
     disk_max_size_bytes: int
     max_network_concurrent: int
     negative_ttl_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class _SharedAsset:
+    task: asyncio.Task[bytes]
+    progress: AssetProgress
 
 
 class SeerAssetStore:
@@ -56,7 +70,7 @@ class SeerAssetStore:
         self._network = asyncio.Semaphore(limits.max_network_concurrent)
         self._negative_ttl_seconds = limits.negative_ttl_seconds
         self._negative: dict[str, float] = {}
-        self._inflight: dict[str, asyncio.Task[bytes]] = {}
+        self._inflight: dict[str, _SharedAsset] = {}
 
     async def fetch(
         self,
@@ -99,8 +113,10 @@ class SeerAssetStore:
         fetch: Callable[[], Awaitable[bytes]],
     ) -> bytes:
         if (asset := self._memory.get(cache_key)) is not None:
+            logger.debug("Seer asset memory hit: asset=%s", cache_key[:12])
             return asset
         if self._is_negative(cache_key):
+            asset_stage("缺失缓存")
             raise ImageSourceStatusError(404, "cached missing image")
         return await self._await_shared_fetch(cache_key, fetch)
 
@@ -109,17 +125,30 @@ class SeerAssetStore:
         cache_key: str,
         fetch: Callable[[], Awaitable[bytes]],
     ) -> bytes:
-        task = self._inflight.get(cache_key)
-        if task is None:
-            task = self._spawn(
-                self._load_or_fetch(cache_key, fetch), name=f"seer-asset:{cache_key}"
-            )
-            self._inflight[cache_key] = task
+        shared = self._inflight.get(cache_key)
+        if shared is None:
+            progress = AssetProgress(cache_key[:12])
+            token = shared_asset_progress.set(progress)
+            waiter_token = asset_wait.set(None)
+            try:
+                task = self._spawn(
+                    self._load_or_fetch(cache_key, fetch),
+                    name=f"seer-asset:{cache_key}",
+                )
+            finally:
+                asset_wait.reset(waiter_token)
+                shared_asset_progress.reset(token)
+            shared = _SharedAsset(task, progress)
+            self._inflight[cache_key] = shared
             task.add_done_callback(lambda done: self._finish_fetch(cache_key, done))
-        return await asyncio.shield(task)
+        if (waiter := asset_wait.get()) is not None:
+            waiter.progress = shared.progress
+            waiter.task = shared.task
+        return await asyncio.shield(shared.task)
 
     def _finish_fetch(self, cache_key: str, task: asyncio.Task[bytes]) -> None:
-        if self._inflight.get(cache_key) is task:
+        shared = self._inflight.get(cache_key)
+        if shared is not None and shared.task is task:
             self._inflight.pop(cache_key)
         if not task.cancelled():
             task.exception()
@@ -129,7 +158,9 @@ class SeerAssetStore:
         cache_key: str,
         fetch: Callable[[], Awaitable[bytes]],
     ) -> bytes:
+        asset_stage("磁盘缓存读取")
         if (asset := await asyncio.to_thread(self._disk.get, cache_key)) is not None:
+            logger.debug("Seer asset disk hit: asset=%s", cache_key[:12])
             self._memory.put(cache_key, asset)
             return asset
         return await self._fetch_and_store(cache_key, fetch)
@@ -140,7 +171,9 @@ class SeerAssetStore:
         fetch: Callable[[], Awaitable[bytes]],
     ) -> bytes:
         try:
+            asset_stage("下载名额排队")
             async with self._network:
+                asset_stage("上游请求")
                 asset = await fetch()
         except ImageSourceStatusError as error:
             if error.status_code in _NEGATIVE_STATUS_CODES:
@@ -154,6 +187,7 @@ class SeerAssetStore:
             raise ImageSourceError("图片响应为空")
         self._negative.pop(cache_key, None)
         self._memory.put(cache_key, asset)
+        asset_stage("缓存写入")
         await asyncio.to_thread(self._disk.put, cache_key, asset)
         return asset
 
