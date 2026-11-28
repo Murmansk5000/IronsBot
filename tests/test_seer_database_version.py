@@ -95,7 +95,7 @@ def _create_release(source: Path, scopes: tuple[str, ...]) -> tuple[Engine, date
         session.execute(
             text(
                 "INSERT INTO seerapi_metadata (key, value) VALUES "
-                "('seerapi_schema_contract_version', '2'), "
+                "('seerapi_schema_contract_version', '4'), "
                 "('seerapi_schema_tables', :schema_tables), "
                 "('seerapi_schema_fingerprint', :schema_fingerprint), "
                 "('render_asset_manifest_revision', 'assets-v1'), "
@@ -338,7 +338,7 @@ def test_publication_lifetime_and_cached_reads(tmp_path: Path) -> None:
     with engine.begin() as connection:
         connection.execute(
             text(
-                "UPDATE seerapi_metadata SET value='2' "
+                "UPDATE seerapi_metadata SET value='4' "
                 "WHERE key='seerapi_schema_contract_version'"
             )
         )
@@ -448,33 +448,15 @@ def test_seer_database_rejects_release_without_schema_contract(
     tmp_path: Path,
 ) -> None:
     source = tmp_path / "seerapi.sqlite"
-    engine = create_engine(f"sqlite:///{source}")
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as session:
-        session.execute(
+    engine, _ = _create_release(source, ("pet_info",))
+    with engine.begin() as connection:
+        connection.execute(
             text(
-                "CREATE TABLE skin_ticket_rule (ticket_id INTEGER PRIMARY KEY, "
-                "diamonds_per_ticket INTEGER NOT NULL CHECK(diamonds_per_ticket>0), "
-                "source TEXT NOT NULL, source_text TEXT NOT NULL)"
+                "DELETE FROM seerapi_metadata "
+                "WHERE key='seerapi_schema_contract_version'"
             )
         )
-        session.execute(
-            text(
-                "CREATE TABLE seerapi_metadata "
-                "(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-            )
-        )
-        session.add(
-            ApiMetadataORM(
-                id=1,
-                api_url="https://example.invalid/api",
-                api_version="1",
-                generator_name="test",
-                generator_version="1",
-                generate_time=datetime(2026, 8, 13, tzinfo=timezone.utc),
-            )
-        )
-        session.commit()
+    engine.dispose()
 
     databases = DatabaseManager()
     data = SeerDatabase(databases, merge_connected_mintmarks=True)
