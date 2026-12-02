@@ -77,7 +77,6 @@ def test_encyclopedia_metadata_follows_introduction(
     assert document.templates["pet_body_img"] == "data:image/png;base64,Ym9keQ=="
 
 
-
 @pytest.mark.parametrize("food", [None, "", "  "])
 def test_empty_food_does_not_create_introduction(food: str | None) -> None:
     snapshot = _snapshot()
@@ -93,7 +92,6 @@ def test_empty_food_does_not_create_introduction(food: str | None) -> None:
     )
     assert "喜爱食物" not in rendered
     assert '<div class="sec-title">介绍</div>' not in rendered
-
 
 
 @pytest.mark.parametrize("source", ["analyze_desc", "desc", "formatting_adjustment"])
@@ -117,7 +115,6 @@ def test_soulmark_boss_validity_is_per_line(source: str) -> None:
         "其他标记",
         "",
     ]
-
 
 
 def _snapshot(*, partner: PetPartnerSnapshot | None = None) -> PetInfoSnapshot:

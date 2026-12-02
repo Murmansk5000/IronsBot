@@ -19,10 +19,6 @@ from ironsbot.services.seer.rendering.pet_info_presentation import (
 EXPECTED_LIUMANGZHEN_HIGHLIGHT_COUNT = 2
 
 SARMON_PET_ID = 3549
-BASE_SOULMARK_ID = 9
-UPGRADED_SOULMARK_ID = 10
-SOULMARK_ICON_ID = 32
-UPGRADED_ICON_ID = 33
 
 
 def _create_published_fact_tables(session: Session) -> None:
@@ -66,51 +62,6 @@ def _create_published_fact_tables(session: Session) -> None:
     )
 
 
-def test_published_soulmark_display_and_icons_need_no_effect_tables() -> None:
-    engine = create_engine("sqlite://")
-    with Session(engine) as session:
-        _create_published_fact_tables(session)
-        session.execute(
-            text(
-                """
-                INSERT INTO pet_soulmark_display VALUES
-                (3549, 10, 2, 'intensified'), (3549, 9, 1, 'base')
-                """
-            )
-        )
-        session.execute(
-            text(
-                """
-                INSERT INTO soulmark_icon VALUES
-                (3549, 9, 32, :png, 1, 'image/png'),
-                (3549, 10, 33, NULL, 0, 'image/png')
-                """
-            ),
-            {"png": b"published-png"},
-        )
-        session.commit()
-        display = load_pet_derived_display_data(
-            session,
-            pet_id=SARMON_PET_ID,
-            soulmark_ids=(BASE_SOULMARK_ID, UPGRADED_SOULMARK_ID),
-        )
-
-    assert display.soulmark_order_by_id == {
-        BASE_SOULMARK_ID: 1,
-        UPGRADED_SOULMARK_ID: 2,
-    }
-    assert display.soulmark_display_kind_by_id == {
-        BASE_SOULMARK_ID: "base",
-        UPGRADED_SOULMARK_ID: "intensified",
-    }
-    icon = display.soulmark_icon_by_id[BASE_SOULMARK_ID]
-    assert (icon.icon_id, icon.png) == (SOULMARK_ICON_ID, b"published-png")
-    assert display.soulmark_icon_by_id[UPGRADED_SOULMARK_ID].icon_id == (
-        UPGRADED_ICON_ID
-    )
-    assert display.soulmark_icon_by_id[UPGRADED_SOULMARK_ID].png is None
-
-
 def test_malformed_published_soulmark_tags_are_not_treated_as_empty() -> None:
     engine = create_engine("sqlite://")
     with Session(engine) as session:
@@ -132,6 +83,28 @@ def test_malformed_published_soulmark_tags_are_not_treated_as_empty() -> None:
                 pet_id=SARMON_PET_ID,
                 soulmark_ids=(),
             )
+
+
+def test_effectless_database_loads_soulmark_display_and_partner_upgrade() -> None:
+    engine = create_engine("sqlite://")
+    with Session(engine) as session:
+        _create_published_fact_tables(session)
+        session.execute(
+            text(
+                "INSERT INTO pet_soulmark_display VALUES "
+                "(3549, 9, 1, 'partner_upgrade')"
+            )
+        )
+        session.execute(
+            text(
+                "INSERT INTO soulmark_icon VALUES (3549, 9, 32, :png, 1, 'image/png')"
+            ),
+            {"png": b"image"},
+        )
+        display = load_pet_derived_display_data(session, pet_id=3549, soulmark_ids=(9,))
+        assert display.soulmark_order_by_id == {9: 1}
+        assert display.soulmark_display_kind_by_id == {9: "partner_upgrade"}
+        assert display.soulmark_icon_by_id[9].png == b"image"
 
 
 def test_presentation_formats_plain_mentions_and_unity_soulmark_markup() -> None:
@@ -161,7 +134,7 @@ def test_presentation_formats_plain_mentions_and_unity_soulmark_markup() -> None
         pve_effective=False,
         tags=(),
     )
-    description = _format_soulmark_description(soulmark, {})
+    description = _format_soulmark_description(soulmark)
 
     assert 'style="color:#FFF779">不破诛罚</b>' in description
     assert 'style="color:#64F9FA">恢复</b>' in description

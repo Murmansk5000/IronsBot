@@ -200,6 +200,17 @@ async def _load_assets(
     return assets, not reportable_failures
 
 
+def _flip_pet_body(data: bytes) -> bytes:
+    """Mirror a private decoded image; shared source bytes remain untouched."""
+    with (
+        Image.open(BytesIO(data)) as source,
+        source.transpose(Image.Transpose.FLIP_LEFT_RIGHT) as flipped,
+    ):
+        output = BytesIO()
+        flipped.save(output, format="PNG")
+        return output.getvalue()
+
+
 @dataclass(frozen=True, slots=True)
 class _LoadedRenderAsset:
     kind: ImageKind
@@ -233,17 +244,6 @@ async def _load_render_asset(
             asset_error.__cause__ = error
         return _LoadedRenderAsset(kind, key, placeholder_image(kind), asset_error)
     return _LoadedRenderAsset(kind, key, data)
-
-
-def _flip_pet_body(data: bytes) -> bytes:
-    """Mirror a private decoded image; shared source bytes remain untouched."""
-    with (
-        Image.open(BytesIO(data)) as source,
-        source.transpose(Image.Transpose.FLIP_LEFT_RIGHT) as flipped,
-    ):
-        output = BytesIO()
-        flipped.save(output, format="PNG")
-        return output.getvalue()
 
 
 async def _load_soulmark_icon_asset(
