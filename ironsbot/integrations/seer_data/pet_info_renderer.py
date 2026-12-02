@@ -6,11 +6,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING
-
-from PIL import Image
 
 from ironsbot.services.seer.image_failure_notice import report_render_asset_failures
 from ironsbot.services.seer.images import ImageSourceError, placeholder_image
@@ -25,6 +22,7 @@ from ironsbot.services.seer.rendering.cache_key import render_request_cache_key
 from ironsbot.services.seer.rendering.pet_info_presentation import present_pet_info
 from ironsbot.services.seer.rendering.pet_info_renderer import render_pet_info_document
 
+from .pet_body_preparation import flip_pet_body as _flip_pet_body
 from .pet_info_repository import load_pet_info_snapshot
 
 if TYPE_CHECKING:
@@ -41,6 +39,8 @@ if TYPE_CHECKING:
     )
     from ironsbot.services.seer.render_cache import RenderCache
     from ironsbot.services.seer.rendering import HtmlTemplateRenderer
+
+    from .pet_body_preparation import PetBodyPreparer
 
 # Keep this aligned with the published manifest scope. The renderer source
 # fingerprint already invalidates previous layouts without turning the cache
@@ -66,6 +66,7 @@ async def render_published_pet_info(  # noqa: PLR0913 - explicit integration por
     *,
     image_failure_reporter: ImageFailureReporter | None = None,
     execution_identity: ExecutionIdentity | None = None,
+    prepare_body: PetBodyPreparer | None = None,
 ) -> bytes:
     """Render one pet after completely detaching its data from SQLite."""
     request_key = render_request_cache_key(_PET_INFO_CACHE_CATEGORY, pet_id)
@@ -82,6 +83,7 @@ async def render_published_pet_info(  # noqa: PLR0913 - explicit integration por
         snapshot,
         image_failure_reporter,
         execution_identity,
+        prepare_body=prepare_body,
     )
     document = present_pet_info(snapshot, assets)
     rendered = await render_pet_info_document(
@@ -99,6 +101,8 @@ async def _load_assets(
     snapshot: PetInfoSnapshot,
     image_failure_reporter: ImageFailureReporter | None = None,
     execution_identity: ExecutionIdentity | None = None,
+    *,
+    prepare_body: PetBodyPreparer | None = None,
 ) -> tuple[PetInfoAssets, bool]:
     type_ids = tuple(
         sorted({snapshot.pet.type_id, *(skill.type_id for skill in snapshot.skills)})
@@ -127,7 +131,9 @@ async def _load_assets(
     }
     requested = await asyncio.gather(
         _load_render_asset(images, "pet_head", str(snapshot.pet.resource_id)),
-        _load_render_asset(images, "pet_body", str(snapshot.pet.resource_id)),
+        _load_render_asset(
+            images, "pet_body", str(snapshot.pet.resource_id), prepare_body=prepare_body
+        ),
         *(
             _load_render_asset(images, "element_type", str(type_id))
             for type_id in type_ids
@@ -219,17 +225,6 @@ async def _load_assets(
     return assets, not reportable_failures
 
 
-def _flip_pet_body(data: bytes) -> bytes:
-    """Mirror a private decoded image; shared source bytes remain untouched."""
-    with (
-        Image.open(BytesIO(data)) as source,
-        source.transpose(Image.Transpose.FLIP_LEFT_RIGHT) as flipped,
-    ):
-        output = BytesIO()
-        flipped.save(output, format="PNG")
-        return output.getvalue()
-
-
 @dataclass(frozen=True, slots=True)
 class _LoadedRenderAsset:
     kind: ImageKind
@@ -242,11 +237,21 @@ async def _load_render_asset(
     images: SeerImageSource,
     kind: ImageKind,
     key: str,
+    *,
+    prepare_body: PetBodyPreparer | None = None,
 ) -> _LoadedRenderAsset:
     try:
         data = await images.fetch(kind, key, fallback=False)
         if kind == "pet_body":
-            data = await asyncio.to_thread(_flip_pet_body, data)
+            if (
+                isinstance(images, RenderAssetSession)
+                and (failure := images.failures.get((kind, key))) is not None
+            ):
+                return _LoadedRenderAsset(kind, key, data, failure)
+            if prepare_body is None:
+                data = await asyncio.to_thread(_flip_pet_body, data)
+            else:
+                data = await prepare_body.prepare(data)
     except (ImageSourceError, OSError, ValueError) as error:
         logger.warning(
             "pet info asset replaced with placeholder: kind=%s key=%s error_type=%s",
