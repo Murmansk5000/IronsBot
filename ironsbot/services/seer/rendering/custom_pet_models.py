@@ -77,6 +77,7 @@ class SpecialEffectDict(TypedDict):
     status_id: int | None
     icons: tuple[str, ...]
     color: NotRequired[str]
+    related_effects: NotRequired[list[SpecialEffectDict]]
 
 
 class PartnerItemDict(TypedDict):

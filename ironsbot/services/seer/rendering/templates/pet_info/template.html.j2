@@ -302,6 +302,34 @@
             white-space: pre-line;
         }
 
+        .related-effects {
+            margin-top: 10px;
+            padding: 6px 0 0 12px;
+            border-left: 2px solid #6089b0;
+        }
+
+        .related-effects-title {
+            color: #a8c9ed;
+            font-size: 13px;
+            font-weight: bold;
+        }
+
+        .related-effect {
+            margin-top: 6px;
+            color: #e0f0ff;
+            font-size: 15px;
+            line-height: 1.5;
+            overflow-wrap: anywhere;
+            white-space: pre-line;
+        }
+
+        .related-effect-icon {
+            width: 16px;
+            height: 16px;
+            object-fit: contain;
+            vertical-align: middle;
+        }
+
         /* ========== 刻印卡片 ========== */
         .mm-item {
             background-color: #2a5a9a;
@@ -634,6 +662,14 @@
                                 </div>
                                 {% if effect.desc %}
                                 <div class="special-effect-desc">{{ effect.desc }}</div>
+                                {% endif %}
+                                {% if effect.related_effects %}
+                                <div class="related-effects">
+                                    <div class="related-effects-title">相关效果</div>
+                                    {% for related in effect.related_effects %}
+                                    <div class="related-effect">{% for icon in related.icons %}<img class="related-effect-icon" src="{{ icon }}" /> {% endfor %}<strong style="color: {{ related.color | default('#f35555') }}">{{ related.name }}</strong>{% if related.desc %}：{{ related.desc }}{% endif %}</div>
+                                    {% endfor %}
+                                </div>
                                 {% endif %}
                                 </div>
                             </div>
