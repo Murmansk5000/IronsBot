@@ -174,8 +174,19 @@ def _asset_data_uri(asset: bytes | None) -> str | None:
     return _data_uri(asset) if asset is not None else None
 
 
-def _special_effect_order(effect: SpecialEffectDict) -> bool:
-    return effect["related"]
+def _special_effect_order(effect: SpecialEffectDict) -> tuple[bool, bool, int]:
+    status_id = effect["status_id"]
+    return effect["related"], status_id is None, 0 if status_id is None else status_id
+
+
+def _effect_source_labels(sources: tuple[str, ...]) -> list[str]:
+    labels: dict[str, None] = {}
+    for source in sources:
+        if source.startswith("魂印状态"):
+            labels["魂印"] = None
+        elif source.startswith("技能·"):
+            labels[f"技能：{source.removeprefix('技能·')}"] = None
+    return list(labels)
 
 
 def _special_effect_views(
@@ -186,7 +197,7 @@ def _special_effect_views(
         SpecialEffectDict(
             name=effect.name,
             desc=effect.description,
-            sources=[],
+            sources=_effect_source_labels(effect.sources),
             related=bool(effect.parent_effect_keys),
             glossary_id=effect.glossary_id,
             status_id=effect.status_id,
