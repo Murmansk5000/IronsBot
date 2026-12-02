@@ -53,12 +53,10 @@ def present_pet_info(
     activation_items = {
         item.id: _item_view(item, item_icons) for item in snapshot.activation_items
     }
-    effect_colors: Mapping[str, str] = {}
-    soulmarks = _soulmark_views(snapshot, effect_colors, assets.soulmark_icon_by_id)
+    soulmarks = _soulmark_views(snapshot, assets.soulmark_icon_by_id)
     soulmarks.extend(
         _soulmark_display_addition_views(
             snapshot.display.soulmark_display_additions,
-            effect_colors,
         )
     )
     partner = _partner_view(snapshot.partner, item_icons)
@@ -69,7 +67,7 @@ def present_pet_info(
     all_skills = [
         item
         for skill in snapshot.skills
-        for item in _skill_views(skill, activation_items, effect_colors)
+        for item in _skill_views(skill, activation_items)
         if item["id"] != _HIDDEN_SKILL_ID
     ]
     special_skills, advanced_skills, fifth_skills, level_skills = _group_skills(
@@ -167,7 +165,6 @@ def _asset_data_uri(asset: bytes | None) -> str | None:
 
 def _soulmark_views(
     snapshot: PetInfoSnapshot,
-    effect_colors: Mapping[str, str],
     unity_icons: Mapping[int, bytes],
 ) -> list[SoulmarkDict]:
     order = snapshot.display.soulmark_order_by_id
@@ -188,7 +185,7 @@ def _soulmark_views(
         result.append(
             SoulmarkDict(
                 id=soulmark.id,
-                desc=_format_soulmark_description(soulmark, effect_colors),
+                desc=_format_soulmark_description(soulmark),
                 intensified=soulmark.intensified,
                 intensified_to_id=soulmark.intensified_to_id,
                 is_adv=soulmark.is_adv,
@@ -206,7 +203,6 @@ def _soulmark_views(
 
 def _format_soulmark_description(
     soulmark: PetSoulmarkSnapshot | PetSoulmarkDisplayAddition,
-    effect_colors: Mapping[str, str],
 ) -> str:
     if soulmark.analyze_desc:
         value = soulmark.analyze_desc
@@ -216,14 +212,11 @@ def _format_soulmark_description(
         value = _RICH_TEXT_TAG_RE.sub("", value.replace("</color>", "[/color]"))
     else:
         value = soulmark.desc
-    return format_analyze_description(
-        annotate_soulmark_boss_effects(value), effect_colors
-    )
+    return format_analyze_description(annotate_soulmark_boss_effects(value))
 
 
 def _soulmark_display_addition_views(
     additions: Sequence[PetSoulmarkDisplayAddition],
-    effect_colors: Mapping[str, str],
 ) -> list[SoulmarkDict]:
     """Append build-time display corrections after raw soulmarks.
 
@@ -233,7 +226,7 @@ def _soulmark_display_addition_views(
     return [
         SoulmarkDict(
             id=addition.id,
-            desc=_format_soulmark_description(addition, effect_colors),
+            desc=_format_soulmark_description(addition),
             intensified=addition.intensified,
             intensified_to_id=addition.intensified_to_id,
             is_adv=addition.is_adv,
@@ -305,7 +298,6 @@ def _partition_soulmarks(
 def _skill_views(
     skill: PetSkillSnapshot,
     activation_items: Mapping[int, ActivationItemDict],
-    effect_colors: Mapping[str, str],
 ) -> list[SkillDict]:
     result = SkillDict(
         id=skill.id,
@@ -320,17 +312,16 @@ def _skill_views(
         crit_rate=skill.crit_rate,
         priority=skill.priority,
         must_hit=skill.must_hit,
-        info=format_plain_analyze_description(skill.info, effect_colors),
+        info=format_plain_analyze_description(skill.info),
         learning_level=skill.learning_level,
         is_special=skill.is_special,
         is_advanced=skill.is_advanced,
         is_fifth=skill.is_fifth,
-        effects=_effect_views(skill.effects, effect_colors),
+        effects=_effect_views(skill.effects),
         activation_item=activation_items.get(skill.activation_item_id or 0),
         friend_bonus=False,
         hide_effect_desc=format_plain_analyze_description(
             skill.hide_effect_description,
-            effect_colors,
         ),
     )
     if not skill.friend_effects:
@@ -343,7 +334,7 @@ def _skill_views(
                 **result,
                 "friend_bonus": True,
                 "is_special": True,
-                "effects": _effect_views(skill.friend_effects, effect_colors),
+                "effects": _effect_views(skill.friend_effects),
             },
         ),
     ]
@@ -351,14 +342,12 @@ def _skill_views(
 
 def _effect_views(
     effects: Sequence[PetSkillEffectSnapshot],
-    colors: Mapping[str, str],
 ) -> list[dict[str, Any]]:
     return [
         {
             "id": effect.effect_id,
             "info": format_analyze_description(
                 effect.analyze_info or effect.info,
-                colors,
             ),
         }
         for effect in effects

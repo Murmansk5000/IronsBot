@@ -137,7 +137,8 @@ def validate_published_seerapi_release(engine: Engine) -> None:
             connection.execute(
                 text(
                     "SELECT key, value FROM seerapi_metadata "
-                    "WHERE key IN (:version_key, :tables_key, :fingerprint_key)"
+                    "WHERE key IN "
+                    "(:version_key, :tables_key, :fingerprint_key)"
                 ),
                 {
                     "version_key": _SCHEMA_CONTRACT_KEY,
