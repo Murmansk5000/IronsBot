@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import time
+from collections import Counter
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock
@@ -12,18 +13,28 @@ import pytest
 
 from ironsbot.core.outbound import (
     BinaryImagePart,
+    DeliveryCapabilities,
     DeliveryFailureKind,
     OutboundMessage,
     RemoteImagePart,
     SendResult,
 )
 from ironsbot.core.platform import ConversationRef, Platform
+from ironsbot.integrations.qq_official.api_errors import (
+    QQOfficialApiError,
+    qq_official_exception_result,
+)
+from ironsbot.integrations.qq_official.delivery_diagnostics import (
+    QQDeliveryPhaseError,
+    delivery_phase,
+)
 from ironsbot.integrations.storage.bilibili_delivery_ledger import (
     SqliteDynamicDeliveryLedger,
 )
 from ironsbot.integrations.storage.sqlite import SqliteDatabase
 from ironsbot.services.bilibili.outbound_delivery import BilibiliDynamicOutboundSender
 from ironsbot.services.bilibili.target_models import BiliPushTargets
+from ironsbot.services.messaging.image_collage import ImageCollageService
 from ironsbot.services.messaging.proactive_delivery import ProactiveDeliveryPolicy
 from ironsbot.services.messaging.retry_batches import (
     retry_batch_size,
@@ -65,6 +76,117 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
 def image_message(url: str) -> OutboundMessage:
     return OutboundMessage((RemoteImagePart(url),))
+
+
+@pytest.mark.asyncio
+async def test_large_upload_limits_first_round_and_retries_only_unsent_image(
+    tmp_path: Path,
+    clock: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cap, count = 4, 6
+    blocked = asyncio.Event()
+    release = asyncio.Event()
+    attempts: Counter[ConversationRef] = Counter()
+    retry_deadlines: list[float] = []
+    targets = [
+        ConversationRef(Platform.QQ_OFFICIAL, "group", str(i), account_id="test-app")
+        for i in range(count)
+    ]
+    active = 0
+    peak = 0
+
+    class Messenger(FakeMessenger):
+        def capabilities_for(
+            self, conversation: ConversationRef
+        ) -> DeliveryCapabilities:
+            del conversation
+            return DeliveryCapabilities(
+                can_reply_to_event=True,
+                can_send_proactively=True,
+                can_mention_members=True,
+                supports_group_context=True,
+                supports_private_context=True,
+                supports_images=True,
+            )
+
+        async def send(
+            self, conversation: ConversationRef, message: OutboundMessage
+        ) -> SendResult:
+            nonlocal active, peak
+            if not any(isinstance(p, BinaryImagePart) for p in message.parts):
+                return await super().send(conversation, message)
+            attempts[conversation] += 1
+            if conversation == targets[0]:
+                with SqliteDatabase(ledger.path).connect() as db:
+                    deadline = db.execute(
+                        "SELECT deadline_at FROM stages WHERE stage='image:1' "
+                        "AND json_extract(target,'$.id')=?",
+                        (conversation.id,),
+                    ).fetchone()[0]
+                retry_deadlines.append(deadline)
+            active += 1
+            peak = max(peak, active)
+            if active == cap:
+                blocked.set()
+            try:
+                await release.wait()
+                if conversation == targets[0] and attempts[conversation] == 1:
+                    try:
+                        async with delivery_phase("upload_complete"):
+                            raise QQOfficialApiError(
+                                http_status=400,
+                                api_code="850027",
+                                message="upload timeout",
+                                trace_id=None,
+                            )
+                    except QQDeliveryPhaseError as error:
+                        return qq_official_exception_result(error)
+                return SendResult(delivered=True, message_id="image")
+            finally:
+                active -= 1
+
+    async def fetch(_url: str, _limit: int) -> bytes:
+        return b"fixture"
+
+    monkeypatch.setattr(
+        "ironsbot.services.bilibili.outbound_delivery._LARGE_IMAGE_BYTES", 1
+    )
+    ledger = SqliteDynamicDeliveryLedger(tmp_path / "ledger.sqlite")
+    messenger = Messenger()
+    delivery, _, subs = _delivery(messenger=messenger)
+    sender = BilibiliDynamicOutboundSender(
+        delivery,
+        cast("Any", subs),
+        ledger=ledger,
+        image_collage=ImageCollageService(fetch, lambda *_a, **_kw: b"test"),
+        combine_images=False,
+    )
+    item = _item()
+    task = asyncio.create_task(
+        sender.send(item, int(clock.now), 123, BiliPushTargets(targets, [], [], []))
+    )
+    try:
+        await asyncio.wait_for(blocked.wait(), 5)
+        with SqliteDatabase(ledger.path).connect() as db:
+            admitted = db.execute(
+                "SELECT COUNT(*) FROM stages WHERE stage='image:1' AND deadline_at>0"
+            ).fetchone()[0]
+        assert admitted == cap
+        assert (
+            len(messenger.calls) == count * 2
+        )  # Links and text do not queue for images.
+    finally:
+        release.set()
+        await task
+    assert peak == cap
+    assert attempts == Counter(
+        {target: 2 if target == targets[0] else 1 for target in targets}
+    )
+    assert clock.waits == [2.0]
+    assert len(retry_deadlines) == SECOND_ATTEMPT
+    assert retry_deadlines[0] == retry_deadlines[1]
+    assert ledger.state_counts(item["id_str"]) == {"success": count * 3}
 
 
 @pytest.mark.asyncio

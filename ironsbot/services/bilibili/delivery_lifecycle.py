@@ -18,6 +18,7 @@ from ironsbot.core.delivery_attempt import (
     delivery_progress,
 )
 from ironsbot.core.outbound import DeliveryFailureKind, SendResult
+from ironsbot.core.platform import reference_digest
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -207,11 +208,13 @@ class OrderedStages:
             failure_kind=DeliveryFailureKind.UNCERTAIN,
         )
 
-    async def run(
+    async def run(  # noqa: C901 - preserve distinct timeout and receipt outcomes
         self,
         target: ConversationRef,
         stage: str,
         operation: Callable[[], Awaitable[None]],
+        *,
+        on_worker: Callable[[asyncio.Future[None]], None] | None = None,
     ) -> None:
         if (owner_gate := _OWNER_GATE.get()) is not None and owner_gate.closed:
             raise DeliveryOwnershipLostError
@@ -235,6 +238,8 @@ class OrderedStages:
             delivery_progress.reset(marker)
         _WORKERS.add(worker)
         worker.add_done_callback(_drained)
+        if on_worker is not None:
+            on_worker(worker)
         if (owned_workers := _OWNED_WORKERS.get()) is not None:
             owned_workers[worker] = (target, progress)
         try:
@@ -262,3 +267,36 @@ class OrderedStages:
             if not progress.safe_to_retry:
                 self.expire(target, stage)
             raise
+
+    async def run_admitted(
+        self,
+        target: ConversationRef,
+        stage: str,
+        operation: Callable[[], Awaitable[None]],
+        slots: asyncio.Semaphore,
+        *,
+        allowed: Callable[[], bool],
+    ) -> None:
+        queued = time.monotonic()
+        await slots.acquire()
+        assigned = False
+
+        def attach(worker: asyncio.Future[None]) -> None:
+            nonlocal assigned
+            assigned = True
+            worker.add_done_callback(lambda _: slots.release())
+
+        try:
+            if allowed():
+                _LOGGER.info(
+                    "Bilibili large image admitted: dynamic=%s unit=%s "
+                    "target=%s queue_s=%.3f",
+                    self.dynamic_id,
+                    stage,
+                    reference_digest(target.id),
+                    time.monotonic() - queued,
+                )
+                await self.run(target, stage, operation, on_worker=attach)
+        finally:
+            if not assigned:
+                slots.release()

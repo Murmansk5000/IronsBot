@@ -165,7 +165,11 @@ class ImageCollageService:
         return await self._prepare_assets(await self._download_assets(normalized))
 
     async def prepare_bytes(
-        self, images: Sequence[bytes], *, horizontal: bool = False
+        self,
+        images: Sequence[bytes],
+        *,
+        horizontal: bool = False,
+        avoid_growth: bool = False,
     ) -> tuple[PreparedImage, ...]:
         """Prepare downloaded images with the same fallback as URL inputs."""
         assets: list[_DownloadedAsset] = []
@@ -178,16 +182,25 @@ class ImageCollageService:
                 _LOGGER.warning("Image inspection unavailable; using original image")
                 animated = None
             assets.append((content, content, animated))
-        return await self._prepare_assets(assets, horizontal=horizontal)
+        return await self._prepare_assets(
+            assets, horizontal=horizontal, avoid_growth=avoid_growth
+        )
 
     async def _prepare_assets(
-        self, assets: Sequence[_DownloadedAsset], *, horizontal: bool = False
+        self,
+        assets: Sequence[_DownloadedAsset],
+        *,
+        horizontal: bool = False,
+        avoid_growth: bool = False,
     ) -> tuple[PreparedImage, ...]:
         outputs: list[PreparedImage] = []
         for group, animated in _partition_groups(assets):
             outputs.extend(
                 await self._prepare_group(
-                    group, animated=animated, horizontal=horizontal
+                    group,
+                    animated=animated,
+                    horizontal=horizontal,
+                    avoid_growth=avoid_growth,
                 )
             )
         return tuple(outputs)
@@ -254,6 +267,7 @@ class ImageCollageService:
         *,
         animated: bool | None,
         horizontal: bool = False,
+        avoid_growth: bool = False,
     ) -> tuple[PreparedImage, ...]:
         if animated is None or len(group) == 1:
             return (_original_image(group[0][0]),)
@@ -286,6 +300,17 @@ class ImageCollageService:
                 )
                 for source, _content in group
             )
+        if avoid_growth:
+            original_bytes = sum(len(part) for _, part in group)
+            use_originals = len(content) > original_bytes
+            _LOGGER.info(
+                "Image collage size: originals_mib=%.2f collage_mib=%.2f selection=%s",
+                original_bytes / (1024**2),
+                len(content) / (1024**2),
+                "originals" if use_originals else "collage",
+            )
+            if use_originals:
+                return tuple(_original_image(source) for source, _ in group)
         return (
             PreparedImage(
                 content=content,

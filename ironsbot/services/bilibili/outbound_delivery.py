@@ -15,12 +15,14 @@ from ironsbot.core.delivery_attempt import (
     reuse_media_uploads,
 )
 from ironsbot.core.outbound import (
+    BinaryImagePart,
     DeliveryFailureKind,
+    MessagePart,
     OutboundMessage,
     SendResult,
     TextPart,
 )
-from ironsbot.core.platform import ConversationRef, reference_digest
+from ironsbot.core.platform import ConversationRef, Platform, reference_digest
 from ironsbot.services.bilibili import delivery_logging as diagnostics
 from ironsbot.services.bilibili import delivery_notices, image_messages
 from ironsbot.services.bilibili.conversation_queue import (
@@ -102,6 +104,8 @@ FULL_DYNAMIC_CONTENT_FAILURE_ACTION = "Bilibili dynamic content delivery failure
 HistoryQueryChecker = Callable[[ConversationRef], bool]
 _LOGGER = logging.getLogger(__name__)
 FailureKey = tuple[ConversationRef, str]
+_LARGE_IMAGE_BYTES = 8 * 1024**2
+_LARGE_IMAGE_UPLOAD_LIMIT = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,6 +274,7 @@ class BilibiliDynamicOutboundSender:
             self.ledger, dynamic_id, failures, completed, spawn=self.spawn
         )
         preparation_rounds: dict[str, int] = {}
+        large_image_slots = asyncio.Semaphore(_LARGE_IMAGE_UPLOAD_LIMIT)
         stage_allowed = stage_policy.allowed
 
         async def prepared_message(stage: str) -> OutboundMessage | None:
@@ -334,6 +339,37 @@ class BilibiliDynamicOutboundSender:
                     self.ledger.finish(dynamic_id, conversation, "image", failure)
             failures[(conversation, "image")] = failure
 
+        async def send_image_unit(
+            conversation: ConversationRef,
+            stage: str,
+            part: MessagePart,
+            *,
+            limited: bool,
+        ) -> None:
+            async def send_part() -> None:
+                await self._send_content(
+                    OutboundMessage((part,)),
+                    conversation,
+                    failures,
+                    dynamic_id=dynamic_id,
+                    stage=stage,
+                )
+
+            if limited:
+                await ordered.run_admitted(
+                    conversation,
+                    stage,
+                    send_part,
+                    large_image_slots,
+                    allowed=lambda: (
+                        stage_allowed(conversation, "image")
+                        and eligible(conversation, stage)
+                    ),
+                )
+            else:
+                await ordered.run(conversation, stage, send_part)
+            ordered.record_completion(conversation, stage)
+
         async def send_images(conversation: ConversationRef) -> None:
             if (
                 not stage_allowed(conversation, "image")
@@ -355,25 +391,26 @@ class BilibiliDynamicOutboundSender:
                 return
             if ordered.failed(conversation, "image"):
                 return
+            limited = (
+                conversation.platform is Platform.QQ_OFFICIAL
+                and sum(
+                    len(part.content)
+                    for part in image_message.parts
+                    if isinstance(part, BinaryImagePart)
+                )
+                >= _LARGE_IMAGE_BYTES
+            )
             if self.ledger is None or self.ledger.image_units(
-                dynamic_id, conversation, len(image_message.parts)
+                dynamic_id,
+                conversation,
+                len(image_message.parts),
+                separate_upload_budget=limited,
             ):
                 failures.pop((conversation, "image"), None)
             for index, part in enumerate(image_message.parts, 1):
                 stage = f"image:{index}"
                 if eligible(conversation, stage):
-                    await ordered.run(
-                        conversation,
-                        stage,
-                        lambda part=part, stage=stage: self._send_content(
-                            OutboundMessage((part,)),
-                            conversation,
-                            failures,
-                            dynamic_id=dynamic_id,
-                            stage=stage,
-                        ),
-                    )
-                    ordered.record_completion(conversation, stage)
+                    await send_image_unit(conversation, stage, part, limited=limited)
                 if not ordered.advance(conversation, stage) or not stage_allowed(
                     conversation, "image"
                 ):

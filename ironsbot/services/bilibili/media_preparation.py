@@ -140,7 +140,7 @@ class _Preparation:
         if self.combine:
             images = tuple(dict.fromkeys(images))
         prepared = (
-            await self.collage.prepare_bytes(images)
+            await self.collage.prepare_bytes(images, avoid_growth=True)
             if self.combine and len(images) > 1
             else tuple(_original_image(image) for image in images)
         )
