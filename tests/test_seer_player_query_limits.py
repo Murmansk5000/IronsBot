@@ -5,8 +5,9 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
+from ironsbot.config.models.seer import SeerConfig
 from ironsbot.core.platform import ActorRef, Platform
-from ironsbot.core.time import TZ_CN
+from ironsbot.core.time import TZ_CN, now
 from ironsbot.integrations.storage.player_bindings import SqlitePlayerBindingStore
 from ironsbot.integrations.storage.player_query_limits import (
     SqlitePlayerQueryLimitStore,
@@ -17,7 +18,8 @@ from ironsbot.services.seer.player_service import (
     PlayerQueryResult,
     PlayerService,
 )
-from ironsbot.services.seer.player_shortcuts import PlayerShortcutCommand
+from ironsbot.services.seer.player_service_models import PlayerBaseSnapshot
+from ironsbot.services.seer.player_shortcut_contracts import PlayerShortcutCommand
 from ironsbot.services.seer.query_result import QueryReply
 from ironsbot.services.seer.rank_models import RankLookupCost, RankLookupResult
 
@@ -45,7 +47,7 @@ def _config(**overrides: object) -> SimpleNamespace:
     values: dict[str, object] = {
         "enabled": True,
         "bound_default_daily_limit": 2,
-        "other_target_action_daily_limit": 1,
+        "bound_other_daily_limit": 1,
         "unbound_daily_limit": 1,
         "superuser_bypass": True,
     }
@@ -98,7 +100,7 @@ def test_unbound_daily_quota_is_recorded_only_when_consumed(tmp_path: Path) -> N
     assert "额度已用完（1 次）" in denied.message
     assert "仍可查看已有缓存" in denied.message
     assert "可从 1 次提升至 10 次" in denied.message
-    assert "首次成功查询时可按提示设为默认米米号" in denied.message
+    assert "成功查询时可按提示设为默认米米号" in denied.message
 
 
 def test_unbound_quota_omits_upgrade_hint_when_binding_does_not_increase_limit(
@@ -129,7 +131,7 @@ def test_unbound_quota_omits_upgrade_hint_when_binding_does_not_increase_limit(
     )
 
     assert not denied.allowed
-    assert "首次成功查询时可按提示设为默认米米号" not in denied.message
+    assert "成功查询时可按提示设为默认米米号" not in denied.message
 
 
 def test_bound_default_budget_is_shared_by_player_actions(tmp_path: Path) -> None:
@@ -243,11 +245,7 @@ def test_player_query_consumes_quota_only_after_its_reply_is_returned(
 ) -> None:
     bindings = SqlitePlayerBindingStore(tmp_path / "bindings.sqlite")
     quota = _quota(tmp_path, bindings)
-    config = SimpleNamespace(
-        player=SimpleNamespace(
-            binding=SimpleNamespace(change_cooldown_days=3),
-        )
-    )
+    config = SeerConfig()
     service = PlayerService(
         cast("Any", config),
         cast("Any", object()),
@@ -321,12 +319,7 @@ def test_player_query_prefers_live_until_quota_then_uses_cache(
         unbound_daily_limit=2,
         bound_default_daily_limit=10,
     )
-    config = SimpleNamespace(
-        player=SimpleNamespace(
-            binding=SimpleNamespace(change_cooldown_days=3),
-            background_refresh=SimpleNamespace(cache_ttl_seconds=300.0),
-        )
-    )
+    config = SeerConfig()
     service = PlayerService(
         cast("Any", config),
         cast("Any", object()),
@@ -349,6 +342,14 @@ def test_player_query_prefers_live_until_quota_then_uses_cache(
                     more_info=object(),
                     player_message=f"live-{live_calls}",
                     section_plan=cast("Any", object()),
+                    base_snapshot=PlayerBaseSnapshot(
+                        DEFAULT_PLAYER_ID,
+                        SimpleNamespace(nick="tester"),
+                        object(),
+                        None,
+                        "",
+                        now().timestamp(),
+                    ),
                 )
             )
 
@@ -400,14 +401,7 @@ def test_player_detail_uses_valid_cache_without_quota_or_live_request(
             return latest
 
     service = PlayerService(
-        cast(
-            "Any",
-            SimpleNamespace(
-                player=SimpleNamespace(
-                    binding=SimpleNamespace(change_cooldown_days=3)
-                )
-            ),
-        ),
+        SeerConfig(),
         cast("Any", object()),
         bindings,
         cast("Any", object()),
@@ -424,10 +418,10 @@ def test_player_detail_uses_valid_cache_without_quota_or_live_request(
             _command: PlayerShortcutCommand,
             _player_id: int,
             *,
-            group_id: int | None,
+            conversation: object | None,
             anchor_only: bool,
         ) -> QueryReply:
-            assert group_id is None
+            assert conversation is None
             assert not anchor_only
             nonlocal latest, live_calls
             live_calls += 1
@@ -470,14 +464,7 @@ def test_exhausted_shortcut_returns_valid_detail_cache_without_live_lookup(
             return latest
 
     service = PlayerService(
-        cast(
-            "Any",
-            SimpleNamespace(
-                player=SimpleNamespace(
-                    binding=SimpleNamespace(change_cooldown_days=3)
-                )
-            ),
-        ),
+        SeerConfig(),
         cast("Any", object()),
         bindings,
         cast("Any", object()),
@@ -492,10 +479,10 @@ def test_exhausted_shortcut_returns_valid_detail_cache_without_live_lookup(
             _command: PlayerShortcutCommand,
             _player_id: int,
             *,
-            group_id: int | None,
+            conversation: object | None,
             _anchor_only: bool,
         ) -> QueryReply:
-            assert group_id is None
+            assert conversation is None
             nonlocal live_calls
             live_calls += 1
             return QueryReply(
@@ -518,7 +505,7 @@ def test_exhausted_shortcut_returns_valid_detail_cache_without_live_lookup(
         service._shortcut_live = fetch_live  # type: ignore[method-assign]
         reply = await service.shortcut(
             PlayerShortcutCommand(kind="collection", player_id=DEFAULT_PLAYER_ID),
-            USER_ID,
+            ACTOR,
         )
         assert reply.text == "cached reply"
 
@@ -541,11 +528,7 @@ def test_initial_binding_choice_uses_the_default_player_quota(
         player_id=OTHER_PLAYER_ID,
         action_key="player",
     ).allowed
-    config = SimpleNamespace(
-        player=SimpleNamespace(
-            binding=SimpleNamespace(change_cooldown_days=3),
-        )
-    )
+    config = SeerConfig()
     service = PlayerService(
         cast("Any", config),
         cast("Any", object()),
@@ -593,11 +576,7 @@ def test_player_query_rechecks_budget_when_it_leaves_the_queue(
 ) -> None:
     bindings = SqlitePlayerBindingStore(tmp_path / "bindings.sqlite")
     quota = _quota(tmp_path, bindings)
-    config = SimpleNamespace(
-        player=SimpleNamespace(
-            binding=SimpleNamespace(change_cooldown_days=3),
-        )
-    )
+    config = SeerConfig()
     queried = False
 
     class _Queue:

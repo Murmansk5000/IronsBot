@@ -11,6 +11,8 @@ from sqlalchemy.exc import OperationalError
 from sqlmodel import Session as SQLModelSession
 from sqlmodel import select
 
+from ironsbot.core.text_matching import TextMatchRule
+
 from .normalization import normalize_key
 from .orm import MintmarkClassAliasORM, MintmarkSeriesMemberORM
 
@@ -80,17 +82,11 @@ def _mintmark_type_description(mintmark: MintmarkORM) -> str:
     elif attr.atk and attr.sp_atk:
         strings.append("双攻")
 
-    if (
-        attr.atk >= _ATTACK_MARK_THRESHOLD
-        or attr.sp_atk >= _ATTACK_MARK_THRESHOLD
-    ):
+    if attr.atk >= _ATTACK_MARK_THRESHOLD or attr.sp_atk >= _ATTACK_MARK_THRESHOLD:
         strings.append("攻")
     if attr.spd >= _SPEED_MARK_THRESHOLD:
         strings.append("速")
-    if (
-        attr.def_ >= _DEFENSE_MARK_THRESHOLD
-        or attr.sp_def >= _DEFENSE_MARK_THRESHOLD
-    ):
+    if attr.def_ >= _DEFENSE_MARK_THRESHOLD or attr.sp_def >= _DEFENSE_MARK_THRESHOLD:
         strings.append("盾")
     if attr.hp >= _HP_MARK_THRESHOLD:
         strings.append("体")
@@ -166,8 +162,7 @@ def _select_highest_metric(
     metric: str,
 ) -> tuple[MintmarkORM, ...]:
     values = [
-        (mintmark, _mintmark_metric_value(mintmark, metric))
-        for mintmark in mintmarks
+        (mintmark, _mintmark_metric_value(mintmark, metric)) for mintmark in mintmarks
     ]
     values = [(mintmark, value) for mintmark, value in values if value > 0]
     if not values:
@@ -184,18 +179,6 @@ def _mintmark_metric_value(mintmark: MintmarkORM, metric: str) -> int:
     if metric == "dual_def":
         return attr.def_ + attr.sp_def
     return int(getattr(attr, metric, 0))
-
-
-def _resolve_unique_partial_mintmark_class_id(
-    classes: Iterable[MintmarkClassCategoryORM],
-    normalized_prefix: str,
-) -> list[int]:
-    matches = [
-        mintmark_class.id
-        for mintmark_class in classes
-        if normalized_prefix in normalize_key(mintmark_class.name)
-    ]
-    return matches if len(matches) == 1 else []
 
 
 def _is_mintmark_type_query(query: str) -> bool:
@@ -232,14 +215,9 @@ def _mintmark_type_matches(description: str, query: str) -> bool:
     if query == "盾":
         return "盾" in description
 
-    required = {
-        char
-        for char in ("物", "特", "攻", "速", "盾", "体")
-        if char in query
-    }
+    required = {char for char in ("物", "特", "攻", "速", "盾", "体") if char in query}
     return bool(required) and all(
-        _mintmark_type_part_matches(description, char)
-        for char in required
+        _mintmark_type_part_matches(description, char) for char in required
     )
 
 
@@ -269,36 +247,32 @@ def resolve_custom_mintmark_series(
 
     ids: list[int] = []
     type_query = ""
-    normalized_arg = normalize_key(arg)
-    exact_members = [
-        member for member in members if normalize_key(member.name) == normalized_arg
-    ]
+    rule = TextMatchRule(normalize_key)
+    exact_members = rule.select(
+        arg, members, names=lambda member: (member.name,), allow_partial=False
+    ).matches
     if exact_members:
         ids = sorted({member.target_id for member in exact_members})
     elif (parsed := _parse_series_ordinal_arg(arg)) is not None:
         raw_prefix, ordinal = parsed
-        series_ids = sorted(
-            {
-                member.target_id
-                for member in members
-                if normalize_key(member.name) == normalize_key(raw_prefix)
-            }
-        )
+        series_ids = _custom_series_ids(members, raw_prefix)
         if 0 < ordinal <= len(series_ids):
             ids = [series_ids[ordinal - 1]]
     else:
         for raw_prefix, candidate_type_query in _iter_series_type_splits(arg):
-            series_ids = sorted(
-                {
-                    member.target_id
-                    for member in members
-                    if normalize_key(member.name) == normalize_key(raw_prefix)
-                }
-            )
+            series_ids = _custom_series_ids(members, raw_prefix)
             if series_ids:
                 ids = series_ids
                 type_query = candidate_type_query
                 break
+        ids = ids or sorted(
+            {
+                member.target_id
+                for member in rule.select(
+                    arg, members, names=lambda member: (member.name,)
+                ).matches
+            }
+        )
 
     result = tuple(
         mintmark
@@ -315,6 +289,24 @@ def resolve_custom_mintmark_series(
             type_query,
         )
     )
+
+
+def _custom_series_ids(
+    members: Iterable[MintmarkSeriesMemberORM], prefix: str
+) -> list[int]:
+    groups: dict[str, set[int]] = {}
+    for member in members:
+        groups.setdefault(normalize_key(member.name), set()).add(member.target_id)
+    rule = TextMatchRule(normalize_key)
+    exact = rule.select(prefix, groups, names=lambda name: (name,), allow_partial=False)
+    matched = (
+        exact
+        if exact.matches
+        else rule.select(prefix, groups, names=lambda name: (name,))
+    )
+    if matched.kind == "partial" and len(matched.matches) != 1:
+        return []
+    return sorted({id_ for name in matched.matches for id_ in groups[name]})
 
 
 class MintmarkSeriesResolver:
@@ -401,9 +393,7 @@ class MintmarkSeriesResolver:
         if not self.merge_connected:
             return mintmarks
         return [
-            mintmark
-            for mintmark in mintmarks
-            if not mintmark.connected_universal_parts
+            mintmark for mintmark in mintmarks if not mintmark.connected_universal_parts
         ]
 
     def _resolve_class_ids(
@@ -416,38 +406,31 @@ class MintmarkSeriesResolver:
             logger.warning(f"{self!r}: 未找到数据数据库会话")
             return []
 
-        normalized_prefix = normalize_key(raw_prefix)
-        candidates = {normalized_prefix}
-        if not normalized_prefix.endswith("系列"):
-            candidates.add(normalize_key(f"{raw_prefix}系列"))
-
         classes = data_session.exec(select(MintmarkClassCategoryORM)).all()
-        class_ids: list[int] = [
-            mintmark_class.id
-            for mintmark_class in classes
-            if normalize_key(mintmark_class.name) in candidates
-        ]
-        if class_ids:
-            return class_ids
-
+        labels: dict[int, list[str]] = {
+            item.id: [item.name, item.name.removesuffix("系列")] for item in classes
+        }
         alias_session = sessions.get(self.alias_db)
-        if alias_session is None:
-            logger.warning(f"{self!r}: 未找到别名数据库会话")
-            return _resolve_unique_partial_mintmark_class_id(classes, normalized_prefix)
-
-        try:
-            aliases = alias_session.exec(select(MintmarkClassAliasORM)).all()
-        except OperationalError:
-            logger.exception("MintmarkSeriesResolver failed to load aliases")
-            return _resolve_unique_partial_mintmark_class_id(classes, normalized_prefix)
-
-        class_ids.extend(
-            alias.target_id
-            for alias in aliases
-            if normalize_key(alias.name) in candidates
+        if alias_session is not None:
+            try:
+                aliases = alias_session.exec(select(MintmarkClassAliasORM)).all()
+            except OperationalError:
+                logger.exception("MintmarkSeriesResolver failed to load aliases")
+            else:
+                for alias in aliases:
+                    if alias.target_id in labels:
+                        labels[alias.target_id].extend(
+                            (alias.name, alias.name.removesuffix("系列"))
+                        )
+        rule = TextMatchRule(normalize_key)
+        exact = rule.select(
+            raw_prefix, labels, names=labels.__getitem__, allow_partial=False
         )
-
-        return class_ids or _resolve_unique_partial_mintmark_class_id(
-            classes,
-            normalized_prefix,
+        result = (
+            exact
+            if exact.matches
+            else rule.select(raw_prefix, labels, names=labels.__getitem__)
         )
+        if result.kind == "partial" and len(result.matches) != 1:
+            return []
+        return list(result.matches)

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 from seerapi_models import MintmarkClassCategoryORM, MintmarkORM
 from seerapi_models.mintmark import MintmarkMaxAttrORM, UniversalPartORM
+from sqlalchemy import text
 from sqlmodel import Session, SQLModel, create_engine
 
 from ironsbot.config.models.seer import MintmarkQueryConfig
@@ -83,6 +84,7 @@ def _service(data: FakeData) -> MintmarkQueryService:
         cast("SeerImageSource", FakeImages()),
         merge_connected=True,
     )
+
 
 def test_mintmark_query_config_merges_connected_by_default() -> None:
     assert MintmarkQueryConfig().merge_connected is True
@@ -252,15 +254,11 @@ def test_connected_mintmarks_remain_separate_when_merge_disabled() -> None:
     assert format_mintmark_choice_description(
         views[0],
         merge_connected=False,
-    ).startswith(
-        "45001，关联41606"
-    )
+    ).startswith("45001，关联41606")
     assert format_mintmark_choice_description(
         views[1],
         merge_connected=False,
-    ).startswith(
-        "41606，关联45001"
-    )
+    ).startswith("41606，关联45001")
 
 
 @pytest.mark.asyncio
@@ -315,6 +313,8 @@ async def test_mintmark_series_query_preloads_connected_relationships() -> None:
                 ),
             )
         )
+        session.commit()
+        session.execute(text("DROP TABLE api_metadata"))
         session.commit()
 
     data = SeerDatabase(databases, merge_connected_mintmarks=True)

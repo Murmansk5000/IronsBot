@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock
 
+from ironsbot.core.action_categories import RequestCategory
 from ironsbot.core.semantic_requests import ActionDefinition
 from ironsbot.services.seer.player_detail_extensions import (
     PlayerDetailExtensionAction,
@@ -61,8 +62,9 @@ def test_plan_player_query_sections_maps_configured_sections() -> None:
     )
 
 
-def test_player_detail_prompt_assigns_standard_menu_numbers_in_registration_order(
-) -> None:
+def test_player_detail_prompt_assigns_standard_menu_numbers_in_registration_order() -> (
+    None
+):
     extension = PlayerDetailExtensionAction(
         id="private_action",
         feature="private_feature",
@@ -70,7 +72,9 @@ def test_player_detail_prompt_assigns_standard_menu_numbers_in_registration_orde
         aliases=("private",),
         command_help_id="private.action",
         query=AsyncMock(return_value=QueryReply(text="ok")),
-        action=ActionDefinition("private_action", "private action"),
+        action=ActionDefinition(
+            "private_action", "private action", category=RequestCategory.OTHER_NETWORK
+        ),
     )
 
     plan = plan_player_detail_prompt(
@@ -91,11 +95,11 @@ def test_player_detail_prompt_assigns_standard_menu_numbers_in_registration_orde
         ),
         prompt_lines=(
             "回复数字查看详情：",
-            "1.【收集】",
-            "2.【巅峰】",
-            "3.【群星牌】",
-            "4.【private action】",
-            "0.【退出】",
+            "1. 【收集】",
+            "2. 【巅峰】",
+            "3. 【群星牌】",
+            "4. 【private action】",
+            "0. 【退出】",
         ),
         builtin_selections=(
             ("1", PLAYER_COLLECTION_KEY),
@@ -115,7 +119,9 @@ def test_player_detail_prompt_uses_registered_extension_actions() -> None:
         aliases=("private",),
         command_help_id="private.action",
         query=AsyncMock(return_value=QueryReply(text="ok")),
-        action=ActionDefinition("private_action", "private action"),
+        action=ActionDefinition(
+            "private_action", "private action", category=RequestCategory.OTHER_NETWORK
+        ),
     )
 
     plan = plan_player_detail_prompt(
@@ -130,9 +136,9 @@ def test_player_detail_prompt_uses_registered_extension_actions() -> None:
         accepted_commands=("1", "2", "0"),
         prompt_lines=(
             "回复数字查看详情：",
-            "1.【巅峰】",
-            "2.【private action】",
-            "0.【退出】",
+            "1. 【巅峰】",
+            "2. 【private action】",
+            "0. 【退出】",
         ),
         builtin_selections=(("1", PLAYER_PEAK_KEY),),
         extension_selections=(("2", "private_action"),),

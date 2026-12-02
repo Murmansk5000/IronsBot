@@ -37,6 +37,15 @@ _SCHEMA = (
     "ON dynamics (uid, pub_ts DESC)",
 )
 
+_DELIVERY_CLAIM_COLUMNS = {
+    "delivery_claimed_at": "delivery_claimed_at REAL NOT NULL DEFAULT 0",
+}
+_SUMMARY_COLUMNS = {
+    "summary": "summary TEXT NOT NULL DEFAULT ''",
+    "summary_generated_by_ai": ("summary_generated_by_ai INTEGER NOT NULL DEFAULT 0"),
+}
+DEFAULT_DELIVERY_CLAIM_SECONDS = 120.0
+
 
 def _ensure_dynamic_columns(conn: sqlite3.Connection) -> None:
     ensure_sqlite_columns(
@@ -49,7 +58,28 @@ def _ensure_dynamic_columns(conn: sqlite3.Connection) -> None:
     )
 
 
-_MIGRATIONS = (SqliteMigration(1, _SCHEMA, _ensure_dynamic_columns),)
+def _ensure_delivery_claim_columns(conn: sqlite3.Connection) -> None:
+    ensure_sqlite_columns(
+        conn,
+        table_name="dynamics",
+        columns=_DELIVERY_CLAIM_COLUMNS,
+    )
+
+
+def _ensure_summary_columns(conn: sqlite3.Connection) -> None:
+    ensure_sqlite_columns(
+        conn,
+        table_name="dynamics",
+        columns=_SUMMARY_COLUMNS,
+    )
+
+
+_MIGRATIONS = (
+    SqliteMigration(1, _SCHEMA, _ensure_dynamic_columns),
+    SqliteMigration(2, callback=_ensure_delivery_claim_columns),
+    SqliteMigration(3, callback=_ensure_summary_columns),
+    SqliteMigration(4, callback=_ensure_summary_columns),
+)
 
 
 def _record_from_row(row: sqlite3.Row) -> DynamicHistoryRecord | None:
@@ -68,6 +98,8 @@ def _record_from_row(row: sqlite3.Row) -> DynamicHistoryRecord | None:
             bool(row["pushed"]),
             bool(row["suppressed"]),
             str(row["suppression_reason"] or ""),
+            str(row["summary"] or ""),
+            bool(row["summary_generated_by_ai"]),
         )
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as e:
         _LOGGER.warning("failed to parse Bilibili dynamic history row: %s", e)
@@ -107,13 +139,28 @@ class SqliteBiliDynamicHistoryStore:
                     REPLACE INTO checkpoints (uid, pub_ts, updated_at)
                     VALUES (?, ?, ?)
                     """,
-                    [
-                        (uid, pub_time, time.time())
-                        for uid, pub_time in cleaned.items()
-                    ],
+                    [(uid, pub_time, time.time()) for uid, pub_time in cleaned.items()],
                 )
         except sqlite3.Error as e:
             _LOGGER.warning("failed to write Bilibili checkpoints: %s", e)
+
+    def advance_checkpoint(self, uid: int, pub_ts: int) -> None:
+        if uid <= 0 or pub_ts <= 0:
+            return
+        try:
+            with self._database.connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO checkpoints (uid, pub_ts, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(uid) DO UPDATE SET
+                        pub_ts = MAX(checkpoints.pub_ts, excluded.pub_ts),
+                        updated_at = excluded.updated_at
+                    """,
+                    (uid, pub_ts, time.time()),
+                )
+        except sqlite3.Error as e:
+            _LOGGER.warning("failed to advance Bilibili checkpoint: %s", e)
 
     def save_item(  # noqa: PLR0913
         self,
@@ -152,6 +199,10 @@ class SqliteBiliDynamicHistoryStore:
                             WHEN excluded.suppression_reason != ''
                             THEN excluded.suppression_reason
                             ELSE dynamics.suppression_reason
+                        END,
+                        delivery_claimed_at = CASE
+                            WHEN excluded.pushed = 1 THEN 0
+                            ELSE dynamics.delivery_claimed_at
                         END,
                         updated_at = excluded.updated_at
                     """,
@@ -196,6 +247,47 @@ class SqliteBiliDynamicHistoryStore:
             suppression_reason=snapshot.suppression_reason,
         )
 
+    def save_summary(
+        self,
+        dynamic_id: str,
+        summary: str,
+        *,
+        generated_by_ai: bool,
+    ) -> None:
+        cleaned = summary.strip()
+        if not dynamic_id or not cleaned:
+            return
+        try:
+            with self._database.connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE dynamics
+                    SET summary = ?, summary_generated_by_ai = ?, updated_at = ?
+                    WHERE dynamic_id = ?
+                    """,
+                    (
+                        cleaned,
+                        1 if generated_by_ai else 0,
+                        time.time(),
+                        dynamic_id,
+                    ),
+                )
+        except sqlite3.Error as e:
+            _LOGGER.warning("failed to save Bilibili dynamic summary: %s", e)
+
+    def clear_summary(self, dynamic_id: str) -> None:
+        if not dynamic_id:
+            return
+        try:
+            with self._database.connect() as conn:
+                conn.execute(
+                    "UPDATE dynamics SET summary = '', summary_generated_by_ai = 0 "
+                    "WHERE dynamic_id = ?",
+                    (dynamic_id,),
+                )
+        except sqlite3.Error as e:
+            _LOGGER.warning("failed to clear Bilibili dynamic summary: %s", e)
+
     def list(
         self,
         *,
@@ -205,7 +297,8 @@ class SqliteBiliDynamicHistoryStore:
     ) -> list[DynamicHistoryRecord]:
         query = (
             "SELECT dynamic_id, uid, author_name, pub_ts, brief, raw_json, "
-            "pushed, suppressed, suppression_reason FROM dynamics"
+            "pushed, suppressed, suppression_reason, summary, "
+            "summary_generated_by_ai FROM dynamics"
         )
         params: list[int] = []
         uid_list = (
@@ -230,11 +323,7 @@ class SqliteBiliDynamicHistoryStore:
         except sqlite3.Error as e:
             _LOGGER.warning("failed to list Bilibili dynamic history: %s", e)
             return []
-        return [
-            record
-            for row in rows
-            if (record := _record_from_row(row)) is not None
-        ]
+        return [record for row in rows if (record := _record_from_row(row)) is not None]
 
     def get(self, dynamic_id: str) -> DynamicHistoryRecord | None:
         try:
@@ -242,7 +331,8 @@ class SqliteBiliDynamicHistoryStore:
                 row = conn.execute(
                     """
                     SELECT dynamic_id, uid, author_name, pub_ts, brief, raw_json,
-                        pushed, suppressed, suppression_reason
+                        pushed, suppressed, suppression_reason, summary,
+                        summary_generated_by_ai
                     FROM dynamics
                     WHERE dynamic_id = ?
                     """,
@@ -252,3 +342,44 @@ class SqliteBiliDynamicHistoryStore:
             _LOGGER.warning("failed to read Bilibili dynamic history item: %s", e)
             return None
         return _record_from_row(row) if row is not None else None
+
+    def try_claim_delivery(
+        self,
+        dynamic_id: str,
+        *,
+        claim_seconds: float = DEFAULT_DELIVERY_CLAIM_SECONDS,
+    ) -> bool:
+        """Atomically reserve an unpushed dynamic for one delivery attempt."""
+
+        now = time.time()
+        expired_before = now - max(float(claim_seconds), 0.0)
+        try:
+            with self._database.connect() as conn:
+                result = conn.execute(
+                    """
+                    UPDATE dynamics
+                    SET delivery_claimed_at = ?
+                    WHERE dynamic_id = ?
+                      AND pushed = 0
+                      AND delivery_claimed_at <= ?
+                    """,
+                    (now, dynamic_id, expired_before),
+                )
+                return result.rowcount == 1
+        except sqlite3.Error as e:
+            _LOGGER.warning("failed to claim Bilibili dynamic delivery: %s", e)
+            return False
+
+    def release_delivery_claim(self, dynamic_id: str) -> None:
+        try:
+            with self._database.connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE dynamics
+                    SET delivery_claimed_at = 0
+                    WHERE dynamic_id = ? AND pushed = 0
+                    """,
+                    (dynamic_id,),
+                )
+        except sqlite3.Error as e:
+            _LOGGER.warning("failed to release Bilibili dynamic delivery claim: %s", e)

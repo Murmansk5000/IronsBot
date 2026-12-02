@@ -6,12 +6,16 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ironsbot.core.commands import positive_int_list
+from ironsbot.core.platform import ConversationKind, ConversationRef
 from ironsbot.core.selection import (
     DEFAULT_SELECTION_FOOTER,
     SelectionMenuItem,
     format_selection_menu,
 )
-from ironsbot.core.time import normalize_daily_time
+from ironsbot.core.time import (
+    daily_time_parts_with_seconds,
+    normalize_daily_time_with_seconds,
+)
 from ironsbot.services.messaging.subscription_options import (
     schedule_key,
     schedule_label,
@@ -20,7 +24,6 @@ from ironsbot.services.messaging.subscriptions import (
     ACTIVITY_LEAD_HOURS_PREFERENCE,
     CRON_TIME_PREFERENCE,
     PushPreferenceType,
-    PushTargetType,
 )
 
 if TYPE_CHECKING:
@@ -30,15 +33,14 @@ if TYPE_CHECKING:
         PushSubscriptionRepository,
     )
 
-EligibleTargetIds = Callable[
-    [PushTargetType, set[str]],
-    dict[str, set[int]],
+EligibleConversations = Callable[
+    [ConversationKind, set[str]],
+    dict[str, set[ConversationRef]],
 ]
 
 DEFAULT_TEXT = "默认"
-TIME_INPUT_ERROR = (
-    "请输入 HH:MM 格式的时间，例如 22:30；输入“默认”恢复 TOML。"
-)
+PUSH_TIME_COMMANDS = ("推送时间", "提醒时间")
+TIME_INPUT_ERROR = "请输入 HH:MM 或 HH:MM:SS 时间，例如 22:30；输入“默认”恢复 TOML。"
 LEAD_INPUT_ERROR = "请输入正整数小时列表，例如 24,3,1；输入“默认”恢复 TOML。"
 
 
@@ -70,21 +72,19 @@ def lead_hours_text(values: list[int]) -> str:
 
 def _activity_time_option(
     *,
-    target_type: PushTargetType,
-    target_id: int,
+    conversation: ConversationRef,
     config: ActivityConfig,
     store: PushSubscriptionRepository,
-    eligible_target_ids: EligibleTargetIds,
+    eligible_conversations: EligibleConversations,
 ) -> PushTimeOption | None:
-    eligible = eligible_target_ids(target_type, {"seer_activity_push"})
-    if target_id not in eligible.get("seer_activity_push", set()):
+    eligible = eligible_conversations(conversation.kind, {"seer_activity_push"})
+    if conversation not in eligible.get("seer_activity_push", set()):
         return None
 
     key = "seer_activity_push"
     default_value = lead_hours_text(config.lead_hours)
     override = store.get_time_preference(
-        target_type,
-        target_id,
+        conversation,
         key,
         ACTIVITY_LEAD_HOURS_PREFERENCE,
     )
@@ -106,28 +106,26 @@ def _activity_time_option(
 
 def _schedule_time_options(
     *,
-    target_type: PushTargetType,
-    target_id: int,
+    conversation: ConversationRef,
     config: MessageConfig,
     store: PushSubscriptionRepository,
-    eligible_target_ids: EligibleTargetIds,
+    eligible_conversations: EligibleConversations,
 ) -> list[PushTimeOption]:
-    tasks = config.schedules
+    tasks = config.scheduled_actions
     features = {task.feature for task in tasks if task.enabled}
-    eligible = eligible_target_ids(target_type, features)
+    eligible = eligible_conversations(conversation.kind, features)
 
     options: list[PushTimeOption] = []
     for index, task in enumerate(tasks, start=1):
         if not task.enabled:
             continue
-        if target_id not in eligible.get(task.feature, set()):
+        if conversation not in eligible.get(task.feature, set()):
             continue
 
         key = schedule_key(index, task)
         default_value = task.time
         override = store.get_time_preference(
-            target_type,
-            target_id,
+            conversation,
             key,
             CRON_TIME_PREFERENCE,
         )
@@ -152,48 +150,45 @@ def _schedule_time_options(
     return options
 
 
-def build_push_time_options(  # noqa: PLR0913 - explicit catalog dependencies
-    target_type: PushTargetType,
-    target_id: int,
+def build_push_time_options(
+    conversation: ConversationRef,
     *,
     activity: ActivityConfig,
     config: MessageConfig,
     store: PushSubscriptionRepository,
-    eligible_target_ids: EligibleTargetIds,
+    eligible_conversations: EligibleConversations,
 ) -> list[PushTimeOption]:
     options: list[PushTimeOption] = []
     activity_option = _activity_time_option(
-        target_type=target_type,
-        target_id=target_id,
+        conversation=conversation,
         config=activity,
         store=store,
-        eligible_target_ids=eligible_target_ids,
+        eligible_conversations=eligible_conversations,
     )
     if activity_option is not None:
         options.append(activity_option)
     options.extend(
         _schedule_time_options(
-            target_type=target_type,
-            target_id=target_id,
+            conversation=conversation,
             config=config,
             store=store,
-            eligible_target_ids=eligible_target_ids,
+            eligible_conversations=eligible_conversations,
         )
     )
     return options
 
 
-def _push_time_menu_title(target_type: PushTargetType) -> str:
-    scope = "本群" if target_type == "group" else "私聊"
+def _push_time_menu_title(conversation: ConversationRef) -> str:
+    scope = "本群" if conversation.kind == "group" else "私聊"
     return f"请选择要修改时间的{scope}推送："
 
 
 def build_push_time_menu_prompt(
-    target_type: PushTargetType,
+    conversation: ConversationRef,
     options: list[PushTimeOption],
 ) -> str:
     return format_selection_menu(
-        title=_push_time_menu_title(target_type),
+        title=_push_time_menu_title(conversation),
         items=tuple(
             SelectionMenuItem(
                 label=option.label,
@@ -208,7 +203,7 @@ def build_push_time_menu_prompt(
 def push_time_value_prompt(option: PushTimeOption) -> str:
     if option.preference_type == CRON_TIME_PREFERENCE:
         return (
-            f"请输入“{option.label}”的新时间，格式 HH:MM。\n"
+            f"请输入“{option.label}”的新时间，格式 HH:MM 或 HH:MM:SS。\n"
             f"当前：{option.current_value}；默认：{option.default_value}。\n"
             "发送“默认”恢复 TOML，输入 0 退出。"
         )
@@ -224,7 +219,7 @@ def normalize_push_time_input(option: PushTimeOption, text: str) -> str | None:
     if value == DEFAULT_TEXT:
         return None
     if option.preference_type == CRON_TIME_PREFERENCE:
-        return normalize_daily_time(value, error_message=TIME_INPUT_ERROR)
+        return normalize_daily_time_with_seconds(value, error_message=TIME_INPUT_ERROR)
 
     lead_hours = positive_int_list(value)
     if not lead_hours:
@@ -232,7 +227,5 @@ def normalize_push_time_input(option: PushTimeOption, text: str) -> str | None:
     return lead_hours_text(lead_hours)
 
 
-def daily_time_parts_for_push(value: str) -> tuple[int, int]:
-    normalized = normalize_daily_time(value, error_message=TIME_INPUT_ERROR)
-    hour_text, minute_text = normalized.split(":", maxsplit=1)
-    return int(hour_text), int(minute_text)
+def daily_time_parts_for_push(value: str) -> tuple[int, int, int]:
+    return daily_time_parts_with_seconds(value, error_message=TIME_INPUT_ERROR)

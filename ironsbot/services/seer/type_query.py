@@ -2,107 +2,107 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from functools import partial
-from typing import TYPE_CHECKING
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol
 
-from ironsbot.services.seer.query_result import (
-    QueryChoice,
-    QueryReply,
-    QueryResult,
-)
+from ironsbot.services.seer.query_result import QueryChoice, QueryReply, QueryResult
+from ironsbot.services.seer.rendering.cache_key import render_request_cache_key
 from ironsbot.services.seer.type_calc import (
     TypeCombinationSnapshot,
     TypeMatchup,
-    load_custom_type_matchup,
-    load_type_matchup_by_id,
+    TypeMatchupDataset,
+    custom_type_matchup,
+    type_matchup_by_id,
 )
 
 if TYPE_CHECKING:
-    from seerapi_models.element_type import TypeCombinationORM
-
-    from ironsbot.services.seer.data import SeerDataAccess
+    from ironsbot.services.seer.render_cache import RenderCache
 
 TypeMatchupRenderer = Callable[[TypeMatchup], Awaitable[bytes]]
+
+
+class TypeMatchupRepository(Protocol):
+    def resolve(self, arg: str) -> tuple[TypeCombinationSnapshot, ...]: ...
+
+    def load_dataset(self) -> TypeMatchupDataset: ...
+
+
+@dataclass(frozen=True, slots=True)
+class TypeRenderSession:
+    repository: TypeMatchupRepository
+    render: TypeMatchupRenderer
+    cache: RenderCache
+
+
+TypeRenderSessionFactory = Callable[[], AbstractContextManager[TypeRenderSession]]
 PROMPT_MAX_ITEMS = 20
 NORMAL_TYPE_ID = 8
 NORMAL_TYPE_MESSAGE = "普通系不支持属性克制表查询，李在赣神魔"
 
 
 class TypeQueryService:
-    def __init__(
-        self,
-        data: SeerDataAccess,
-        render: TypeMatchupRenderer,
-    ) -> None:
-        self._data = data
-        self._render = render
+    def __init__(self, render_session: TypeRenderSessionFactory) -> None:
+        self._render_session = render_session
 
     async def search(self, arg: str) -> QueryResult[int]:
-        with self._data.resolve(self._data.type_combination, arg) as values:
-            combinations = tuple(values)
-            if not combinations:
-                target_id = None
-            elif len(combinations) == 1:
-                target = combinations[0]
-                if _contains_normal_type(target):
-                    return QueryResult(message=NORMAL_TYPE_MESSAGE)
-                target_id = int(target.id)
-            elif len(combinations) > PROMPT_MAX_ITEMS:
+        return await self._request(None, arg=arg)
+
+    async def select(self, type_id: int) -> QueryResult[int]:
+        return await self._request(type_id)
+
+    async def _request(self, type_id: int | None, *, arg: str = "") -> QueryResult[int]:
+        with self._render_session() as inputs:
+            # Exact text preserves resolver semantics and DIY presentation order.
+            key = render_request_cache_key("type_matchup", ("query-v1", type_id, arg))
+            entry = inputs.cache.entry("type_matchup", key)
+            if image := entry.get():
+                return QueryResult(reply=QueryReply(image=image))
+            result = await self._uncached(inputs, type_id, arg=arg)
+            if result.reply is not None and result.reply.image:
+                entry.put(result.reply.image)
+            return result
+
+    async def _uncached(
+        self, inputs: TypeRenderSession, type_id: int | None, *, arg: str
+    ) -> QueryResult[int]:
+        missing_message = (
+            f"❌未找到属性 {type_id}（这是一个bug，请反馈给开发者）"
+            if type_id is not None
+            else ""
+        )
+        if type_id is None:
+            combinations = inputs.repository.resolve(arg)
+            if len(combinations) > PROMPT_MAX_ITEMS:
                 return QueryResult(
                     message=f"重名超过{PROMPT_MAX_ITEMS}个，请重新检索关键词！"
                 )
-            else:
+            if len(combinations) > 1:
                 return QueryResult(
                     choices=tuple(
-                        QueryChoice(str(item.name), str(item.id), int(item.id))
+                        QueryChoice(item.name, str(item.id), item.id)
                         for item in combinations
                     )
                 )
-        if target_id is None:
-            with self._data.query(
-                partial(load_custom_type_matchup, arg=arg)
-            ) as matchup:
-                resolved_matchup = matchup
-            return (
-                QueryResult()
-                if resolved_matchup is None
-                else await self._render_matchup(resolved_matchup)
-            )
-        with self._data.query(
-            partial(load_type_matchup_by_id, type_id=target_id)
-        ) as matchup:
-            resolved_matchup = matchup
-        return (
-            QueryResult()
-            if resolved_matchup is None
-            else await self._render_matchup(resolved_matchup)
+            if combinations:
+                target = combinations[0]
+                if _contains_normal_type(target):
+                    return QueryResult(message=NORMAL_TYPE_MESSAGE)
+                type_id = target.id
+        dataset = inputs.repository.load_dataset()
+        matchup = (
+            custom_type_matchup(dataset, arg=arg)
+            if type_id is None
+            else type_matchup_by_id(dataset, type_id=type_id)
         )
-
-    async def select(self, type_id: int) -> QueryResult[int]:
-        with self._data.query(
-            partial(load_type_matchup_by_id, type_id=type_id)
-        ) as matchup:
-            if matchup is None:
-                return QueryResult(
-                    message=(
-                        f"❌未找到属性 {type_id}"
-                        "（这是一个bug，请反馈给开发者）"
-                    )
-                )
-            resolved_matchup = matchup
-        return await self._render_matchup(resolved_matchup)
-
-    async def _render_matchup(self, matchup: TypeMatchup) -> QueryResult[int]:
+        if matchup is None:
+            return QueryResult(message=missing_message)
         if _contains_normal_type(matchup.target):
             return QueryResult(message=NORMAL_TYPE_MESSAGE)
-        return QueryResult(
-            reply=QueryReply(image=await self._render(matchup))
-        )
+        return QueryResult(reply=QueryReply(image=await inputs.render(matchup)))
 
 
-def _contains_normal_type(
-    type_combination: TypeCombinationORM | TypeCombinationSnapshot,
-) -> bool:
+def _contains_normal_type(type_combination: TypeCombinationSnapshot) -> bool:
     return NORMAL_TYPE_ID in {
         type_combination.primary_id,
         type_combination.secondary_id,

@@ -1,121 +1,50 @@
 # SPDX-License-Identifier: MIT
+"""OneBot connection lookup after the shared policy selects an account."""
+
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from nonebot import get_bots
-from nonebot.adapters.onebot.v11 import Bot
-from nonebot.log import logger
+from ironsbot.core.platform import reference_digest
 
-from ironsbot.core.messaging import MessageTarget
-from ironsbot.core.platform import ConversationRef, Platform
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from ironsbot.config.models.messaging import BotRoutingConfig
-    from ironsbot.core.onebot_references import OneBotReferenceResolver
-
-
-def _connected_onebot_bots() -> dict[int, Bot]:
-    try:
-        bots = get_bots().values()
-    except Exception as e:  # noqa: BLE001
-        logger.warning(f"bot routing failed to list connected bots: {e}")
-        return {}
-    return {
-        int(bot.self_id): bot
-        for bot in bots
-        if isinstance(bot, Bot)
-    }
+    from ironsbot.core.platform import ConversationRef
+    from ironsbot.integrations.onebot.connections import (
+        OneBotConnection,
+        OneBotConnections,
+    )
+    from ironsbot.services.onebot_routing import OneBotRoutingPolicy
 
 
 @dataclass(frozen=True, slots=True)
 class BotRouter:
-    config: BotRoutingConfig
-    references: OneBotReferenceResolver
+    policy: OneBotRoutingPolicy
+    connections: OneBotConnections
 
-    def _configured_bot_id(self, target: MessageTarget) -> int | None:
-        if target.target_type == "group":
-            routes = self.config.groups
-            resolve = self.references.resolve_group
-        else:
-            routes = self.config.users
-            resolve = self.references.resolve_user
-
-        for target_ref, bot_ref in routes.items():
-            if resolve(
-                target_ref,
-                location=f"messaging.bot_routing.{target.target_type}s.{target_ref}",
-            ) == target.target_id:
-                return self.config.resolve_bot_reference(bot_ref)
-        return None
-
-    def default_bot(self) -> Bot | None:
-        connected = _connected_onebot_bots()
-        if not self.config.enabled:
-            return next(iter(connected.values()), None)
-
-        bot_id = (
-            self.config.resolve_bot_reference(self.config.default_bot)
-            if self.config.default_bot is not None
-            else None
-        )
-        if bot_id is not None:
-            if bot := connected.get(bot_id):
-                return bot
-            logger.warning(
-                "configured default bot is not connected: bot_self_id={}",
-                bot_id,
+    def for_conversation(
+        self, conversation: ConversationRef
+    ) -> OneBotConnection | None:
+        route = self.policy.resolve(conversation)
+        if route.bot_id is None:
+            logger.info(
+                "OneBot target has no configured account: kind=%s ref=%s reason=%s",
+                conversation.kind,
+                reference_digest(conversation.id),
+                route.reason,
             )
-        return next(iter(connected.values()), None)
-
-    def for_target(self, target: MessageTarget) -> Bot | None:
-        if not self.config.enabled:
-            return self.default_bot()
-
-        connected = _connected_onebot_bots()
-        routed_bot_id = self._configured_bot_id(target)
-        if routed_bot_id is not None:
-            if bot := connected.get(routed_bot_id):
-                return bot
-            logger.warning(
-                "routed bot is not connected: target_type={} target_id={} "
-                "bot_self_id={}; falling back to default bot",
-                target.target_type,
-                target.target_id,
-                routed_bot_id,
-            )
-
-        default_bot_id = (
-            self.config.resolve_bot_reference(self.config.default_bot)
-            if self.config.default_bot is not None
-            else None
-        )
-        if default_bot_id is not None and default_bot_id != routed_bot_id:
-            if bot := connected.get(default_bot_id):
-                return bot
-            logger.warning(
-                "default bot fallback is not connected: target_type={} target_id={} "
-                "bot_self_id={}; falling back to any OneBot bot",
-                target.target_type,
-                target.target_id,
-                default_bot_id,
-            )
-        return next(iter(connected.values()), None)
-
-    def for_conversation(self, conversation: ConversationRef) -> Bot | None:
-        """Route a platform-neutral OneBot conversation at the adapter edge."""
-
-        if (
-            conversation.platform is not Platform.ONEBOT
-            or not conversation.id.isdecimal()
-        ):
             return None
-        target_id = int(conversation.id)
-        if target_id <= 0:
-            return None
-        if conversation.kind == "private":
-            return self.for_target(MessageTarget("private", target_id))
-        if conversation.kind == "group":
-            return self.for_target(MessageTarget("group", target_id))
-        return None
+        bot = self.connections.get(str(route.bot_id))
+        if bot is None:
+            logger.warning(
+                "selected OneBot account is not connected: target_type=%s "
+                "target_ref=%s bot_ref=%s route=%s; delivery will be skipped",
+                conversation.kind,
+                reference_digest(conversation.id),
+                reference_digest(str(route.bot_id)),
+                route.reason,
+            )
+        return bot

@@ -15,6 +15,7 @@ from ironsbot.services.bilibili.auth import (
     build_bili_login_qrcode_message_parts,
     extract_bili_login_cookie,
 )
+from ironsbot.services.error_diagnostics import ErrorDiagnostic
 
 if TYPE_CHECKING:
     from ironsbot.core.tasks import TaskSpawner
@@ -25,13 +26,11 @@ LOGIN_QR_EXPIRE_SECONDS = 180
 LOGIN_QR_POLL_SUCCESS_CODE = 0
 LOGIN_QR_POLL_EXPIRED_CODE = 86038
 COOKIE_INCOMPLETE_NOTICE = (
-    "B站扫码已确认，但没有取得完整登录Cookie。"
-    "下次检测到登录失效时会重新发送二维码。"
+    "B站扫码已确认，但没有取得完整登录Cookie。下次检测到登录失效时会重新发送二维码。"
 )
 LOGIN_SUCCESS_NOTICE = "B站登录成功，Cookie已刷新。"
 LOGIN_POLL_ERROR_NOTICE = (
-    "B站扫码登录过程中发生错误。"
-    "下次检测到登录失效时会重新发送二维码。"
+    "B站扫码登录过程中发生错误。下次检测到登录失效时会重新发送二维码。"
 )
 
 
@@ -39,6 +38,8 @@ LOGIN_POLL_ERROR_NOTICE = (
 class BiliLoginNotice:
     text: str
     qrcode: LoginQrMessageParts | None = None
+    expires_at: float | None = None
+    diagnostic: ErrorDiagnostic | None = field(default=None, compare=False)
 
 
 @dataclass(slots=True)
@@ -51,7 +52,6 @@ class BiliLoginState:
 
 
 LoginNoticeSender = Callable[[BiliLoginNotice], Awaitable[None]]
-OnlineProbe = Callable[[], bool]
 LoginQrRequester = Callable[[], Awaitable[LoginQrRequest]]
 LoginQrPoller = Callable[[str], Awaitable[BiliLoginPollResponse]]
 
@@ -71,30 +71,29 @@ class BilibiliLoginService:
         reason: str = "",
         *,
         send_notice: LoginNoticeSender,
-        is_online: OnlineProbe,
         force: bool = False,
     ) -> None:
         self.state.required = True
         now = time.time()
-        if (
-            not force
-            and now - self.state.last_notice_at < self.cooldown_seconds
-        ):
+        if not force and now - self.state.last_notice_at < self.cooldown_seconds:
             return
-        if not is_online():
-            logger.warning("no bot online, cannot send Bilibili login QR")
-            return
-
         try:
             qrcode = await self._request_qrcode(send_notice)
         except Exception:
             logger.exception("Bilibili QR request failed")
             self.state.last_notice_at = now
-            await send_notice(BiliLoginNotice(_login_request_failed(reason)))
+            await send_notice(
+                BiliLoginNotice(
+                    _login_request_failed(reason),
+                    diagnostic=ErrorDiagnostic.background("B站二维码申请", "request"),
+                )
+            )
             return
 
         self.state.last_notice_at = now
-        await send_notice(BiliLoginNotice(_login_required(reason), qrcode))
+        await send_notice(
+            BiliLoginNotice(_login_required(reason), qrcode, self.state.expires_at)
+        )
 
     async def _request_qrcode(
         self,
@@ -139,7 +138,12 @@ class BilibiliLoginService:
                     )
                     if "SESSDATA=" not in cookie:
                         await send_notice(
-                            BiliLoginNotice(COOKIE_INCOMPLETE_NOTICE)
+                            BiliLoginNotice(
+                                COOKIE_INCOMPLETE_NOTICE,
+                                diagnostic=ErrorDiagnostic.background(
+                                    "B站登录凭据校验", "validate"
+                                ),
+                            )
                         )
                         return
                     self.cookie_store.save(cookie)
@@ -156,7 +160,12 @@ class BilibiliLoginService:
             raise
         except Exception:
             logger.exception("Bilibili QR polling failed")
-            await send_notice(BiliLoginNotice(LOGIN_POLL_ERROR_NOTICE))
+            await send_notice(
+                BiliLoginNotice(
+                    LOGIN_POLL_ERROR_NOTICE,
+                    diagnostic=ErrorDiagnostic.background("B站扫码登录", "poll"),
+                )
+            )
         finally:
             if self.state.qrcode_key == qrcode_key:
                 self.state.qrcode_key = ""

@@ -1,11 +1,22 @@
 import asyncio
+import logging
 from pathlib import Path
 
-from ironsbot.core.features import FeatureConfig
+import pytest
+
+from ironsbot.config.models.features import FeatureConfig
+from ironsbot.core.platform import (
+    ActorRef,
+    ConversationRef,
+    Platform,
+    reference_digest,
+)
 from ironsbot.integrations.storage.bilibili_history import (
     SqliteBiliDynamicHistoryStore,
 )
+from ironsbot.services.bilibili.content import DynamicContentCompactor
 from ironsbot.services.bilibili.dynamic_history import (
+    BiliDynamicHistoryStore,
     DynamicHistoryRecord,
 )
 from ironsbot.services.bilibili.menu import (
@@ -14,8 +25,45 @@ from ironsbot.services.bilibili.menu import (
     dynamic_record_ids,
     select_cached_dynamic_id,
 )
+from ironsbot.services.bilibili.push import DynamicHistorySnapshot
 from ironsbot.services.bilibili.service import BiliFeedResponse
 from tests.helpers.bilibili import build_test_bilibili_service
+
+
+@pytest.mark.parametrize("failure", ["network", "http", "auth"])
+@pytest.mark.parametrize("cached", [False, True])
+def test_history_query_uses_local_cache_when_refresh_fails(
+    tmp_path: Path, failure: str, *, cached: bool
+) -> None:
+    service = build_test_bilibili_service(
+        tmp_path,
+        feature_config=FeatureConfig(group_policy={"1001": ["bili_query"]}),
+    )
+    if cached:
+        _save_record(service.history, _record("local")._replace(uid=912345678))
+        _save_record(service.history, _record("unrelated")._replace(uid=888888))
+
+    async def fetch(_cookie: str) -> BiliFeedResponse:
+        if failure == "network":
+            raise ConnectionError
+        return BiliFeedResponse(
+            status_code=403 if failure == "auth" else 503, data={"code": -1}
+        )
+
+    service.fetch_feed = fetch
+    result = asyncio.run(
+        service.query_dynamic_menu(
+            actor=ActorRef(Platform.ONEBOT, "2001"),
+            conversation=ConversationRef(Platform.ONEBOT, "group", "1001"),
+        )
+    )
+    assert result.auth_invalid is (failure == "auth")
+    if cached:
+        assert result.status == "ok"
+        assert result.dynamic_ids == ("local",)
+        assert service.select_dynamic(list(result.dynamic_ids), "1").status == "ok"
+    else:
+        assert result.status == ("auth_invalid" if failure == "auth" else "no_history")
 
 
 def _record(
@@ -38,18 +86,20 @@ def _record(
 
 
 def _save_record(
-    history: SqliteBiliDynamicHistoryStore,
+    history: BiliDynamicHistoryStore,
     record: DynamicHistoryRecord,
 ) -> None:
-    history.save_item(
-        record.item,
-        pub_ts=record.pub_ts,
-        author_mid=record.uid,
-        author_name=record.author_name,
-        brief=record.brief,
-        pushed=record.pushed,
-        suppressed=record.suppressed,
-        suppression_reason=record.suppression_reason,
+    history.save_snapshot(
+        DynamicHistorySnapshot(
+            record.item,
+            pub_ts=record.pub_ts,
+            author_mid=record.uid,
+            author_name=record.author_name,
+            brief=record.brief,
+            pushed=record.pushed,
+            suppressed=record.suppressed,
+            suppression_reason=record.suppression_reason,
+        )
     )
 
 
@@ -58,6 +108,7 @@ def test_build_dynamic_menu_text_renders_records() -> None:
 
     assert "【最新动态列表】" in text
     assert "1. ⏰" in text
+    assert "2026-06-09 19:31:23" in text
     assert "赛尔号（UID：1310714247）" in text
     assert "测试动态" in text
     assert "（未推送）" in text
@@ -120,6 +171,7 @@ def test_build_dynamic_detail_for_selection_handles_missing_record(
 
 def test_bilibili_service_owns_dynamic_query_and_history(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     service = build_test_bilibili_service(
         tmp_path,
@@ -131,7 +183,7 @@ def test_bilibili_service_owns_dynamic_query_and_history(
         "id_str": "dynamic-1",
         "modules": {
             "module_author": {
-                "mid": 1310714247,
+                "mid": 912345678,
                 "name": "赛尔号",
                 "pub_ts": 1781004683,
             },
@@ -153,9 +205,75 @@ def test_bilibili_service_owns_dynamic_query_and_history(
         )
 
     service.fetch_feed = fetch_feed
-    result = asyncio.run(service.query_dynamic_menu("group", 1001, 2001))
+    actor = ActorRef(Platform.ONEBOT, "2001")
+    conversation = ConversationRef(Platform.ONEBOT, "group", "1001")
+    caplog.set_level(logging.INFO, logger="ironsbot.services.bilibili.service")
+    result = asyncio.run(
+        service.query_dynamic_menu(
+            actor=actor,
+            conversation=conversation,
+        )
+    )
 
     assert result.status == "ok"
     assert result.dynamic_ids == ("dynamic-1",)
-    assert "赛尔号发布了一条动态" in result.prompt
+    assert "赛尔号（UID：912345678）" in result.prompt
     assert service.select_dynamic(list(result.dynamic_ids), "1").status == "ok"
+    assert actor.id not in caplog.text
+    assert conversation.id not in caplog.text
+    assert reference_digest(actor.id) in caplog.text
+    assert reference_digest(conversation.id) in caplog.text
+
+
+def test_history_detail_generates_and_reuses_persisted_summary(
+    tmp_path: Path,
+) -> None:
+    summary_max_chars = 20
+    service = build_test_bilibili_service(tmp_path)
+    item = {
+        "id_str": "dynamic-summary",
+        "modules": {
+            "module_dynamic": {
+                "major": {"opus": {"summary": {"text": "完整原文" * 20}}}
+            }
+        },
+    }
+    service.history.save_snapshot(
+        DynamicHistorySnapshot(
+            item=item,
+            pub_ts=1,
+            author_mid=1310714247,
+            author_name="赛尔号",
+            brief="测试动态",
+        )
+    )
+    calls = 0
+
+    async def summarize(text: str, *, max_chars: int) -> str:
+        nonlocal calls
+        del text
+        calls += 1
+        assert max_chars == summary_max_chars
+        return "生成后的摘要"
+
+    service.content_compactor = DynamicContentCompactor(
+        summarizer=summarize,
+        content_max_chars=10,
+        summary_max_chars=summary_max_chars,
+        use_ai=True,
+    )
+    record = service.history.get("dynamic-summary")
+    assert record is not None
+
+    first = asyncio.run(service.prepare_dynamic_detail(record))
+    second = asyncio.run(service.prepare_dynamic_detail(record))
+
+    assert (
+        first.content_override
+        == second.content_override
+        == ("本条动态文本过长，AI总结如下：\n生成后的摘要")
+    )
+    assert calls == 1
+    saved = service.history.get("dynamic-summary")
+    assert saved is not None
+    assert saved.summary_generated_by_ai

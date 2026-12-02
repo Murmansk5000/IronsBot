@@ -4,91 +4,225 @@
 
 # IronsBot
 
-IronsBot 是一个面向 QQ / OneBot v11 的赛尔号机器人，基于 NoneBot2 构建，主要服务于自部署、Unraid 和 Docker 使用场景。
+赛尔号信息查询机器人，支持 **QQ 官方机器人**与 **OneBot v11 / NapCat** 两种接入方式。
+提供精灵资料、玩家与榜单查询、B站动态、订阅提醒和可选扩展，支持 Docker、Unraid 和源码运行。
 
-OneBot 事件入口位于 `ironsbot/plugins/onebot`，查询与渲染等业务由应用服务统一组合。扩展按当前扩展清单加载，不再从 `ironsbot/custom_plugins` 扫描。
+[![Python](https://img.shields.io/badge/Python-%3E%3D3.11-blue)](https://python.org/)
+[![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue)](LICENSING.md)
+[![SeerAPI](https://img.shields.io/badge/SeerAPI-Murmansk--Seer-blue)](https://github.com/Murmansk-Seer/seerapi)
 
-## 功能
+> 本项目原作是 [@火火](https://github.com/Yogurt114514) 开发的西塔伦Bot，
+> 谨以此项目向 @火火 致敬，感谢他为赛尔号玩家社区所做的贡献，愿火种永存。
+>
+> 本项目在 [Nattsu39/IronsBot](https://github.com/Nattsu39/IronsBot) 基础上独立维护。
+> 西塔伦Bot 的配置投稿／推荐服务请参阅外部项目
+> [火火手册](https://seerinfo.yuyuqaq.cn/firedict)；本项目的本地配置图查询是另一项功能。
 
-- 米米号查询与 QQ 用户绑定：首次成功查询可设置默认米米号，之后可直接查询米米号、收集、巅峰和群星牌。
-- 战队资源订阅：群内发送“战队”查询订阅战队，低资源时定时 @ 提醒。
-- 精灵、技能、魂印、皮肤、刻印、套装、部件、称号、属性、异常状态查询，以及本地精灵配置图查询。
-- 全服榜、样本榜、巅峰榜、刻印数值榜与缓存状态查询。
-- 群星牌公开资料查询。
-- B站动态监控与历史动态点播，支持按账号退订、按账号设置全文/链接推送。
-- 超级管理员当前活动查询、快结束活动查询和活动结束提醒。
-- 固定图片、固定文本、会议回复、通用指令回复和定时消息；帮助菜单会显示当前权限可见的自动定时推送，但它们不是可输入命令。
-- AI 聊天与 AI 意图动作。
-- 无头赛尔号登录状态检查、重连、启动通知和管理员开服查询。
-- Unraid Community Applications 模板与 Docker 镜像。
+本项目不提供托管服务，需要自行部署。
 
-## 镜像
+可选私有扩展采用显式 Python 工厂入口；升级主程序时须使用配对验证过的扩展版本，
+旧 NoneBot 私有插件清单不再加载，详见[私有扩展说明](docs/operations-guide.md#私有扩展包)。
 
-```text
-docker.io/murmansk5000/ironsbot:latest
-ghcr.io/murmansk5000/ironsbot:latest
-```
+进程由应用直接持有 FastAPI/Uvicorn，OneBot 不再通过 NoneBot 驱动运行。
+原 `bot.driver` 已移除；监听地址、端口和 OneBot 连接路径不变，见[运行宿主](docs/operations-guide.md#运行宿主)。
+旧 matcher 优先级表也已移除，仅三项有效通知顺序移至 `bot.onebot.notice_priority`；
+自定义过这些值的部署请按同一运维说明移动，命令与 AI 的执行顺序不变。
 
-`latest` 指向 `main` 的最新构建。构建还会发布精确版本 tag：
+## 文档导航
 
-- `<base-version>.<revision>`：例如 `0.6.0.3`
-- `sha-xxxxxxx`：精确到 Git commit
+| 内容 | 阅读入口 |
+| --- | --- |
+| 两种接入与运行环境 | [选择接入方式](#选择接入方式)、[Docker／Unraid／源码](#运行环境) |
+| 常用查询、绑定、额度、预热与橱窗 | [玩家查询与绑定指南](docs/player-query-guide.md) |
+| AI、B站、战队、会议、定时消息与权限示例 | [配置与订阅指南](docs/configuration-and-subscriptions.md) |
+| 身份关联、免 @、按钮、上传和回执 | [QQ 平台接入细节](docs/qq-platform-guide.md) |
+| 数据缓存、迁移、同步、重启、扩展及 Windows | [数据与运维指南](docs/operations-guide.md) |
+| 固定图、文本匹配、主题推送 | [固定图片](docs/examples/fixed-images.md)、[匹配](docs/text-matching.md)、[主题](docs/push-topics.md) |
+| 本次文档整理的逐段去向和过期修正 | [内容迁移核对表](docs/readme-content-map.md) |
 
-## 快速部署
+## 选择接入方式
 
-### Unraid
+| 项目 | QQ 官方机器人 | OneBot / NapCat |
+| --- | --- | --- |
+| 账号要求 | QQ 开放平台机器人应用、AppID 和 AppSecret | 能登录 NapCat 的 QQ 账号及 OneBot v11 服务 |
+| 群聊与私聊 | 官方群消息与 C2C 消息，受应用能力和平台权限限制 | 使用登录 QQ 的群聊与私聊 |
+| 主动推送 | 需要本 AppID 下的可信目标地址、主动消息许可及平台额度 | 通过已连接的 OneBot 账号发送 |
+| 特有能力 | 官方富媒体、Markdown；自定义按钮需另行开通 | 戳一戳、红包识别、群角色及昵称补查等 |
+| 配置入口 | `bot.qq_official` | `bot.onebot`、`bot.onebot.routing` |
 
-在 Community Applications 中搜索 `ironsbot` 并安装，至少确认：
+先选择下面的一种接入方式，再按[运行环境](#运行环境)启动程序。两种方式共用业务配置，
+可用功能还取决于群／用户授权、数据和扩展是否就绪，平台不支持的能力不会模拟实现。
 
-- `Repository`: `murmansk5000/ironsbot:latest`
-- `WebSocket Port`: `8085`
-- `IronsBot Config`: `/mnt/user/appdata/ironsbot/config` -> `/config`
-- `IronsBot Data`: `/mnt/user/appdata/ironsbot/data` -> `/app/data`
-- `IronsBot Logs`: `/mnt/user/appdata/ironsbot/logs` -> `/app/logs`
-- `Docker Socket`: `/var/run/docker.sock` -> `/var/run/docker.sock`，用于镜像检查、容器重启和自更新
-- `ONEBOT_ACCESS_TOKEN`: 与 NapCat 反向 WebSocket token 一致
-- `[bot].superusers`: 在 `/config/ironsbot.toml` 中填写超级管理员 QQ 列表
+**当前混合部署规则：** 只要 TOML 中声明的官方账号有完整的 `APP_SECRET_<AppID>`，
+QQ 官方就成为唯一出站平台，NapCat 不回复业务指令、不主动推送，也不在官方端失败时接管。
+NapCat 可继续作为身份辅助采集端，详见[混合模式与身份关联](#混合模式与身份关联)。
 
-NapCat 反向 WebSocket：
+## 方式一：QQ 官方机器人
 
-```text
-ws://UNRAID_SERVER_IP:8085/onebot/v11/ws
-```
-
-如果 NapCat 和 IronsBot 在同一个 Docker 自定义网络里，也可以使用：
-
-```text
-ws://ironsbot:8080/onebot/v11/ws
-```
-
-多个 QQ 机器人可以分别运行 NapCat，并把每个 NapCat 的 OneBot v11 反向
-WebSocket 都连接到同一个 IronsBot 地址。普通查询由收到事件的机器人回复；
-B站、活动、定时消息、开服与管理通知等主动推送可以按群或用户选择发送机器人：
+1. 准备 QQ 机器人应用，取得 AppID 和 AppSecret，并按平台要求完成群聊／私聊能力配置。
+2. 从 [config.example.toml](config.example.toml) 创建自己的 TOML，合并以下相关表。
+   已存在的表应原地修改，不要重复声明；示例中的数字和 OpenID 都是占位值。
 
 ```toml
-[messaging.bot_routing]
+[bot]
+superusers = ["owner"]
+use_default_for_unconfigured_targets = false
+
+[bot.onebot]
+enabled = false
+send_messages = false
+identity_verification = false
+
+[bot.qq_official]
+default_account = "example_bot"
+
+[bot.qq_official.accounts.example_bot]
+app_id = "10001"
+required = false
+proactive_messages = true
+custom_keyboards = false
+
+[identities.groups]
+group_a = { qq = 987654321, official = { example_bot = "verified-group-openid" } }
+
+[identities.users]
+owner = { qq = 1234567890, official = { example_bot = "verified-user-openid" } }
+
+[bot.qq_official.group_routes]
+group_a = "example_bot"
+
+[bot.qq_official.private_routes]
+owner = "example_bot"
+
+[features.group_policy]
+group_a = ["seer", "bili_query"]
+
+[features.user_policy]
+owner = ["all", "admin_notice"]
+```
+
+3. 在进程或容器环境中设置 `APP_SECRET_10001`，值为该应用的真实 AppSecret。
+   Secret 不写入 TOML；没有完整凭据的账号不会被激活。不要为未声明的 AppID 设置 Secret。
+4. 按下面的 Docker、Unraid 或源码方式启动，核对账号连接状态，再在群中 `@机器人 帮助`
+   或私聊发送 `帮助`。
+
+OpenID 必须来自对应 AppID 的可信记录，不能填写 QQ 号或复制其他应用的 OpenID。
+尚未取得地址时不要照抄占位符，可先仅声明 QQ 身份，按下一节配置辅助关联；
+取得并核实地址后再补入对应端点。
+
+`group_routes` 指定群的服务机器人，`private_routes` 指定用户的主动私聊推送机器人。
+普通私聊查询仍由收到消息的账号回复。默认路由开关关闭时，未分配目标不会自动使用默认账号；
+显式选定账号不可用时也不改用其他账号。若群只有一个已激活官方账号端点，可自动确定归属；
+多个端点时应显式指定。多账号部署必须明确 `default_account`。
+
+官方主动推送还受腾讯的目标许可、交互和频率限制，配置 `proactive_messages = true`
+不代表平台保证送达。`custom_keyboards` 只在应用已获相应能力时开启，文字菜单始终可用。
+
+## 方式二：OneBot / NapCat
+
+1. 部署 [NapCat](https://github.com/NapNeko/NapCatQQ) 并登录自己的 QQ。
+2. 在 IronsBot TOML 中合并以下配置；不配置完整的官方账号凭据。
+
+```toml
+[bot]
+superusers = ["owner"]
+use_default_for_unconfigured_targets = false
+
+[bot.onebot]
+enabled = true
+send_messages = true
+identity_verification = false
+
+[identities.groups]
+group_a = { qq = 987654321 }
+
+[identities.users]
+owner = { qq = 1234567890 }
+
+[bot.onebot.routing]
 enabled = true
 default_bot = "main_bot"
 
-[messaging.bot_routing.bot_aliases]
+[bot.onebot.routing.bot_aliases]
 main_bot = 111111111
-backup_bot = 222222222
 
-[messaging.bot_routing.groups]
+[bot.onebot.routing.groups]
 group_a = "main_bot"
-group_b = "backup_bot"
 
-[messaging.bot_routing.users]
+[bot.onebot.routing.users]
 owner = "main_bot"
-user_a = "backup_bot"
+
+[features.group_policy]
+group_a = ["seer", "bili_query"]
+
+[features.user_policy]
+owner = ["all", "admin_notice"]
 ```
 
-`group_a/group_b` 和 `owner/user_a` 分别引用 `[features.group_aliases]`、
-`[features.user_aliases]`；也可以直接写群号或 QQ 号。目标机器人未连接时会先回退
-到 `default_bot`，再回退到任意在线 OneBot 机器人，并记录 warning。第一版只控制
-主动发送，不过滤接收事件；同一个群放入多个机器人时，它们仍可能同时收到并响应。
+`main_bot` 填写 NapCat 实际登录的 QQ 号。多账号可增加机器人别名和目标路由；
+选定账号离线时不会回退至其他账号。未指定目标仅在
+`bot.use_default_for_unconfigured_targets = true` 时尝试 `default_bot`。
+
+3. 设置 IronsBot 环境变量 `ONEBOT_ACCESS_TOKEN`，在 NapCat 配置相同令牌及反向 WebSocket：
+
+```text
+ws://IRONSBOT_HOST:8085/onebot/v11/ws
+```
+
+同一 Docker 网络中可使用 `ws://ironsbot:8080/onebot/v11/ws`。
+这里 `8085` 是下面示例映射的主机端口，`8080` 是容器内端口。
+启动后确认 OneBot 已连接，在已配置群或已授权私聊中发送 `帮助`。
+
+OneBot 接入参数统一在 `[bot.onebot]`：`ws_urls` 为正向 WS 地址，`api_roots`
+为数字机器人账号对应的 HTTP API 地址，`api_timeout` 默认 30 秒，`nicknames`
+默认留空。只使用反向 WS 时无须填写前两个字段。HTTP 上报签名使用加密环境变量
+`ONEBOT_SECRET`，不写 TOML；既有 `ONEBOT_ACCESS_TOKEN` 名称不变。
+可选部署覆盖仍使用 `ONEBOT_WS_URLS`、`ONEBOT_API_ROOTS`、`API_TIMEOUT`、`NICKNAME`，
+其中数组和字典必须为 JSON。不再读取 SDK 的 `ONEBOT_V11_*` 别名，发现非空旧变量会
+明确报错，避免误以为已启用鉴权。完整示例见 [.env.example](.env.example)。
+
+### 混合模式与身份关联
+
+官方机器人服务业务、NapCat 只做身份辅助时，保留完整官方凭据，并配置：
+
+```toml
+[bot.onebot]
+enabled = true
+send_messages = false
+identity_verification = true
+
+[bot.onebot.trusted_official_bots]
+example_bot = 222222222
+```
+
+可信名单的键应对应已声明官方账号，值是 NapCat 看到的该官方机器人的 QQ 号。
+保留 OneBot 连接与 Token，预先在 `identities.groups` 声明待核对群的 QQ 号。
+系统使用两端可核对的消息、提及和引用关联群及成员身份，存在歧义或冲突时不猜测覆盖。
+不要按昵称或跨 AppID 复制地址。关联成功不自动授予业务权限。
+身份与迁移细节见[多平台说明](docs/multiplatform-refactor.md)。
+
+OneBot 自发指令可选开启 `[bot.onebot.self_commands]`，并在 NapCat 开启 `reportSelfMessage`：
+
+```toml
+[bot.onebot.self_commands]
+enabled = true
+prefixes = ["演示 ", "示范 "]
+```
+
+登录 QQ 本人可发送 `演示 帮助`、`演示 1`、`演示 0`，沿用该 QQ 已有权限。
+官方接管或 OneBot 发送关闭时仍保持业务静默，身份辅助观察独立于该开关。
+自发指令同样受公共消息 ID 判重和权限控制；失败后需发送新消息重试。
+出站口令和代绑文本的回声会被拦截，不会因机器人自己的回复再次执行业务。
+
+自发指令接受范围、旧字段迁移及官方“接收所有消息”下的免 @ 行为，见
+[平台接入细节](docs/qq-platform-guide.md)。
+
+## 运行环境
 
 ### Docker Compose
+
+创建 `ironsbot-config/ironsbot.toml`，以完整示例为基础配置所选接入方式。
+以下仅启动 IronsBot；选择 NapCat 时需另外部署并登录 OneBot 服务。
 
 ```yaml
 services:
@@ -98,250 +232,136 @@ services:
     ports:
       - "8085:8080"
     volumes:
-      - ./ironsbot-data:/app/data
       - ./ironsbot-config:/config
+      - ./ironsbot-data:/app/data
       - ./ironsbot-logs:/app/logs
-      # 可选但推荐：默认会检查镜像；挂载后 /重启机器人 和 /更新镜像 可重启/更新容器。
+      # 仅使用容器自更新或私有扩展包加载时按需挂载：
       # - /var/run/docker.sock:/var/run/docker.sock
     environment:
-      APP_CONFIG_PATH: "/config/ironsbot.toml"
-      ONEBOT_ACCESS_TOKEN: "change-me"
-    restart: always
+      APP_CONFIG_PATH: /config/ironsbot.toml
+      # 官方方式：取消下一行注释，并在主机 .env 中提供真实 Secret。
+      # APP_SECRET_10001: ${APP_SECRET_10001:?set APP_SECRET_10001}
+      # NapCat 或混合模式：取消下一行注释，在主机 .env 中提供相同 Token。
+      # ONEBOT_ACCESS_TOKEN: ${ONEBOT_ACCESS_TOKEN:?set ONEBOT_ACCESS_TOKEN}
+    restart: unless-stopped
 ```
 
-启动前先根据 [config.example.toml](config.example.toml) 创建
-`./ironsbot-config/ironsbot.toml`。配置文件会在启动时严格校验。
-完整部署说明见
-[docker/README.md](docker/README.md) 和 [.env.example](.env.example)。
-
-## 常用赛尔查询
-
-- 首次发送 `米米号123456` 并成功查到玩家后，按提示回复 `是`/`y` 或 `否`/`n`；完成选择后才会发送玩家详情。
-- 首次成功查询米米号后，按提示回复 `是`/`y` 可设为默认米米号；发送 `解绑米米号` 可解除绑定。绑定是快捷查询设置，不验证游戏账号所有权。
-- 查询指定米米号后，回复数字查看收集、巅峰和群星牌，回复 `0` 退出；已绑定用户可直接发送 `米米号`、`收集`、`巅峰`、`群星牌`。
-- 已安装私有阵容扩展时，详情菜单和快捷命令会额外出现 `阵容`；公共镜像不硬编码该命令。`米米号` 默认只读取基础资料；扩展内容只会在用户明确选择或发送对应口令时再请求。`[seer.player.background_refresh]` 默认关闭，按需开启后才会预热扩展数据。
-- `雷伊配置`、`配置雷伊` 或 `4923配置` 会按精灵名称、别名或序号发送本地配置图；将图片命名为 `data/pet_configs/<精灵序号>.png` 即可收录。该目录不存在时会在启动时自动创建。
-- `群星牌地葬` 按名称查询卡牌，`群星卡牌98` 按卡牌 ID 查询；玩家群星牌排名通过米米号详情菜单或已绑定用户发送 `群星牌` 查询。
-- 所有以米米号为目标的查询统一支持完整米米号和已开放的 `seer.player_accounts` 名称/别名，例如 `米米号示例账号`、`巅峰示例账号`、`阵容示例账号`、`成就榜示例账号`。全服榜后的纯数字按米米号处理，例如 `成就榜123456`；名次必须写 `成就榜200名`，分数必须写 `成就榜5000点`，页码和范围仍可写 `第2页`、`50-100`。绑定操作仍只接受数字米米号。
-- 自定义刻印系列维护在 `tables_custom/mintmark_series_members.csv`。当前支持 `刻印十年`、`十年01`、`刻印V10`、`V10物速`；同步并构建 alias SQLite 后生效。
-- `[seer.mintmark].merge_connected = true` 会把关联刻印合并并显示全部 ID；设为 `false` 会保留原始记录并标注关联 ID，适合排查上游数据。
-
-## 插件架构
-
-通用用户功能位于 `ironsbot/plugins`，部署者自行维护的扩展由独立扩展清单加载。
-`python -m ironsbot` 通过 `ironsbot/app/bootstrap.py` 启动。私有扩展从配置的数据目录读取
-`manifest.json`，调用清单指定的工厂并传入 `PrivateExtensionRuntime`；
-OneBot bootstrap 通过当前安装上下文收集其返回的 `PluginContribution`，由应用安装。
-
-- 赛尔查询：玩家、战队、精灵、刻印、装备、属性、巅峰、群星牌和榜单。
-- 消息与内容：固定文本、定时消息、固定图片、腾讯会议和帮助。
-- 推送：B站动态、游戏活动、开服状态和战队资源。
-- AI：聊天、提及保护、意图识别和模板动作。
-- 运维：数据同步、无头登录、启动通知、定时重启和 Docker 更新。
-
-## 配置方式
-
-行为与部署配置都写在 TOML 文件里，并通过 `APP_CONFIG_PATH` 指向它。环境变量只保留：
-
-- 配置位置：`APP_CONFIG_PATH`
-- 密钥：`ONEBOT_ACCESS_TOKEN`、`AI_KEY`、按账号库配置的
-  `SEER_PASSWORD_<米米号>`、`SENDPIC_CNB_TOKEN`、`GITHUB_WORKFLOW_TOKEN`
-
-示例环境变量：
-
-```env
-APP_CONFIG_PATH=/config/ironsbot.toml
-ONEBOT_ACCESS_TOKEN=change-me
-AI_KEY=
-# 为 [[seer.player_accounts]] 中需要登录的账号设置明文密码；机器人会在内存中转为 MD5。
-SEER_PASSWORD_123456789=
-SEER_PASSWORD_987654321=
-SENDPIC_CNB_TOKEN=
-GITHUB_WORKFLOW_TOKEN=
+```bash
+docker compose up -d
+docker compose logs --tail=100 -f ironsbot
 ```
 
-每个赛尔账号在 `[[seer.player_accounts]]` 中声明米米号、可读名称、可选别名和 `public`。
-需要登录的账号密码使用 `SEER_PASSWORD_<player_id>` 环境变量，填写明文即可；
-机器人仅在内存中将其转换为旧登录接口所需的 MD5。
-`[operations.headless].accounts` 引用的账号组成可互换的公共查询池，支持账号名称、别名和
-数字米米号；幸运橱窗仅引用账号库中的账号，
-使用独立短时会话，不占用公共查询池。
-`public = true` 时，账号的文字 `name` / `aliases` 可在任意会话查询；`public = false` 时，只有
-`[seer.player_account_aliases]` 声明的群可使用它们，其他位置仍可直接填写数字米米号。绑定时必须
-直接填写数字米米号。
-多个幸运橱窗账号按到达顺序串行登录和查询；每个账号当天首次成功结果会持久化，重启后仍可复用。
-所有公共查询账号会组成可互换的工作池；米米号写在 TOML，密码只写在容器环境变量中。
-示例及调度说明见 `config.example.toml` 的 `[operations.headless]`。
+挂载目录必须对容器可读写。不要把 `.env`、真实 TOML、数据库或密钥提交到 Git。
+环境变量及额外部署示例见 [.env.example](.env.example) 和 [Docker 说明](docker/README.md)。
 
-### 幸运橱窗
+### Unraid
 
-幸运橱窗是公开功能，但只向 TOML 明确配置、且已绑定对应米米号的 QQ 用户开放。需要：
+在 Community Applications 搜索 `ironsbot`，或使用自己的容器模板，设置：
 
-1. 在 `[[seer.player_accounts]]` 创建账号，填写 `player_id`、`name` 和可选 `aliases`。
-2. 在 `[[seer.lucky_skin_window.accounts]]` 为该 QQ 用户填写 `user`、账号库 `account` 和可选 `watched_skin_ids`。
-3. 在容器环境变量设置 `SEER_PASSWORD_<player_id>`；填写明文密码，不写入 TOML。
-4. 为该用户开启 `lucky_skin_window` feature；群聊使用时，该群也需要开启此 feature。
-5. QQ 用户将默认米米号绑定为该账号的 `player_id`。
+| 项目 | 示例 |
+| --- | --- |
+| Repository | `murmansk5000/ironsbot:latest` |
+| 端口 | 主机 `8085` → 容器 `8080/TCP` |
+| 配置 | `/mnt/user/appdata/ironsbot/config` → `/config` |
+| 数据 | `/mnt/user/appdata/ironsbot/data` → `/app/data` |
+| 日志 | `/mnt/user/appdata/ironsbot/logs` → `/app/logs` |
+| 配置路径变量 | `APP_CONFIG_PATH=/config/ironsbot.toml` |
+| 接入凭据 | 官方设置 `APP_SECRET_<AppID>`；NapCat 设置 `ONEBOT_ACCESS_TOKEN` |
 
-每天配置的 `time` 到达时，机器人会逐个使用专用账号读取当天四个皮肤，并向未在 `TD` 退订的对应用户私聊通知。手动发送“橱窗”时，若该账号当天已有缓存会直接返回；没有缓存时，机器人会先说明将登录的绑定米米号，只有回复“是”或“y”后才会登录查询。回复“否”或“n”取消本次查询。
+混合模式需要两类凭据。按需挂载 `/var/run/docker.sock`，用于容器更新或私有扩展加载。
+配置目录中的 TOML 与 Compose 部署相同；修改容器环境变量后需重建容器。
 
-`APP_CONFIG_PATH` 是容器内路径。Docker/Unraid 常用值是 `/config/ironsbot.toml`；
-宿主机上的真实位置取决于你把哪个目录挂载到了 `/config`。例如 Windows Docker
-Desktop 可以把任意可写目录挂载到 `/config`：
+### 源码运行与本地开发
 
-```text
-<你的 Windows 配置目录>\ironsbot.toml -> /config/ironsbot.toml
+需要 Python 3.11 或更高版本（低于 4.0）及 [uv](https://docs.astral.sh/uv/)。
+从示例建立 `config/ironsbot.toml`，在本机 `.env` 或进程环境中设置
+`APP_CONFIG_PATH=config/ironsbot.toml` 及所选接入凭据，然后执行：
+
+```bash
+uv sync --group dev --extra qq-official
+uv run python -m ironsbot
 ```
 
-该文件必须在启动前存在，可直接以 [config.example.toml](config.example.toml) 为模板。
-程序只读并严格校验配置，不会修改磁盘上的 TOML。真实 env 文件包含密钥，不纳入仓库；
-使用 Docker Compose 时可参考 [.env.example](.env.example) 手动创建。
+只使用 OneBot 时可以省略 `--extra qq-official`。本地变量加载优先级为
+进程环境 > `.env.<ENVIRONMENT>` > `.env`，默认 `ENVIRONMENT=prod`。
+Linux 容器还包含图片渲染所需依赖，源码环境需自行满足对应渲染依赖。
 
-如果没有设置 `APP_CONFIG_PATH`，IronsBot 会默认读取当前工作目录的
-`config/ironsbot.toml`；文件不存在会立即报错。日志默认写入当前工作目录的 `logs/`，
-运行数据默认写入 `data/`。Docker/Unraid 推荐额外挂载
-`/app/logs`，启用文件日志后完整日志和错误日志都能在宿主机上直接查看。
-默认按本地时间每天 `00:00` 轮转，保留 30 天且不压缩；可在 `[bot.logging]` 按磁盘空间调整。
+开发检查：
 
-示例 TOML：
-
-```toml
-[features]
-superuser_bypass = true
-
-[features.group_aliases]
-admin = 123456789
-example = 987654321
-
-[features.user_aliases]
-owner = 1234567890
-
-[features.bundles]
-all = ["my_extension_feature"]
-standard = ["seer", "player_lineup_private", "image", "seerinfo_link", "bili_query", "bili_push", "seer_activity_query", "seer_activity_push", "server_status_query", "ai_intent"]
-lite = ["seer_pet", "seer_player", "player_lineup_private", "seer_team", "seer_equipment", "seer_type", "seer_peak", "seer_autocard", "seer_rank", "seer_data"]
-
-[features.group_policy]
-admin = ["admin_notice"]
-example = ["standard", "meeting", "team_resource_subscription"]
-blocked_group = ["blacklist"]
-
-[features.user_policy]
-owner = ["all"]
-blocked_user = ["blacklist"]
-
-[[messaging.commands]]
-id = "seerinfo_page"
-commands = ["xm", "xrym", "雷小伊", "重聚"]
-message = "https://seerinfo.yuyuqaq.cn/"
-feature = "seerinfo_link"
-
-[bilibili.accounts.seer]
-uid = 1310714247
-
-[bilibili.push]
-accounts = ["seer"]
-mode = "link"
-modes = { seer = "full" }
-
-[bilibili.push.groups.example]
-accounts = []
-mode = "link"
-
-# 群主/管理员可在群里发送：
-# B站账号
-# B站推送模式 seer 链接
-# 也可使用 B站公开昵称或 UID；QQ 展示只使用公开昵称
-
-[seer.team_resource]
-times = ["23:00"]
-default_threshold = 1000
-default_at_users = ["owner"]
-
-# 群主/管理员在启用 feature 的群里发送：
-# 订阅战队123456
-# 订阅战队123456 1000 @提醒人
-# 战队订阅
-# 取消订阅战队123456
+```bash
+uv run python scripts/check_repo.py --static
+uv run python scripts/check_repo.py
 ```
 
-配置字段、默认值、中英文说明和示例集中维护在
-[config.example.toml](config.example.toml)。查询权限和推送权限是分开的功能名，
-例如 `bili_query` 和 `bili_push`；`admin_notice` 只用于管理员通知，不包含在
-`all` 里。游戏内每周活动使用 `seer_activity_query` / `seer_activity_push`；
-游戏外活动链接使用 `web_activity_link` / `web_activity_push`。消息动作可以
-声明自己的 feature 名：`[[messaging.commands]]` 和 `[[messaging.schedules]]`
-中的 `feature` 会注册为原子权限，随后可在 `[features.bundles]`、
-`group_policy` 和 `user_policy` 中引用，不需要修改 Python 枚举。动作的 `id`
-只负责唯一标识动作，不会自动成为权限名。未被内置功能或消息动作声明的权限仍会
-阻止启动；动态命令权限会进入 `all`、`text`、`message`，动态定时权限会进入
-`all`、`text_push`、`message`。`admin_notice` 仍不会被组合间接授予。
-`fire_manual_ad`
-只控制主动推送末尾的火火手册链接；`ai_intent_fire_manual`
-控制用户明确索要手册链接时的 AI 意图动作。
+Windows 中文终端、启动 env 加载和纯 OneBot 镜像构建说明见
+[源码与终端](docs/operations-guide.md#本地开发与终端)、[平台运行组件](docs/qq-platform-guide.md)。
 
-`[features.bundles]` 可以定义 `standard`、`lite` 等可复用组合；组合之间可以引用，
-最终按并集展开。`all = ["my_extension_feature"]` 可把自定义原子 feature 追加到
-内置 `all`，并让它成为可在策略中引用的扩展权限。自定义名称不能覆盖内置
-feature/组合，未知引用、空组合和循环引用都会阻止启动。为避免管理异常或静默拦截
-被普通群间接获得，`admin_notice` 与 `blacklist` 不能放入组合，必须在
-`group_policy` 或 `user_policy` 的目标项中显式写出。
+## 功能与权限
 
-TOML 对已识别字段严格加载：既非内置也未被消息动作声明的 feature、未知 B站账号引用、
-未知 Seer 展示区块和残缺 AI action 都会阻止启动，并在校验错误中给出准确路径。
-无法识别的多余字段会直接阻止启动，并在校验错误中列出完整路径；
-[config.example.toml](config.example.toml) 是当前唯一权威示例。
+主要功能包括玩家绑定、收集与巅峰、全服／样本榜、玄武榜、精灵／皮肤／技能／魂印、
+刻印与装备、群星牌、巅峰池与投票、预告和新增内容、开服查询、战队订阅、幸运橱窗、
+B站动态、定时文本／图片、会议回复及 AI。部分能力需要无头游戏账号、远程数据或私有扩展。
 
-在 `group_policy` 或 `user_policy` 的目标项中写入 `blacklist`，可永远静默忽略该
-群或用户；超级管理员也不会绕过黑名单。帮助戳一戳提示的限流配置位于
-`[features.help]`。所有表示 OneBot QQ 用户、群或 @ 对象的 TOML 值都支持对应别名、
-数字字符串或数字 ID；别名在 `[features.user_aliases]` 和
-`[features.group_aliases]` 中定义，纯数字别名不可用。
-用户命令额度统一放在 `[messaging.command_cooldown]`：同一 QQ 的同一语义命令
-跨群、私聊和多个机器人账号共用多个精确滑动窗口，不同语义命令互不影响。
-默认关闭；显式设置 `enabled = true` 后，内置窗口是 `60 秒 3 次` 与 `300 秒 5 次`。
-成功、失败、超时和异常都会在命令结束后计入相同窗口，超级管理员绕过。玩家基础查询、收集、巅峰、群星牌分别使用
-`seer_player`、`seer_player_collection`、`seer_player_peak`、`seer_player_autocard`
-四个独立额度，可在 `commands` 中单独覆盖。
-同一 QQ、同一真实语义目标的重复响应和未启用 AI 时的群内 @ 提示同样使用
-`[messaging.command_cooldown]` 的 `duplicate_*` 与 `mention_initial_*` 配置，但不受
-`enabled` 影响。
-常用语义 ID 包括 `seer_player`、`seer_player_collection`、
-`seer_player_peak`、`seer_player_autocard`、`seer_team`、
-`seer_rank_list`、`seer_rank_player`、`seer_rank_score`、
-`server_status_query`、`ai_chat` 和 `data_sync`。动态文本命令使用
-`message.<id>`，AI 意图使用
-`ai_intent.<action_id>`；对应 `id` 必须稳定且不可为空。
+发送 `帮助` 查看当前会话实际可用功能。子菜单 `0` 返回上级，顶层 `0` 退出；
+引用有效菜单可按实际操作者权限建立独立会话。包含 `@全体成员` 的消息不触发命令。
+命令、菜单及两端公共业务的验收情况见[入口核对清单](docs/onebot-menu-parity.md)。
 
-群消息发送额度默认关闭；显式设置 `[messaging.outbound_rate_limit].enabled = true` 后，使用
-`[messaging.outbound_rate_limit].windows` 的多个精确滑动窗口。
-任一窗口达到上限都会抑制后续普通回复；主动推送与超级管理员触发的群回复会在
-每群独立的无上限优先队列中等待，其中超级管理员回复优先。私聊和启用
-`admin_notice` 的管理群不计入群额度。
+- 群聊按 `features.group_policy` 授权，私聊按 `features.user_policy` 授权；机器人账号不授予业务功能。
+- `identities.groups` 中已声明且未拉黑的群默认具有 `help`、`about`，其他功能需明确配置。
+- `bot.superusers` 是管理身份，`all` 是功能组合。`features.superuser_bypass = true`
+  允许超管主动使用功能时绕过功能限制，但不绕过黑名单、目标安全限制或平台能力。
+- 管理通知须显式授予 `admin_notice`，`all` 和超管身份均不自动产生通知资格或业务订阅。
+- 私聊 `TD` 管理本人当前发送路由的推送；群主／管理员在群里发送 `TD` 管理群订阅。
+  `推送时间` 只调整支持修改时间的任务。
 
-行为配置只属于 `ironsbot.toml`；`.env` 和 Unraid 模板只保存部署参数与密钥。
+### 常用赛尔查询
+
+图片素材获取失败时，管理员通知会汇总失败资源，并在可用时标明实际执行账号；显示名仅用于诊断，不作为权限身份。
+
+
+| 示例 | 用途 |
+| --- | --- |
+| `米米号123456`、`米米号示例账号` | 按数字或可见名称／别名查询玩家 |
+| `绑定米米号123456`、`解绑米米号` | 设置或解除默认查询目标，不验证游戏账号所有权 |
+| `收集`、`巅峰`、`群星牌`、`苏摩` | 已绑定用户的默认目标查询；也可追加数字或可见别名 |
+| `米米号 @成员` | 查询被提及成员绑定的目标，仍受访问开关限制 |
+| `成就榜123456`、`成就榜200名`、`成就榜50-100` | 分别定位玩家、查名次、查范围；纯数字不当作名次 |
+| `玄武榜`、`玄武榜2-1`、`玄武榜2-2` | 默认范围、反向范围及单名次范围 |
+| `群星卡牌地葬`、`群星卡牌98`、`卡牌98` | 查询群星卡牌资料，普通与觉醒关联展示 |
+| `群星角色破界者`、`群星芯片复苏之风`、`群星场地沧岚` | 分别查询角色、芯片和场地祝印 |
+| `群星之巅榜`、`群星榜8602分`、`样本群星积分榜` | 查询全服榜、指定分数和样本榜；榜单后加米米号与 `群星牌米米号` 共用玩家成绩查询 |
+| `新增群星`、`新增群星卡牌`、`新增群星角色`、`新增群星场地`、`新增群星芯片` | 查看综合周更或指定资料分类；也支持每周／本周／更新前缀 |
+| `雷伊配置`、`配置雷伊`、`4923配置` | 发送本地配置图，需 `pet_config` 授权及对应素材 |
+| `橱窗`、`橱窗示例账号` | 查缓存或按本人资格确认登录，不能借查询获取他人登录权限 |
+| `动态`、`战队订阅`、`TD` | 动态历史、当前战队订阅及推送设置 |
+
+未绑定者的独立查询需先回答绑定建议，`是/y` 确认、`否/n` 跳过；查询详情不代表绑定已成功。
+各类来源权限、冷却、样本、默认额度及配置图目录详见
+[查询与绑定指南](docs/player-query-guide.md)。无候选静默及匹配规则见[文本匹配](docs/text-matching.md)。
 
 ### Feature 对照表
 
 | feature | 作用 |
 | --- | --- |
-| `all` | 除 `admin_notice` 外的大多数功能总开关；不包含管理通知。 |
+| `all` | 常用业务功能组合；不含 `admin_notice`、`blacklist`、官方身份管理等受保护项。 |
 | `query` | 常用查询组合：赛尔查询、精灵配置图、图片、榜单、B站查询、活动查询、开服查询。 |
 | `seer` | 全部赛尔查询子功能总开关。 |
-| `seer_player` | 米米号绑定、玩家基础信息及收集/巅峰/群星牌快捷查询。 |
-| `lucky_skin_window` | 查询当天幸运橱窗刷新出的四个皮肤；仅限 TOML 授权且已绑定对应米米号的用户。无当天缓存时，用户确认登录后才查询；TD 可退订每日私聊提醒。 |
+| `seer_player` | 米米号绑定、玩家基础信息及收集/巅峰/群星牌/苏摩快捷查询。 |
+| `lucky_skin_window` | 查询每日四个皮肤；已有公共缓存可供其他用户查看，无缓存时仅 TOML 授权且绑定一致的本人或超级管理员可登录。超级管理员也只能代查幸运橱窗授权表中的账号；TD 可退订每日提醒。 |
 | `player_lineup_private` | 查询公开阵容；群聊和私聊都使用这个独立权限。 |
 | `seer_team` | 战队 ID 查询。 |
 | `seer_pet` | 精灵、技能、魂印、立绘、皮肤查询。 |
 | `pet_config` | 本地精灵配置图查询；独立于 `seer` 功能包，图片文件名使用精灵序号。 |
+| `pet_flip` | 抛精灵：提及两名不同群成员，随机分配精灵并按属性倍率比较。 |
+| `push_topics` | 通用主题推送管理和订阅；开启功能不会自动订阅。 |
 | `seer_mintmark` | 刻印、刻印系列、宝石、刻印数值榜。 |
 | `seer_equipment` | 套装、部件、称号查询。 |
 | `seer_type` | 属性克制、异常状态查询。 |
-| `seer_peak` | 巅峰池、票选、巅峰榜、精灵出场榜。 |
+| `seer_peak` | 巅峰池、票选、巅峰榜、精灵／套装／称号统计。 |
 | `seer_autocard` | 群星牌资料和群星之巅榜。 |
 | `seer_rank` | 全服榜、样本榜、榜单情况、样本情况、缓存/刷新榜单。 |
 | `seer_data` | 下周预告、新增成就、数据版本等数据工具。 |
-| `image` | 固定图片/本地图发送。 |
+| `image` | TOML 配置的本地/CNB 单图与编号图库发送。 |
 | `meeting` | 腾讯会议回复。 |
 | `text` | 通用文本口令回复。 |
 | `text_push` | 通用定时文本推送。 |
@@ -364,154 +384,132 @@ TOML 对已识别字段严格加载：既非内置也未被消息动作声明的
 | `fire_manual_ad` | 主动推送末尾追加火火手册链接。 |
 | `ai_intent_fire_manual` | 用户明确索要火火手册链接时的 AI 意图动作。 |
 | `admin_notice` | 管理通知目标权限；启动、AI异常、B站登录、无头赛尔号、渲染崩溃、红包提醒等具体推送可在 TD 菜单中单独退订。 |
+| `blacklist` | 用户或群完全静默，超级管理员也不绕过。 |
 
-### 平台身份状态升级
+## 指定用户提及回复
 
-此阶段开始以 `ActorRef` / `ConversationRef` 的平台、类别和作用域字段保存状态。
-已有旧状态库应停机并完整备份，再按 [平台状态迁移](docs/platform-state-migration.md)
-执行原工具 dry-run，确认后才 `--apply`；验证成功后再启动新读取方。
-该迁移不会把 OneBot QQ 身份隐式转换为官方 OpenID，普通启动也不会自动迁移。
+`[[messaging.mention_replies]]` 为指定身份配置群内提及机器人的回复序列。`id` 为必填规则标识，`name` 为可选名称，`enabled` 默认为 `true`。`users` 引用 `[identities.users]` 中的用户别名，启用时不能为空；不是直接填写平台账号。匹配使用已有身份绑定与 principal 解析，不新增身份关联或权限。
 
-### 渲染预算与素材缓存
+仅在群消息提及机器人、且未被消息黑名单阻止时匹配；普通命令和进行中的交互优先，提及回复在 AI 聊天之前处理。按配置顺序使用首个启用且匹配的规则，`messages` 为至少一条非空文本，按顺序逐条发送。私聊或其他用户的提及不会触发该回复。
 
-此阶段 `seer.render.final_cache_max_size_mb` 控制最终图片缓存；原 `cache_max_size_mb`
-和 `runtime.concurrency.render_max_concurrent` 已不再是有效旋钮。
-原生 HTML 渲染固定单并发，`native_timeout_seconds` 单位为秒；素材内存/磁盘预算和
-获取并发分别由同表的 `asset_*` 字段控制。example 给出当时模型支持的字段，
-不改变模型默认值，不把旧显式预算或示例值称为新的运行默认值。
+## 配置入口
 
-## 数据与缓存
+以 [config.example.toml](config.example.toml) 为完整字段参考，按[配置布局](docs/configuration-layout.md)
+组织配置。README 中的片段只演示相关表，不能替代完整配置文件。
 
-建议把 `/app/data` 持久化。这里会保存：
+| 配置 | 用途 |
+| --- | --- |
+| `identities.groups` / `identities.users` | 集中声明逻辑群／用户及可信平台端点 |
+| `features.bundles` / `group_policy` / `user_policy` | 功能组合、群授权、用户授权 |
+| `bot.qq_official` / `bot.onebot` | 机器人接入及账号配置 |
+| `bilibili` / `messaging` | 动态、文本、图片、定时任务及投递行为 |
+| `seer.player.binding` | 未绑定查询、超管账号快捷访问及换绑冷却 |
+| `seer.player_accounts` / `operations.headless` | 游戏账号库及公共无头查询池 |
+| `seer.lucky_skin_window` | 橱窗账号、查询和提醒时间 |
+| `ai` | 提供商、模型顺序及聊天行为 |
+| `operations` / `paths` | 数据同步、容器更新、扩展、路径及运维配置 |
 
-- SeerAPI / alias SQLite 缓存
-- B站 Cookie 与动态状态
-- 米米号样本排行 SQLite
-- `data/state/qq_state.sqlite`：QQ 用户与群聊低频状态，包括默认米米号、查询额度、推送偏好、榜单显示条数和战队订阅
-- `data/state/runtime_state.sqlite`：活动提醒、战队审核提醒、幸运橱窗等运行任务检查点
-- 全服榜页 SQLite 缓存
-- 阵容、AI 对话、B站动态历史、皮肤价格和渲染缓存等独立大数据
+密钥使用 [.env.example](.env.example) 中的专用变量：官方 `APP_SECRET_<AppID>`、
+OneBot `ONEBOT_ACCESS_TOKEN`、AI `AI_KEY_<提供商别名大写>`、游戏 `SEER_PASSWORD_<米米号>`。
+游戏密码配置为明文环境变量，登录 MD5 在内存中计算。行为配置放 TOML，真实凭据不放文档或 Git。
+已知字段的类型、取值和引用错误会阻止启动；未知或已删除字段记录告警后忽略，不代表继续兼容。
 
-大型缓存按生命周期保持独立；不会为了减少文件数量而把榜单事实、阵容图片 Blob 或 AI
-对话历史塞进共享状态库。
+修改配置后可先离线校验，不建立机器人连接或启动业务调度：
+
+```bash
+python -m ironsbot.config_check --config /config/ironsbot.toml --no-dotenv
+```
+
+源码环境可用 `uv run python`；需要正常加载本机 `.env` 时省略 `--no-dotenv`。
+完整环境覆盖项、TOML 权限组合、AI／会议／定时消息示例及投递诊断见
+[配置与订阅指南](docs/configuration-and-subscriptions.md)。
+
+专题说明：[文本匹配](docs/text-matching.md)、[重复指令分类](docs/command-duplicate-categories.md)、
+[固定图片](docs/examples/fixed-images.md)、[通用主题推送](docs/push-topics.md)。
+
+
+### 按榜单设置玩家排名查询范围
+
+`[seer.rank]` 的 `lookup_limits` 是按榜单名称设置的玩家排名查询范围映射，默认 `{}`。
+合法键为：图鉴积分、成就点数、精灵图鉴、皮肤图鉴、套装图鉴、部件图鉴、座驾图鉴、刻印图鉴、群星牌、竞技段位、狂野段位、专家段位、大师段位；使用这些规范名称，不使用榜单标题或别名。值为非负整数，未知键或负数会被拒绝。
+未单独设置的榜单，在已有正分数的排名查找中使用 `limit`（默认 10000），否则使用 `online_limit`（默认 2000）；已设置的榜单使用自己的值覆盖对应默认范围。调用方显式请求更小范围时仍取较小值。
+`0` 将该榜的查找范围上限设为零，不是无限制。它不是功能开关；缓存及结果核验另有路径，不能据此保证零网络请求。
+例如，在现有 `[seer.rank]` 表内添加 `lookup_limits = { "群星牌" = 10000 }`，只为群星牌设置范围；不添加该行则保持默认空映射。
+
+这些是个人定位、分数搜索的扫描预算，不是指定名次上限。`苏摩榜10001名`、
+`成就榜10001-10020` 和 `/缓存榜单 苏摩榜 10001-20000` 可以从较后位置开始；
+单次返回与批量缓存数量仍受各自预算限制，回复会说明未执行的区间。
+客户端展示范围不代表协议上限，空页也不能证明协议不支持更后名次。
+此项不设置全服榜展示行数，不调整后台 `page_refresh` 预热范围，也不改变群开关或权限。全服榜展示行数仍由 `display_limit`、`display_limits`、`max_display_limit` 等展示配置控制。
+
+## 更新维护
+
+公开镜像提供 Docker Hub 与 GHCR 两个仓库：
+
+```text
+docker.io/murmansk5000/ironsbot:latest
+ghcr.io/murmansk5000/ironsbot:latest
+```
+
+`latest` 对应主线构建，`sha-xxxxxxx` 用于定位具体提交；同时发布项目版本标签。
+Compose 可执行 `docker compose pull ironsbot` 后重新 `docker compose up -d`，
+Unraid 可使用容器更新入口。机器人内 `/更新镜像` 等维护命令仅限超级管理员，
+并需要 Docker socket 及相应运维配置。
+
+配置变更通常需要重启；新增／修改容器环境变量需要重建。升级前检查配置与扩展契约，
+不要让旧版本读取只由新版本支持的配置。部署验证与残留清理规则见
+[部署监督说明](docs/specs/2026-10-08-docker-verified-deployment.md)，仅清理确认属于本项目的资源。
+
+数据同步使用 `/同步数据`，`/更新数据` 为别名；实时游戏查询依赖无头账号，
+静态资料依赖已发布 SeerAPI 数据，两者不互相替代。数据、偏好和业务缓存应持久挂载，
+不要在更新镜像时清空数据目录。
+
+同步选项、远程构建流水线、启动同步开关、数据目录及更新通知见
+[数据与运维指南](docs/operations-guide.md)。
+
+### 消息重放与重试
+
+OneBot 与 QQ 官方命令共用消息 ID 防重放账本，按平台、机器人账号、群聊/私聊和会话隔离，保留 24 小时。它不是业务成功记录：同一条消息的网关重放不会重做绑定、订阅或查询；业务或投递失败后，可发送一条新消息重试，仍遵守权限、冷却和额度。
+
+账本沿用 `cache_root/qq_official/inbound.sqlite`，升级时自动迁移旧官方记录，不需要新增 TOML/env 字段。请随缓存目录持久化；删除该文件会丢失近期防重放记录。数据库故障时停止处理并告警，不回退到内存或盲目重发；不承诺跨崩溃 exactly-once。
 
 ### 状态库迁移
 
-已有部署升级后，先停掉机器人，再用新镜像把旧的小型 SQLite 一次性迁移到两个共享状态库。
-命令默认只预览；确认输出后再加 `--apply`。迁移会先完整备份旧库，校验行数、主键和
-`PRAGMA integrity_check`，成功后才原子安装新库并移除旧库。
+从旧版升级时，按[状态库迁移说明](docs/platform-state-migration.md)停机操作并先执行 dry-run；
+不要手工拼接或搬移 SQLite 表。本文更新本身不要求迁移数据库。
 
-Unraid 默认数据挂载为 `/mnt/user/appdata/ironsbot/data`：
+### 上游更新策略
 
-```bash
-docker pull murmansk5000/ironsbot:latest
-docker stop ironsbot
+本项目独立维护，选择性吸收 [Nattsu39/IronsBot](https://github.com/Nattsu39/IronsBot)
+的修复与能力，不直接整体 merge 或 rebase。上游检查工作流每天北京时间 12:00 巡检，
+发现未跟进提交时通过 GitHub Issue 报告；不自动覆盖现有架构或部署。
 
-# 预览，不修改文件
-docker run --rm --entrypoint python \
-  -v /mnt/user/appdata/ironsbot/data:/app/data \
-  murmansk5000/ironsbot:latest \
-  -m ironsbot.state_migration --data-root /app/data
+SeerAPI 模型依赖跟踪本项目维护分支，实际提交固定在 `uv.lock`。
+依赖更新必须经过测试，运行容器不会在启动时自行升级 Python 依赖。
 
-# 确认后执行
-docker run --rm --entrypoint python \
-  -v /mnt/user/appdata/ironsbot/data:/app/data \
-  murmansk5000/ironsbot:latest \
-  -m ironsbot.state_migration --data-root /app/data --apply
+## 原始历史备份
 
-docker start ironsbot
-```
+授权 push 后，公共 `main` 的原始提交会累计保存到私有历史库。
+备份只追加归档连接提交，代码快照与源分支一致，旧历史和原始 SHA 均保留；
+它不是重新整理后的替代历史，也不是生产部署。
+本地“只提交、不 push”不会向历史库写入。
 
-备份默认位于 `data/state-migration-backups/<UTC时间>/`。稳定运行 7 天后可手动删除对应备份。
-若 TOML 自定义了 `[paths].qq_state` 或 `[paths].runtime_state`，迁移时同时传入
-`--qq-state` 和 `--runtime-state`；相对路径均以 `--data-root` 为基准。
+重写历史或删除分支前，必须先核实累计备份覆盖并保存 E 盘完整 bundle。
+备份工作流失败时，发布验收仍未完成，即使镜像已发布成功。
+具体归属与恢复规则见[工程约定](docs/engineering-workflow.md#原始历史累计备份)。
 
-迁移后从 TOML 删除以下旧字段；新版本不再读取它们：
+## 扩展开发
 
-- `activity.cache_path`
-- `messaging.push_unsubscribe.data_path`
-- `messaging.team_audit_welcome.followup_cache_path`
-- `seer.player.binding.path`
-- `seer.player.query_limits.path`
-- `seer.rank.display_limit_path`
-- `seer.team_resource.subscription_path`
-
-`seer.player.lineup.cache_path` 不在收口范围内，阵容图片缓存仍保持独立。
-
-主数据发布文件现使用 `data/seerapi-data.sqlite`。确认新版本已成功下载并能查询最新数据后，
-旧的 `data/ironsbot-data.sqlite` 可手动删除；状态库迁移命令不会自动删除主数据文件。
-
-超级管理员发送 `/更新数据` 时，IronsBot 会先按
-`[operations.data_sync.sources.seerapi.remote_build.steps]` 顺序触发远程
-GitHub Actions 流水线，再下载最新 `seerapi-data.sqlite`。默认示例流水线为：
-
-1. `Murmansk-Seer/data-update-workflows`：检查淘米官方资源包，更新 Unity 资源和完整配置源。
-2. `Murmansk-Seer/seer-unity-config-parser`：抓取官方 Unity ConfigPackage 并导出补充 JSON。
-3. `Murmansk-Seer/config-sources`：同步上游配置源并检查官方版本。
-4. `Murmansk-Seer/api-data`：用 Solaris 构建 SeerAPI 基础 SQLite。
-5. `Murmansk-Seer/seerapi`：合并基础库、官方 ConfigPackage 补充表和自定义表，发布 IronsBot 运行库。
-
-启用远程构建时，环境变量需要填写 `GITHUB_WORKFLOW_TOKEN`。默认情况下，启动同步和定时同步只下载
-已有 release，不触发 Actions，避免容器启动过慢或频繁消耗 GitHub Actions。启动同步默认开启；
-如不希望开机下载 release，可设置：
-
-```toml
-[operations.data_sync]
-on_startup = false
-```
-
-若希望开机时近似执行一次 `/更新数据`，可同时设置：
-
-```toml
-[operations.data_sync]
-on_startup = true
-startup_trigger_remote_build = true
-```
-
-开机同步的成功、失败、无需更新状态会追加到“机器人已开启。”通知中。
-
-## Docker 自更新与重启
-
-超级管理员可以发送 `/重启机器人`（同义命令：`/机器人重启`、`/更新镜像`、`/更新Docker`）
-进入同一套重启流程。默认会先检查 `murmansk5000/ironsbot:latest` 是否有新镜像；
-检测到新镜像时会启动一次性 Watchtower 更新当前容器。镜像已是最新时，如果挂载了
-Docker socket，会通过 Docker API 重启当前容器；没有 Docker socket 时才退回普通
-进程重启。
-
-这个能力需要把宿主机 Docker socket 挂进容器：
-
-```text
-/var/run/docker.sock -> /var/run/docker.sock
-```
-
-TOML 可调整检查时机、容器名、目标镜像和 Watchtower 镜像：
-
-```toml
-[operations.docker_update]
-check_on_startup = true
-check_on_restart = true
-image = "murmansk5000/ironsbot:latest"
-container_name = "ironsbot"
-docker_socket_path = "/var/run/docker.sock"
-watchtower_image = "containrrr/watchtower:latest"
-watchtower_docker_api_version = "1.40"
-```
+内置功能通过插件贡献及公共命令契约注册。自有扩展使用公共扩展动作和窄接口，
+复用目标解析、权限、菜单、查询额度和投递；平台事件和发送协议留在适配器。
+任务调度由应用直接持有 APScheduler，不依赖 NoneBot 调度插件或全局实例。
+服务注册完成后才启动调度；关闭时先等待运行中作业退出，再释放业务资源。
+当前架构及验收边界见[入口核对清单](docs/onebot-menu-parity.md)、
+[工程约定](docs/engineering-workflow.md)。不要将尚未完成的统一入口改造视为已发布能力。
 
 ### 私有扩展包
 
-公共镜像不包含阵容命令、协议解析、缓存或渲染实现。只有已安装且已验证的私有扩展包才会
-注册该功能，并复用主机器人的精灵数据、头像资源和渲染器。
-
-真实阵容来自可选私有扩展包 `murmansk5000/ironsbot-private:latest`。它不是机器人
-覆盖镜像：Unraid 的 Repository 和 `[operations.docker_update].image` 始终保持
-`murmansk5000/ironsbot:latest`。容器启动时，公开主镜像通过 Docker socket 拉取私有包、
-校验清单并解包到 `/app/data/private_extensions`，再只加载公开代码明确认可的扩展契约。
-
-阵容是第一个扩展；以后可在同一个私有包中增加新的、由公开主程序显式支持的扩展。整个
-部署仍只有一个 IronsBot 进程和一个无头米米号登录。扩展直接借用主连接发送封包，不启动
-FastAPI、不暴露端口，也不需要第二个米米号或 API Token。
-
-在 TOML 中启用私有扩展包：
+私有阵容等可选能力从扩展包镜像加载，主机器人镜像仍使用公开仓库：
 
 ```toml
 [operations.private_extensions]
@@ -519,105 +517,43 @@ enabled = true
 image = "murmansk5000/ironsbot-private:latest"
 ```
 
-再在 Unraid 容器变量或 `.env.prod` 中设置 Docker Hub 的最小拉取凭据；不要写进 TOML：
+加载私有包需要 Docker socket，以及 `DOCKER_REGISTRY_USERNAME`、`DOCKER_REGISTRY_TOKEN`
+拉取凭据。扩展复用主进程、数据与无头账号池，不另启机器人服务。
+没有可用扩展包时，相应命令不会注册；主程序仍可运行。已有包的更新失败沿用安装器的保留规则。
+扩展必须与公共程序版本契约匹配，源码分支通过测试不等于已发布镜像兼容。
 
-```text
-DOCKER_REGISTRY_USERNAME=murmansk5000
-DOCKER_REGISTRY_TOKEN=private-image-pull-token
-```
-
-私有扩展包在公开主镜像启动前通过已挂载的 Docker socket 拉取，因此 Unraid 的 Repository
-不需要改成私有镜像。Docker socket、上述两个容器变量，以及 `enabled = true` 都是必要条件；
-首次拉取失败时会保留上一次成功安装的扩展；没有可用包时，阵容功能不会注册。
-
-凭据缺失或私有镜像没有安装时，主机器人仍会正常启动，`阵容` 不会响应。
-公共无头账号由 `[operations.headless].accounts` 中的账号引用决定；
-每个账号密码使用 `SEER_PASSWORD_<player_id>`。每个账号独立连接，查询和刷榜可并行；
-阵容功能复用公共账号池，不单独登录。
-
-如果不想让机器人自然启动时检查镜像，可改为：
-
-```toml
-[operations.docker_update]
-check_on_startup = false
-```
-
-如果不想让手动 `/重启机器人` 或 `/更新镜像` 时检查镜像，可改为：
-
-```toml
-[operations.docker_update]
-check_on_restart = false
-```
-
-自然启动检查任务注册在数据同步之前；如果发现新镜像，Watchtower 会重建容器，
-本轮启动会被新容器替换。镜像通知会显示当前/最新镜像短号、北京时间构建时间，
-并在镜像带有 OCI revision label 时附上对应 Git commit 摘要。
-
-没有挂载 Docker socket 时，镜像检查会被跳过；Windows 源码运行可把两个开关改成 `false`。
-新版 Unraid / Docker Engine 如果提示 `client version 1.25 is too old`，保持
-`watchtower_docker_api_version = "1.40"` 即可。
-
-推送通知会按订阅项拆分，例如机器人启动、Docker 镜像检查、启动数据同步、
-AI 聊天异常、B站登录、无头赛尔号、精灵渲染崩溃、红包提醒、按账号拆分的 B站动态和活动结束提醒。
-私聊发送 `TD`，或群主/管理员在群里发送 `TD`，可以分别退订/恢复
-这些推送；发送 `推送时间` 可修改本群可编辑推送的提醒时间。
-
-`.env.dev`、`.env.prod` 和真实运行数据不应提交到 Git。
+私有包缓存保留、公共无头账号池、详细阵容契约和版本配对见
+[扩展与运维](docs/operations-guide.md#扩展动作与详细阵容)；
+工程架构要求见 [ARCHITECTURE.md](ARCHITECTURE.md)，当前验收状态以入口清单为准。
 
 ## 鸣谢
 
-本项目独立维护，并感谢以下上游项目、作者与社区贡献者提供的基础、数据工具和参考实现。
+- [Nattsu39/IronsBot](https://github.com/Nattsu39/IronsBot)：上游项目，提供查询、渲染及协议基础。
+- [@火火 / Yogurt114514](https://github.com/Yogurt114514) 的西塔伦Bot：项目早期来源与社区贡献。
+- [SeerAPI](https://github.com/SeerAPI/seerapi)：数据模型、构建工具及数据生态。
+- [HurryWang / WhY15w](https://github.com/WhY15w) 的
+  [Unity 配置解析](https://github.com/WhY15w/seer-unity-config-parser)及
+  [预告图片导出](https://github.com/WhY15w/seer-unity-preview-img-dumper)：解析与资源提取参考。
+- [SeerRadar/Sequ](https://github.com/SeerRadar/Sequ)：部分赛尔号数据参考。
+- [oldml/saixiaoxi](https://github.com/oldml/saixiaoxi)：无头登录 session 获取与登录数据包构建参考。
 
-- [Nattsu39](https://github.com/Nattsu39) 的 [IronsBot](https://github.com/Nattsu39/IronsBot)：本项目的上游，提供了核心查询、渲染和协议能力参考。
-- @火火（[Yogurt114514](https://github.com/Yogurt114514)）的西塔伦Bot：本项目的早期来源，感谢其为赛尔号玩家社区所做的贡献。
-- [SeerAPI 开源团队](https://github.com/SeerAPI) 的 [seerapi](https://github.com/SeerAPI/seerapi) 及其数据生态：提供数据模型、构建工具与基础 SQLite 数据链路。
-- HurryWang（[WhY15w](https://github.com/WhY15w)）的 [seer-unity-config-parser](https://github.com/WhY15w/seer-unity-config-parser) 与 [seer-unity-preview-img-dumper](https://github.com/WhY15w/seer-unity-preview-img-dumper)：提供 Unity 配置解析和下周预告图提取参考。
-- [SeerRadar](https://github.com/SeerRadar) 的 [Sequ](https://github.com/SeerRadar/Sequ)：提供部分赛尔号数据参考。
-- [oldml](https://github.com/oldml) 的 [saixiaoxi](https://github.com/oldml/saixiaoxi)：提供无头登录相关实现参考。
-
-`Murmansk-Seer` 组织维护的 SeerAPI 数据链会在保留原项目署名与许可证的前提下持续演进。
-
-## 上游更新策略
-
-本仓库已经是独立维护线，不再直接 merge 或 rebase
-[Nattsu39/IronsBot](https://github.com/Nattsu39/IronsBot) 的 `main`。
-GitHub Actions 里的 upstream workflow 只负责定时生成巡检报告，不会自动合并、
-提交、推送或发布镜像。
-
-处理上游更新时按类型选择性吸收：
-
-- 小型 bug 修复：手动 port 到当前架构，或在确认冲突范围后单独 cherry-pick。
-- 数据和别名更新：进入 SeerAPI / alias SQLite 数据构建流程，不在 bot 仓库恢复旧 CSV。
-- 精灵查询、渲染、协议能力：按 `services` / `integrations` 边界吸收，不恢复原版用户入口。
-- 上游结构性重构：默认不跟随，除非它修复了当前项目里的具体问题。
-
-也就是说，上游现在是参考源和补丁来源，不是可以直接同步的主线。
-
-## 本地开发
-
-```powershell
-uv sync --group dev
-uv run python scripts/check_repo.py
-uv run python -m ironsbot
-```
-
-如果 Windows 终端中文显示异常，可以在当前 PowerShell 会话里先执行：
-
-```powershell
-$env:PYTHONUTF8 = "1"
-$env:PYTHONIOENCODING = "utf-8"
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
-```
-
-快速只检查配置文件语法和 UTF-8/乱码扫描：
-
-```powershell
-uv run python scripts/check_repo.py --static
-```
+本项目维护的 [Murmansk-Seer](https://github.com/Murmansk-Seer) 数据项目继续保留原作者署名和许可证。
 
 ## 许可证
 
-本仓库采用多许可证结构，详见 [LICENSING.md](LICENSING.md)。
+完整仓库及 Docker 镜像按 **GPL-3.0-or-later** 分发；可独立复用部分按文件 SPDX 标识执行。
+完整授权范围、第三方来源和字体许可见 [LICENSING.md](LICENSING.md)。
 
-- 包含 GPL 插件/代码的完整仓库和 Docker 镜像整体按 GPL-3.0-or-later 分发。
-- 可独立复用的自定义插件与工具代码按各文件 SPDX 声明执行。
+### 新功能推荐日期
+
+戳一戳推荐按功能首次可用时间增加新功能权重，修复、改名、搬目录或重新注册不算新功能。
+`docs/command-first-use.json` 保存经过行为核对的新增日期；构建脚本只为当前注册的命令生成运行清单，
+不依赖私有归档或本机旧 Git 对象。基线已有功能不重复促销；配置图片口令不作为新增功能。
+新增功能时同步维护该记录、帮助与 README；生成文件不能替代或覆盖来源记录。
+
+## 大师个人巅峰数据
+
+玩家“巅峰”详情与快捷查询共用四模式个人统计：当前段位、历史最高、场次、胜率及赛季排名。
+大师个人字段采用 `408302`、`408303`、`408306`、`408307`；不使用奖励进度作为胜场，
+也不把赛季最高显示为历史最高。零场次不计算胜率，缺失或异常计数不补零、不写入胜率样本。
+四模式数据均完整有效时才采集巅峰总场次；排行榜失败不覆盖已经取得的个人资料。

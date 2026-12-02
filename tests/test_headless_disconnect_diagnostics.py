@@ -2,6 +2,12 @@ import asyncio
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
+from pytest import MonkeyPatch
+
+from ironsbot.app.lifecycle import TaskOwner
+from ironsbot.config.models.seer import RankPageRefreshConfig
+from ironsbot.core.action_categories import RequestCategory
+from ironsbot.core.platform import ActorRef, ConversationRef, Platform
 from ironsbot.core.semantic_requests import (
     ActionDefinition,
     SemanticRequest,
@@ -9,10 +15,6 @@ from ironsbot.core.semantic_requests import (
     SemanticTarget,
     semantic_request_scope,
 )
-from pytest import MonkeyPatch
-
-from ironsbot.app.lifecycle import TaskOwner
-from ironsbot.config.models.seer import RankPageRefreshConfig
 from ironsbot.integrations.headless_seer.game import SeerGame
 from ironsbot.services.operations.headless_activity import HeadlessOperationTracker
 from ironsbot.services.seer import rank_page_refresh
@@ -33,48 +35,53 @@ def test_headless_operation_context_keeps_recent_operation() -> None:
         source="后台刷榜缓存",
         background=True,
     ):
-        assert (
-            operations.format_recent()
-            == "后台刷榜缓存：群星牌 1-100名（后台操作）"
-        )
+        assert operations.format_recent() == "后台刷榜缓存：群星牌 1-100名（后台操作）"
 
-    assert (
-        operations.format_recent()
-        == "后台刷榜缓存：群星牌 1-100名（后台操作）"
-    )
+    assert operations.format_recent() == "后台刷榜缓存：群星牌 1-100名（后台操作）"
     assert operations.format_recent(now=float("inf")) == ""
 
 
-def test_headless_operation_context_includes_group_id() -> None:
+def test_headless_operation_context_includes_conversation() -> None:
     operations = HeadlessOperationTracker()
 
     with operations.track(
         "基础资料",
         "米米号 123456",
         source="米米号查询",
-        group_id=987654321,
+        conversation=ConversationRef(Platform.ONEBOT, "group", "987654321"),
     ):
-        assert operations.format_current() == (
-            "基础资料：米米号 123456（用户操作，群：987654321）"
+        description = operations.format_current()
+        assert description == (
+            "基础资料：米米号 123456（用户操作，会话：onebot/group/8a9bcf1e51e8）"
         )
+        assert "987654321" not in description
 
 
 def test_headless_operation_context_captures_semantic_request() -> None:
     operations = HeadlessOperationTracker()
     request = SemanticRequest(
-        action=ActionDefinition("seer.player.collection", "收集与排行"),
+        action=ActionDefinition(
+            "seer.player.collection",
+            "收集与排行",
+            category=RequestCategory.OTHER_NETWORK,
+        ),
         target=SemanticTarget("712345678", "米米号 712345678"),
         source=SemanticRequestSource.MENU,
     )
 
     with (
-        semantic_request_scope(request, user_id=123456),
+        semantic_request_scope(
+            request,
+            actor=ActorRef(Platform.ONEBOT, "123456"),
+        ),
         operations.track("收集查询", "米米号 712345678"),
     ):
-        assert operations.format_recent_semantic() == (
+        description = operations.format_recent_semantic()
+        assert description == (
             "收集与排行（seer.player.collection）：米米号 712345678"
-            "（来源：menu，QQ：123456）"
+            "（来源：menu，用户：onebot/8d969eef6eca）"
         )
+        assert "用户：onebot/123456" not in description
 
 
 def test_headless_disconnect_notice_includes_recent_operation() -> None:
@@ -241,7 +248,7 @@ def test_rank_page_refresh_enters_backoff_after_connection_failure(
         monkeypatch.setattr(
             rank_page_refresh.RankPageRefreshService,
             "preview",
-            lambda _self, _rank_keys=None: [target],
+            lambda _self, _rank_keys=None, *, limit=None: [target][:limit],
         )
         game = cast(
             "SeerGame",

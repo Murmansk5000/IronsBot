@@ -8,6 +8,12 @@ on:
             - "v*"
     workflow_dispatch:
 
+env:
+    PYTHON_VERSION: "3.11"
+    DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+    DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    IRONSBOT_RUNTIME_EXTRA: qq-official
+
 jobs:
     docker:
         runs-on: ubuntu-latest
@@ -18,25 +24,63 @@ jobs:
 
         steps:
             - name: Checkout
-              uses: actions/checkout@v3
+              uses: actions/checkout@v7
               with:
                   fetch-depth: 0
 
             - name: Setup Docker
-              uses: docker/setup-buildx-action@v2
+              uses: docker/setup-buildx-action@v4
 
-            - name: Login to GitHub Container Registry
-              uses: docker/login-action@v2
+            - name: Setup Python
+              uses: actions/setup-python@v7
               with:
-                  registry: ghcr.io
-                  username: ${{ github.actor }}
-                  password: ${{ secrets.GITHUB_TOKEN }}
+                  python-version: ${{ env.PYTHON_VERSION }}
 
-            - name: Login to Docker Hub
-              uses: docker/login-action@v2
+            - name: Install command manifest dependencies
+              shell: bash
+              run: |
+                  python -m pip install --user uv
+                  python -m uv sync --frozen --no-install-project
+
+            - name: Verify application behavior before publishing
+              shell: bash
+              timeout-minutes: 30
+              run: |
+                  python -m uv run --no-sync pytest -q --tb=short
+                  python -m uv run --no-sync ruff check ironsbot tests packages/litehtml_core
+                  python -m uv run --no-sync python scripts/check_repo.py --static
+
+            - name: Verify native tool filesystem ownership as root
+              shell: bash
+              timeout-minutes: 5
+              run: |
+                  sudo -n .venv/bin/python -m pytest tests/test_extension_tools.py -q --tb=short -p no:cacheprovider
+
+            - name: Audit locked runtime dependencies
+              shell: bash
+              timeout-minutes: 10
+              run: |
+                  extra_args=()
+                  if [ -n "$IRONSBOT_RUNTIME_EXTRA" ]; then
+                    extra_args=(--extra "$IRONSBOT_RUNTIME_EXTRA")
+                  fi
+                  # pip-audit cannot combine --require-hashes with a VCS requirement. The
+                  # internal models package is pinned by full commit in uv.lock; its registry
+                  # dependencies remain in this export and are still hash-audited below.
+                  # The local native core has no runtime dependencies; its source artifacts
+                  # are separately checked against the committed SHA256 manifest during build.
+                  python -m uv export --frozen --no-dev --no-emit-project --no-emit-package seerapi-models --no-emit-package ironsbot-litehtml-core "${extra_args[@]}" --format requirements.txt --output-file "$RUNNER_TEMP/ironsbot-runtime-requirements.txt" > /dev/null
+                  python -m uv tool run --python "$PYTHON_VERSION" --from pip-audit==2.10.1 pip-audit --requirement "$RUNNER_TEMP/ironsbot-runtime-requirements.txt" --require-hashes --disable-pip --strict --progress-spinner off --timeout 30 --format json --output "$RUNNER_TEMP/ironsbot-dependency-audit.json"
+
+            - name: Upload dependency audit evidence
+              if: ${{ always() }}
+              uses: actions/upload-artifact@v7
               with:
-                  username: ${{ secrets.DOCKERHUB_USERNAME }}
-                  password: ${{ secrets.DOCKERHUB_TOKEN }}
+                  name: dependency-audit-${{ github.sha }}
+                  path: |
+                      ${{ runner.temp }}/ironsbot-runtime-requirements.txt
+                      ${{ runner.temp }}/ironsbot-dependency-audit.json
+                  if-no-files-found: warn
 
             - name: Resolve Fork Version
               id: fork_version
@@ -67,12 +111,12 @@ jobs:
                   echo "fork_version=${base_version}.${custom_revision}" >> "$GITHUB_OUTPUT"
 
             - name: Generate Tags
-              uses: docker/metadata-action@v4
+              uses: docker/metadata-action@v6
               id: metadata
               with:
                   images: |
-                      ghcr.io/murmansk5000/ironsbot
-                      docker.io/${{ secrets.DOCKERHUB_USERNAME }}/ironsbot
+                      name=ghcr.io/${{ github.repository }}
+                      name=docker.io/${{ env.DOCKERHUB_USERNAME }}/ironsbot,enable=${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
                   tags: |
                       type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
                       type=raw,value=${{ steps.fork_version.outputs.fork_version }}
@@ -83,12 +127,188 @@ jobs:
                       type=semver,pattern={{major}}.{{minor}}
                       type=raw,value=test,enable=${{ github.event_name == 'workflow_dispatch' }}
 
+            - name: Generate poke command promotion manifest
+              shell: bash
+              env:
+                  APP_CONFIG_PATH: config.example.toml
+              run: |
+                  python -m uv run --no-sync python scripts/generate_poke_command_introductions.py
+
+            - name: Build runtime candidate
+              id: candidate
+              uses: docker/build-push-action@v7
+              with:
+                  context: .
+                  load: true
+                  push: false
+                  tags: ironsbot-ci:${{ github.sha }}
+                  labels: ${{ steps.metadata.outputs.labels }}
+                  build-args: |
+                      PYTHON_VERSION=${{ env.PYTHON_VERSION }}
+                      IRONSBOT_PROJECT_URL=${{ github.server_url }}/${{ github.repository }}
+                      IRONSBOT_RUNTIME_EXTRA=${{ env.IRONSBOT_RUNTIME_EXTRA }}
+                  cache-from: type=gha
+                  cache-to: type=gha,mode=max
+
+            - name: Smoke test runtime candidate
+              shell: bash
+              run: |
+                  smoke_config="$RUNNER_TEMP/ironsbot-smoke.toml"
+                  sed 's/^check_on_startup = true$/check_on_startup = false/' \
+                    config.example.toml > "$smoke_config"
+                  docker run --rm --network none \
+                    -e EXPECTED_PYTHON_VERSION="$PYTHON_VERSION" \
+                    -e APP_CONFIG_PATH=/config/ironsbot.toml \
+                    -v "$smoke_config:/config/ironsbot.toml:ro" \
+                    "ironsbot-ci:${GITHUB_SHA}" \
+                    sh -c '
+                      regular="$(fc-match -f "%{file}" "Source Han Sans CN:style=Regular")"
+                      bold="$(fc-match -f "%{file}" "Source Han Sans CN:style=Bold")"
+                      test -f "$regular"
+                      test -f "$bold"
+                      test "$regular" != "$bold"
+                      actual_python="$(python -c "import sys; print(sys.version_info.major, sys.version_info.minor, sep=chr(46))")"
+                      test "$actual_python" = "$EXPECTED_PYTHON_VERSION"
+                      python -c "import sys; sys.modules['nonebot'] = None; from ironsbot.app.bootstrap import bootstrap; from ironsbot.config.loader import load_settings; from ironsbot.integrations.qq_official.runtime import QQOfficialRuntime; import fastapi, uvicorn, qqbot_agent_sdk, seerapi_models; load_settings()"
+                      python -c "import asyncio, importlib.util; assert importlib.util.find_spec(\"pygments\") is None; assert importlib.util.find_spec(\"pymdownx\") is None; from ironsbot.integrations.litehtml import initialize_fontconfig, render_html; from ironsbot.integrations.litehtml.local_resources import local_image, local_css; initialize_fontconfig(); image = asyncio.run(render_html(\"<body style=font-weight:700>IronsBot 中文渲染</body>\", base_url=\"file:///\", max_width=320, allow_refit=True, img_fetch_fn=local_image, css_fetch_fn=local_css)); assert image.startswith(bytes.fromhex(\"89504e470d0a1a0a\"))"
+                    '
+
+            - name: Enforce runtime candidate size budgets
+              shell: bash
+              env:
+                  # Includes the five packaged fixed-image reference charts (~14 MiB).
+                  MAX_APP_KIB: "24576"
+                  MAX_SITE_PACKAGES_KIB: "122880"
+                  MAX_FONTS_KIB: "24576"
+              run: |
+                  inventory="$RUNNER_TEMP/ironsbot-candidate-runtime-size-kib.txt"
+                  docker run --rm --network none --entrypoint sh \
+                    "ironsbot-ci:${GITHUB_SHA}" \
+                    -c 'du -sk /app; du -sk /usr/local/lib/python*/site-packages; du -sk /usr/share/fonts' \
+                    | tee "$inventory"
+                  app_kib="$(awk '$2 == "/app" {sum += $1} END {print sum + 0}' "$inventory")"
+                  site_packages_kib="$(awk '$2 ~ /\/site-packages$/ {sum += $1} END {print sum + 0}' "$inventory")"
+                  fonts_kib="$(awk '$2 == "/usr/share/fonts" {sum += $1} END {print sum + 0}' "$inventory")"
+                  test "$app_kib" -le "$MAX_APP_KIB" || { echo "application payload exceeds ${MAX_APP_KIB} KiB: ${app_kib} KiB" >&2; exit 1; }
+                  test "$site_packages_kib" -le "$MAX_SITE_PACKAGES_KIB" || { echo "runtime dependencies exceed ${MAX_SITE_PACKAGES_KIB} KiB: ${site_packages_kib} KiB" >&2; exit 1; }
+                  test "$fonts_kib" -le "$MAX_FONTS_KIB" || { echo "font payload exceeds ${MAX_FONTS_KIB} KiB: ${fonts_kib} KiB" >&2; exit 1; }
+
+            - name: Upload candidate size evidence
+              if: ${{ always() }}
+              uses: actions/upload-artifact@v7
+              with:
+                  name: candidate-size-${{ github.sha }}
+                  path: ${{ runner.temp }}/ironsbot-candidate-runtime-size-kib.txt
+                  if-no-files-found: warn
+
+            - name: Login to GitHub Container Registry
+              uses: docker/login-action@v4
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Login to Docker Hub
+              if: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
+              uses: docker/login-action@v4
+              with:
+                  username: ${{ env.DOCKERHUB_USERNAME }}
+                  password: ${{ env.DOCKERHUB_TOKEN }}
+
+            - name: Compare runtime candidate image growth
+              shell: bash
+              env:
+                  BASELINE_IMAGE: ghcr.io/${{ github.repository }}:latest
+                  FALLBACK_BASELINE_IMAGE: ghcr.io/${{ github.repository_owner }}/ironsbot:latest
+                  MAX_IMAGE_GROWTH_KIB: "20480"
+              run: |
+                  : "${BASELINE_IMAGE:?missing baseline image}"
+                  : "${MAX_IMAGE_GROWTH_KIB:?missing image growth budget}"
+                  baseline_image="${BASELINE_IMAGE,,}"
+                  fallback_baseline_image="${FALLBACK_BASELINE_IMAGE,,}"
+                  candidate="ironsbot-ci:${GITHUB_SHA}"
+                  evidence="$RUNNER_TEMP/ironsbot-candidate-image-growth.txt"
+                  candidate_bytes="$(docker image inspect "$candidate" --format '{{.Size}}')"
+                  {
+                    echo "candidate=$candidate"
+                    echo "candidate_bytes=$candidate_bytes"
+                    echo "baseline=$baseline_image"
+                    echo "max_growth_kib=$MAX_IMAGE_GROWTH_KIB"
+                  } > "$evidence"
+                  if ! docker pull "$baseline_image"; then
+                    baseline_image="$fallback_baseline_image"
+                    docker pull "$baseline_image"
+                    echo "fallback_baseline=$baseline_image" >> "$evidence"
+                  fi
+                  baseline_digest="$(docker image inspect "$baseline_image" --format '{{index .RepoDigests 0}}')"
+                  baseline_bytes="$(docker image inspect "$baseline_image" --format '{{.Size}}')"
+                  growth_bytes="$((candidate_bytes - baseline_bytes))"
+                  growth_kib="$((growth_bytes / 1024))"
+                  {
+                    echo "baseline_digest=$baseline_digest"
+                    echo "baseline_bytes=$baseline_bytes"
+                    echo "growth_bytes=$growth_bytes"
+                    echo "growth_kib=$growth_kib"
+                  } >> "$evidence"
+                  test "$growth_bytes" -le "$((MAX_IMAGE_GROWTH_KIB * 1024))" || {
+                    echo "runtime image grew ${growth_kib} KiB; limit is ${MAX_IMAGE_GROWTH_KIB} KiB" >&2
+                    exit 1
+                  }
+
+            - name: Upload candidate image growth evidence
+              if: ${{ always() }}
+              uses: actions/upload-artifact@v7
+              with:
+                  name: candidate-image-growth-${{ github.sha }}
+                  path: ${{ runner.temp }}/ironsbot-candidate-image-growth.txt
+                  if-no-files-found: warn
+
             - name: Build and Publish
-              uses: docker/build-push-action@v4
+              id: build
+              uses: docker/build-push-action@v7
               with:
                   context: .
                   push: true
                   tags: ${{ steps.metadata.outputs.tags }}
                   labels: ${{ steps.metadata.outputs.labels }}
+                  build-args: |
+                      PYTHON_VERSION=${{ env.PYTHON_VERSION }}
+                      IRONSBOT_PROJECT_URL=${{ github.server_url }}/${{ github.repository }}
+                      IRONSBOT_RUNTIME_EXTRA=${{ env.IRONSBOT_RUNTIME_EXTRA }}
                   cache-from: type=gha
-                  cache-to: type=gha,mode=max
+
+            - name: Record published image size
+              shell: bash
+              env:
+                  IMAGE_TAGS: ${{ steps.metadata.outputs.tags }}
+                  IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+              run: |
+                  : "${IMAGE_TAGS:?missing published image tags}"
+                  : "${IMAGE_DIGEST:?missing published image digest}"
+                  IFS= read -r tag <<< "$IMAGE_TAGS"
+                  image="${tag%:*}@${IMAGE_DIGEST}"
+                  docker pull "$image"
+                  docker image inspect "$image" > "$RUNNER_TEMP/ironsbot-image-inspect.json"
+                  docker image history --no-trunc --human=false --format '{{json .}}' "$image" > "$RUNNER_TEMP/ironsbot-image-history.jsonl"
+                  docker run --rm --network none --entrypoint sh "$image" -c 'du -k -d 1 /app /usr/local/lib/python*/site-packages /usr/share/fonts' > "$RUNNER_TEMP/ironsbot-runtime-size-kib.txt"
+                  bytes="$(docker image inspect "$image" --format '{{.Size}}')"
+                  mib="$(python -c 'import sys; print(f"{int(sys.argv[1]) / 1024 / 1024:.1f}")' "$bytes")"
+                  {
+                    echo '## Docker image size'
+                    echo
+                    echo "- Image: \`$image\`"
+                    echo "- Docker-reported image size: **${mib} MiB** (${bytes} bytes)"
+                    echo
+                    echo 'Layer details are retained in the image-size artifact.'
+                    echo 'Runtime directory sizes (KiB) are also retained for code, dependencies and fonts.'
+                  } >> "$GITHUB_STEP_SUMMARY"
+
+            - name: Upload image size evidence
+              uses: actions/upload-artifact@v7
+              with:
+                  name: image-size-${{ github.sha }}
+                  path: |
+                      ${{ runner.temp }}/ironsbot-image-inspect.json
+                      ${{ runner.temp }}/ironsbot-image-history.jsonl
+                      ${{ runner.temp }}/ironsbot-runtime-size-kib.txt
+                  if-no-files-found: error

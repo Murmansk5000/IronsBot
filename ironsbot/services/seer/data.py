@@ -3,12 +3,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
-from seerapi_models import ApiMetadataORM
-from sqlmodel import Session, select
+from sqlmodel import Session
 
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager
-    from datetime import datetime
 
     from seerapi_models import (
         BattleEffectORM,
@@ -46,12 +44,25 @@ class DataUnavailableError(RuntimeError):
     pass
 
 
-def load_data_generated_at(session: Session) -> datetime | None:
-    metadata = session.exec(select(ApiMetadataORM)).first()
-    return None if metadata is None else metadata.generate_time
+class PublishedDataIncompleteError(DataUnavailableError):
+    """A validated publication lacks facts required by one consumer."""
+
+    def __init__(self, component: str, *, entity_id: int | None = None) -> None:
+        self.component = component
+        self.entity_id = entity_id
+        suffix = "" if entity_id is None else f" for entity {entity_id}"
+        super().__init__(f"published data is incomplete: {component}{suffix}")
 
 
-class SeerDataAccess(Protocol):
+class DataPublicationChangedError(DataUnavailableError):
+    """The loaded publication changed before an operation could deliver its result."""
+
+
+class SeerDataReader(Protocol):
+    def query(self, operation: DataQuery[_T]) -> AbstractContextManager[_T]: ...
+
+
+class SeerDataAccess(SeerDataReader, Protocol):
     @property
     def battle_effect(self) -> DataGetter["BattleEffectORM"]: ...
 
@@ -84,8 +95,6 @@ class SeerDataAccess(Protocol):
 
     @property
     def type_combination(self) -> DataGetter["TypeCombinationORM"]: ...
-
-    def query(self, operation: DataQuery[_T]) -> AbstractContextManager[_T]: ...
 
     def resolve(
         self,

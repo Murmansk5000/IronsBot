@@ -5,16 +5,22 @@ import re
 import sqlite3
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
+
+from ironsbot.core.tasks import run_owned_blocking
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from ironsbot.core.tasks import TaskSpawner
+
 RowFactory = Callable[[sqlite3.Cursor, sqlite3.Row], object] | type[sqlite3.Row]
 MigrationCallback = Callable[[sqlite3.Connection], None]
 _SQLITE_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_T = TypeVar("_T")
 
 
 class SqliteMigrationError(RuntimeError):
@@ -38,6 +44,19 @@ class SqliteMigrationError(RuntimeError):
     def invalid_namespace(cls, namespace: str) -> SqliteMigrationError:
         return cls(f"SQLite migration namespace is invalid: {namespace!r}")
 
+    @classmethod
+    def offline_migration_required(
+        cls,
+        *,
+        table_name: str,
+        missing_columns: set[str],
+    ) -> SqliteMigrationError:
+        columns = ", ".join(sorted(missing_columns))
+        return cls(
+            f"SQLite table {table_name!r} requires offline platform identity "
+            f"migration; missing columns: {columns}"
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class SqliteMigration:
@@ -59,6 +78,7 @@ class SqliteDatabase:
     migration_namespace: str | None = None
     row_factory: RowFactory | None = None
     pragmas: bool = True
+    spawn: TaskSpawner | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         versions = tuple(migration.version for migration in self.migrations)
@@ -68,6 +88,24 @@ class SqliteDatabase:
             self.migration_namespace
         ):
             raise SqliteMigrationError.invalid_namespace(self.migration_namespace)
+
+    async def run_transaction(
+        self, operation: Callable[[sqlite3.Connection], _T]
+    ) -> _T:
+        """Run a complete transaction off-loop and drain it before cancellation."""
+
+        if self.spawn is None:
+            message = "Async SQLite transactions require an owned task spawner"
+            raise RuntimeError(message)
+        return await run_owned_blocking(
+            partial(self._run_transaction, operation),
+            spawn=self.spawn,
+            name="sqlite_transaction",
+        )
+
+    def _run_transaction(self, operation: Callable[[sqlite3.Connection], _T]) -> _T:
+        with self.connect() as connection:
+            return operation(connection)
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -96,13 +134,27 @@ class SqliteDatabase:
             return
 
         target_version = self.migrations[-1].version
+        current_version = self._current_migration_version(connection)
+        _validate_database_version(
+            current_version=current_version,
+            target_version=target_version,
+        )
+        if current_version == target_version:
+            return
+
         connection.execute("BEGIN IMMEDIATE")
         try:
+            # Another connection may have upgraded while we waited for the lock.
             current_version = self._current_migration_version(connection)
             _validate_database_version(
                 current_version=current_version,
                 target_version=target_version,
             )
+            if (
+                self.migration_namespace is not None
+                and current_version < target_version
+            ):
+                _ensure_migration_metadata_table(connection)
 
             for migration in self.migrations[current_version:]:
                 for statement in migration.statements:
@@ -120,7 +172,14 @@ class SqliteDatabase:
         if self.migration_namespace is None:
             return int(connection.execute("PRAGMA user_version").fetchone()[0])
 
-        _ensure_migration_metadata_table(connection)
+        if (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'ironsbot_schema_migrations'"
+            ).fetchone()
+            is None
+        ):
+            return 0
         row = connection.execute(
             "SELECT version FROM ironsbot_schema_migrations WHERE namespace = ?",
             (self.migration_namespace,),
@@ -238,3 +297,24 @@ def ensure_sqlite_columns(
         added.add(column_name)
 
     return added
+
+
+def require_sqlite_columns(
+    table_name: str,
+    columns: set[str],
+) -> MigrationCallback:
+    """Build a non-mutating schema gate for an offline-only migration."""
+
+    quote_sqlite_identifier(table_name)
+    for column in columns:
+        quote_sqlite_identifier(column)
+
+    def validate(connection: sqlite3.Connection) -> None:
+        missing = columns - sqlite_table_columns(connection, table_name)
+        if missing:
+            raise SqliteMigrationError.offline_migration_required(
+                table_name=table_name,
+                missing_columns=missing,
+            )
+
+    return validate

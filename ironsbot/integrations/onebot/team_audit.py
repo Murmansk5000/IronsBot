@@ -7,29 +7,18 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from ironsbot.core.platform import ActorRef, ConversationRef, Platform
-from ironsbot.services.team.audit import TEAM_AUDIT_FEATURE
+from ironsbot.core.platform import (
+    ActorRef,
+    ConversationRef,
+    Platform,
+    reference_digest,
+)
 
 if TYPE_CHECKING:
-    from ironsbot.core.features import FeatureService
     from ironsbot.integrations.onebot.group_probe import OneBotGroupProbe
     from ironsbot.integrations.onebot.router import BotRouter
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True, slots=True)
-class OneBotTeamAuditPolicy:
-    """Adapt configured OneBot group features to the core audit policy."""
-
-    features: FeatureService
-
-    def enabled_for(self, conversation: ConversationRef) -> bool:
-        group_id = _onebot_group_id(conversation)
-        return group_id is not None and self.features.group_has_feature(
-            group_id,
-            TEAM_AUDIT_FEATURE,
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,5 +87,5 @@ def _log_unavailable(conversation: ConversationRef) -> None:
         "team audit followup skipped: no compatible connected OneBot bot for "
         "conversation=%s:%s",
         conversation.kind,
-        conversation.id,
+        reference_digest(conversation.id),
     )

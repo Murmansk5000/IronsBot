@@ -11,16 +11,21 @@ from enum import IntEnum
 from time import monotonic
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeVar, cast
 
+from ironsbot.core.tasks import request_start_deadline
 from ironsbot.services.operations.headless_errors import (
     DisconnectedError,
     NotLoggedInError,
 )
-from ironsbot.services.operations.request_feedback import send_request_feedback
+from ironsbot.services.operations.request_feedback import (
+    RequestFeedback,
+    send_request_feedback,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
 
-    from ironsbot.core.tasks import TaskSpawner
+    from ironsbot.core.platform import ActorRef
+    from ironsbot.core.tasks import OperationDeadline, TaskSpawner
     from ironsbot.services.operations.headless_activity import (
         HeadlessOperationTracker,
     )
@@ -75,9 +80,7 @@ def headless_request_priority_scope(
 
 def current_headless_request_priority() -> HeadlessRequestPriorityState:
     current = _request_priority.get()
-    return current or HeadlessRequestPriorityState(
-        HeadlessRequestPriority.INTERACTIVE
-    )
+    return current or HeadlessRequestPriorityState(HeadlessRequestPriority.INTERACTIVE)
 
 
 @dataclass(slots=True)
@@ -86,8 +89,9 @@ class HeadlessWorkflowState:
 
     sequence: int
     label: str
-    user_id: int | None
+    actor: ActorRef | None
     priority_state: HeadlessRequestPriorityState
+    feedback: RequestFeedback | None = None
     queued_at: float = field(default_factory=monotonic)
     first_packet_at: float | None = None
     queued_packet_count: int = 0
@@ -157,6 +161,7 @@ class _PacketRequest:
     workflow: HeadlessWorkflowState | None
     context: Context
     queued_at: float
+    deadline: OperationDeadline | None = None
     excluded_workers: set[str] = field(default_factory=set)
     active_worker: str | None = None
     attempts: int = 0
@@ -181,7 +186,6 @@ class HeadlessRequestDispatcher:
         self._spawn = spawn
         self._pending: deque[_PacketRequest] = deque()
         self._sequence = 0
-        self._active_background = 0
         self._dispatch_scheduled = False
 
     @property
@@ -195,9 +199,18 @@ class HeadlessRequestDispatcher:
     @property
     def idle_worker_count(self) -> int:
         return sum(
-            not worker.active and worker.game() is not None
-            for worker in self._workers
+            not worker.active and worker.game() is not None for worker in self._workers
         )
+
+    @property
+    def rank_page_parallelism(self) -> int:
+        priority = current_headless_request_priority().priority
+        if any(
+            not request.future.done() and request.priority_state.priority < priority
+            for request in self._pending
+        ):
+            return 1
+        return max(1, min(3, self.idle_worker_count))
 
     @property
     def pending_request_counts(self) -> dict[HeadlessRequestPriority, int]:
@@ -224,6 +237,7 @@ class HeadlessRequestDispatcher:
         operation: Callable[[Any], Awaitable[T]],
         *,
         label: str,
+        deadline: OperationDeadline | None = None,
     ) -> T:
         loop = asyncio.get_running_loop()
         workflow = current_headless_workflow()
@@ -238,18 +252,35 @@ class HeadlessRequestDispatcher:
             workflow=workflow,
             context=copy_context(),
             queued_at=monotonic(),
+            deadline=deadline,
         )
         self._sequence += 1
         self._pending.append(request)
         self.dispatch()
-        await send_request_feedback(queued=request.active_worker is None)
         try:
+            await send_request_feedback(
+                queued=request.active_worker is None,
+                feedback=None if workflow is None else workflow.feedback,
+            )
             outcome = await asyncio.shield(request.future)
         except asyncio.CancelledError:
             if request.active_worker is None:
                 with suppress(ValueError):
                     self._pending.remove(request)
+            if request.active_worker is None or deadline is not None:
                 request.future.cancel()
+            if deadline is not None:
+                logger.info(
+                    "headless packet deadline/cancellation: ticket=%s label=%s "
+                    "phase=%s worker=%s attempt=%s elapsed=%.3fs remaining=%.3fs",
+                    workflow.sequence if workflow else "-",
+                    label,
+                    "queue" if request.active_worker is None else "in_flight",
+                    request.active_worker,
+                    request.attempts,
+                    monotonic() - request.queued_at,
+                    deadline.remaining(),
+                )
             raise
         if outcome.worker_user_id is not None:
             _last_worker_user_id.set(outcome.worker_user_id)
@@ -262,6 +293,11 @@ class HeadlessRequestDispatcher:
             request = self._next_request()
             if request is None:
                 return
+            if request.deadline is not None and not request.deadline.remaining():
+                request.future.set_result(
+                    _PacketOutcome(worker_user_id=None, error=TimeoutError())
+                )
+                continue
             worker = self._next_idle_worker(request)
             if worker is None:
                 self._pending.appendleft(request)
@@ -273,8 +309,6 @@ class HeadlessRequestDispatcher:
             priority = request.priority_state.priority
             if request.workflow is not None:
                 request.workflow.mark_packet_dispatched()
-            if priority is HeadlessRequestPriority.BACKGROUND:
-                self._active_background += 1
             wait_seconds = monotonic() - request.queued_at
             logger.info(
                 "headless packet scheduled: workflow=%s ticket=%s label=%s "
@@ -287,7 +321,7 @@ class HeadlessRequestDispatcher:
                 wait_seconds,
                 request.attempts,
             )
-            coroutine = self._execute(worker, request, priority)
+            coroutine = self._execute(worker, request)
             request.context.run(
                 self._spawn,
                 coroutine,
@@ -298,10 +332,7 @@ class HeadlessRequestDispatcher:
         retained: deque[_PacketRequest] = deque()
         while self._pending:
             request = self._pending.popleft()
-            if (
-                request.priority_state.priority
-                is HeadlessRequestPriority.BACKGROUND
-            ):
+            if request.priority_state.priority is HeadlessRequestPriority.BACKGROUND:
                 if not request.future.done():
                     request.future.set_result(
                         _PacketOutcome(worker_user_id=None, error=error)
@@ -336,17 +367,10 @@ class HeadlessRequestDispatcher:
         healthy_count = self.healthy_worker_count
         if healthy_count <= 0:
             return None
-        background_limit = max(1, healthy_count - 1)
         candidates = [
             item
             for item in self._pending
-            if not item.future.cancelled()
-            and (
-                item.priority_state.priority
-                is not HeadlessRequestPriority.BACKGROUND
-                or self._active_background < background_limit
-            )
-            and self._has_worker_for(item)
+            if not item.future.cancelled() and self._has_worker_for(item)
         ]
         if not candidates:
             return None
@@ -354,9 +378,7 @@ class HeadlessRequestDispatcher:
             candidates,
             key=lambda item: (
                 item.priority_state.priority,
-                item.workflow.sequence
-                if item.workflow is not None
-                else item.sequence,
+                item.workflow.sequence if item.workflow is not None else item.sequence,
                 item.sequence,
             ),
         )
@@ -371,29 +393,43 @@ class HeadlessRequestDispatcher:
             for worker in self._workers
         )
 
-    async def _execute(  # noqa: C901 - retry and task completion are coupled
+    async def _execute(  # noqa: C901, PLR0912 - packet lifecycle and bounded retry
         self,
         worker: HeadlessWorkerSlot,
         request: _PacketRequest,
-        started_priority: HeadlessRequestPriority,
     ) -> None:
         retry = False
+        started = monotonic()
         try:
+            if request.deadline is not None and not request.deadline.remaining():
+                raise TimeoutError  # noqa: TRY301 - same bounded failure path
             game = worker.game()
             if game is None:
                 self._raise_worker_disconnected()
             result = await request.operation(game)
         except asyncio.CancelledError:
             raise
-        except (DisconnectedError, NotLoggedInError) as error:
+        except (DisconnectedError, NotLoggedInError, asyncio.TimeoutError) as error:
             request.excluded_workers.add(worker.name)
             retry = (
                 request.attempts < MAX_PACKET_ATTEMPTS
+                and (request.deadline is None or request.deadline.remaining() > 0)
                 and self._has_healthy_alternative(request)
             )
             if not retry and not request.future.done():
                 request.future.set_result(
                     _PacketOutcome(worker_user_id=worker.user_id, error=error)
+                )
+            if request.deadline is not None:
+                logger.info(
+                    "headless deadline packet failed: ticket=%s label=%s worker=%s "
+                    "attempt=%s error=%s retry=%s",
+                    request.workflow.sequence if request.workflow else "-",
+                    request.label,
+                    worker.name,
+                    request.attempts,
+                    type(error).__name__,
+                    retry,
                 )
         except Exception as error:  # noqa: BLE001
             if not request.future.done():
@@ -409,11 +445,20 @@ class HeadlessRequestDispatcher:
                     )
                 )
         finally:
+            if request.deadline is not None:
+                logger.info(
+                    "headless deadline packet finished: label=%s worker=%s "
+                    "attempt=%s elapsed=%.3fs remaining=%.3fs retry=%s",
+                    request.label,
+                    worker.name,
+                    request.attempts,
+                    monotonic() - started,
+                    request.deadline.remaining(),
+                    retry,
+                )
             worker.active = False
             worker.available_since = monotonic()
             request.active_worker = None
-            if started_priority is HeadlessRequestPriority.BACKGROUND:
-                self._active_background = max(0, self._active_background - 1)
             if retry and not request.future.done():
                 request.queued_at = monotonic()
                 self._pending.appendleft(request)
@@ -436,8 +481,7 @@ class HeadlessRequestDispatcher:
 
     def _has_healthy_alternative(self, request: _PacketRequest) -> bool:
         return any(
-            worker.name not in request.excluded_workers
-            and worker.game() is not None
+            worker.name not in request.excluded_workers and worker.game() is not None
             for worker in self._workers
         )
 
@@ -482,6 +526,17 @@ class PooledHeadlessGame:
 
     async def get_user_info(self, user_id: int) -> Any:
         return await self._invoke("get_user_info", user_id)
+
+    async def read_peak_field(
+        self, command_id: int, player_id: int, param: int, deadline: OperationDeadline
+    ) -> Any:
+        async def invoke(game: Any) -> Any:
+            with request_start_deadline(deadline):
+                return await game.send_and_wait(command_id, player_id, param)
+
+        return await self._dispatcher.submit(
+            invoke, label=f"peak-field-{param}", deadline=deadline
+        )
 
     async def get_more_user_info(self, user_id: int) -> Any:
         return await self._invoke("get_more_user_info", user_id)

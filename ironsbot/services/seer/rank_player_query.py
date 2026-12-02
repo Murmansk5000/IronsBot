@@ -4,19 +4,25 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from ironsbot.services.seer.local_rank_formatting import format_metric_display
+from ironsbot.services.seer.local_rank_formatting import (
+    format_metric_display,
+    format_peak_rating_score,
+)
 from ironsbot.services.seer.local_rank_models import LocalRankSummary
 from ironsbot.services.seer.player_formatting_common import (
+    format_player_data_time,
     format_player_identity,
     join_metric_parts,
 )
 from ironsbot.services.seer.player_query import calculate_player_peak_scores
 from ironsbot.services.seer.rank_formatting import format_rank_position_text
+from ironsbot.services.seer.rank_list_global_messages import format_completion_time
 from ironsbot.services.seer.rank_list_models import LOCAL_RANKS, RankPlayerCommand
 from ironsbot.services.seer.rank_models import RankLookupResult
 from ironsbot.services.seer.sequ_extra import fetch_unity_part_one, fetch_unity_peak
 
-_PEAK_KEYS = frozenset(("竞技段位", "狂野段位", "专家段位"))
+_PACKET_PEAK_KEYS = frozenset(("竞技段位", "狂野段位", "专家段位", "大师段位"))
+_SEASON_RANK_KEYS = _PACKET_PEAK_KEYS | {"大师段位"}
 
 if TYPE_CHECKING:
     from ironsbot.services.seer.local_rank import LocalRankService
@@ -64,7 +70,7 @@ async def fetch_rank_player_result(
         anchor_only=anchor_only,
     )
     if (
-        command.rank_key in _PEAK_KEYS
+        command.rank_key in _SEASON_RANK_KEYS
         and result.rank is None
         and result.queried
         and not result.cost.restricted_miss
@@ -79,33 +85,39 @@ async def fetch_rank_player_result(
             anchor_only=anchor_only,
         )
 
-    score = (
-        result.score
-        if command.rank_key in _PEAK_KEYS
-        else result.score if result.score is not None else target.value
-    )
+    score = result.score if result.score is not None else target.value
     if (
-        command.rank_key not in _PEAK_KEYS
+        command.rank_key not in _SEASON_RANK_KEYS
         and result.score is None
         and score is not None
     ):
         result.score = score
 
-    metric_key = LOCAL_RANKS[command.rank_key].metric_key
-    display = _format_score(metric_key, score, spec.unit)
-    local_summary = await _update_sample_metric(
-        local_rank,
-        player_id=command.player_id,
-        nick=str(user_info.nick),
-        metric_key=metric_key,
-        score=score,
-        display=display,
-        season_sub_key=spec.sub_key if command.rank_key in _PEAK_KEYS else None,
-        clear_when_missing=command.rank_key in _PEAK_KEYS,
+    local_spec = LOCAL_RANKS.get(command.rank_key)
+    metric_key = "peak_master" if local_spec is None else local_spec.metric_key
+    display = _format_score(metric_key, score, spec.unit, spec.score_format)
+    local_summary = (
+        LocalRankSummary()
+        if local_spec is None
+        or (spec.beast_metric and (result.failure or score is None))
+        else await _update_sample_metric(
+            local_rank,
+            player_id=command.player_id,
+            nick=str(user_info.nick),
+            metric_key=metric_key,
+            score=score,
+            display=display,
+            season_sub_key=(
+                spec.sub_key
+                if command.rank_key in _SEASON_RANK_KEYS or spec.beast_metric
+                else None
+            ),
+            clear_when_missing=command.rank_key in _SEASON_RANK_KEYS,
+        )
     )
     metric_text = join_metric_parts(
         display or "暂无数据",
-        format_rank_position_text(result),
+        _rank_position_text(result, command.rank_key),
         local_summary.sample_rank(metric_key),
     )
     title = spec.title.removesuffix("榜")
@@ -157,13 +169,18 @@ async def _fetch_player_score(
         info = await fetch_unity_part_one(game, command.player_id)
         value = info.pet_kind_num if rank_key == "精灵图鉴" else info.skin_num
         return RankPlayerScore(known=True, value=int(value) or None)
-    if rank_key in _PEAK_KEYS:
-        info = await fetch_unity_peak(game, command.player_id)
+    if rank_key in _PACKET_PEAK_KEYS:
+        info = (
+            await fetch_unity_peak(game, command.player_id, mode="master")
+            if command.rank_key == "大师段位"
+            else await fetch_unity_peak(game, command.player_id)
+        )
         scores = calculate_player_peak_scores(info)
         values = {
             "竞技段位": scores.standard,
             "狂野段位": scores.wild,
             "专家段位": scores.expert,
+            "大师段位": scores.master,
         }
         return RankPlayerScore(known=True, value=values[rank_key])
     return RankPlayerScore(known=False, value=None)
@@ -199,16 +216,83 @@ async def _find_player_rank(  # noqa: PLR0913
         key=key,
         sub_key=sub_key,
         target_score=target.value,
+        search_limit=None,
         anchor_only=anchor_only,
     )
 
 
-def _format_score(metric_key: str, score: int | None, unit: str) -> str:
+def fetch_cached_rank_player_result(
+    rank: RankService,
+    *,
+    command: RankPlayerCommand,
+) -> RankPlayerQueryResult | None:
+    """Format an existing rank fact or full-miss proof without live profile IO."""
+
+    spec = rank.get_spec(command.rank_key)
+    if rank.spec_needs_sub_key(spec):
+        return None
+    cached = rank.cached_player_lookup(
+        rank_key=command.rank_key,
+        user_id=command.player_id,
+        title=spec.title.removesuffix("榜"),
+        score_name=spec.unit,
+        key=spec.key,
+        sub_key=spec.sub_key,
+    )
+    if cached is None:
+        return None
+    cached_item, result = cached
+    local_spec = LOCAL_RANKS.get(command.rank_key)
+    metric_key = "peak_master" if local_spec is None else local_spec.metric_key
+    display = _format_score(metric_key, result.score, spec.unit, spec.score_format)
+    metric_text = join_metric_parts(
+        display or "暂无数据",
+        _rank_position_text(result, command.rank_key),
+    )
+    identity = format_player_identity(
+        command.player_id,
+        "" if cached_item is None else str(cached_item.nick),
+    )
+    return RankPlayerQueryResult(
+        "\n".join(
+            (
+                f"📊【{spec.title}玩家查询】",
+                format_player_data_time(result.fetched_at),
+                identity,
+                f"{spec.title.removesuffix('榜')}：{metric_text}",
+            )
+        ),
+        result,
+    )
+
+
+def _format_score(
+    metric_key: str,
+    score: int | None,
+    unit: str,
+    score_format: str = "",
+) -> str:
     if score is None:
         return ""
+    if score_format == "completion_time":
+        return f"完成时间：{format_completion_time(score)}"
+    if score_format == "peak_rating":
+        return format_peak_rating_score(score)
     if metric_key in {"peak_standard", "peak_wild", "peak_expert"}:
         return format_metric_display(metric_key, score)
     return f"{score}{unit}"
+
+
+def _rank_position_text(result: RankLookupResult, rank_key: str) -> str:
+    if rank_key != "北冥试炼":
+        return format_rank_position_text(result)
+    if result.failure is not None:
+        if result.rank is not None:
+            return f"全服第{result.rank}（上次记录，本次{result.failure}）"
+        return f"排名未确认：{result.failure}"
+    if result.rank is None and result.queried:
+        return f"前 {result.searched_limit} 名未发现"
+    return format_rank_position_text(result)
 
 
 async def _update_sample_metric(  # noqa: PLR0913

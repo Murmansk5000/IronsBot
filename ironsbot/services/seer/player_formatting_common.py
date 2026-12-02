@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 from __future__ import annotations
 
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from ironsbot.core.time import TZ_CN, now
+from ironsbot.core.time import TZ_CN
 from ironsbot.services.seer.formatting import format_datetime
 from ironsbot.services.seer.rank_formatting import format_rank_position_text
 
@@ -24,8 +25,13 @@ COSMIC_SAINT_RANK_VALUE = 4
 COSMIC_SAINT_MIN_STAR = 100
 
 
-def format_player_data_time() -> str:
-    return f"获取时间：{now(tz=TZ_CN).strftime('%Y-%m-%d %H:%M:%S')}"
+def format_player_data_time(fetched_at: float | None) -> str:
+    text = (
+        "未知"
+        if fetched_at is None
+        else datetime.fromtimestamp(fetched_at, tz=TZ_CN).strftime("%Y-%m-%d %H:%M:%S")
+    )
+    return f"获取时间：{text}"
 
 
 def filter_blank_lines(lines: list[str]) -> list[str]:
@@ -53,9 +59,12 @@ def format_team_text(user_info: Any, team_name: str) -> str:
 def format_player_identity(
     player_id: int,
     nick: str | None = None,
+    nick_error: str | None = None,
 ) -> str:
     if nick:
         return f"米米号：{player_id}（{nick}）"
+    if nick_error:
+        return f"米米号：{player_id}（昵称暂未获取：{nick_error}）"
     return f"米米号：{player_id}"
 
 
@@ -117,6 +126,18 @@ def sample_rank_text(summary: LocalRankSummary, key: str) -> str:
     return summary.sample_rank(key)
 
 
+def format_rank_cache_fallback(result: RankLookupResult | None) -> str:
+    """Describe an explicitly stale rank reused after live lookup failure."""
+
+    if result is None:
+        return ""
+    cached_at = getattr(result, "fallback_cached_at", None)
+    if not isinstance(cached_at, (int, float)) or cached_at <= 0:
+        return ""
+    failure = str(getattr(result, "failure", "") or "查询失败")
+    return f"上次记录，缓存于{format_datetime(int(cached_at))}，本次{failure}"
+
+
 def format_metric_line(
     title: str,
     value: int | None,
@@ -127,10 +148,15 @@ def format_metric_line(
 ) -> str | None:
     value_text = str(value) if value is not None and value >= 0 else "暂无数据"
     failure = None if rank_result is None else getattr(rank_result, "failure", None)
+    cached_fallback = format_rank_cache_fallback(rank_result)
     rank_text = (
-        f"全服排行失败：{failure}"
-        if failure
-        else format_rank_position_text(rank_result)
+        f"{format_rank_position_text(rank_result)}（{cached_fallback}）"
+        if cached_fallback
+        else (
+            f"全服排行失败：{failure}"
+            if failure
+            else format_rank_position_text(rank_result)
+        )
     )
 
     metric_text = join_metric_parts(

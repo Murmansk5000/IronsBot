@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from seerapi_models.common import SixAttributes
 
     from ironsbot.services.seer.data import SeerDataAccess
-    from ironsbot.services.seer.images import SeerImageSource
+    from ironsbot.services.seer.images import ImageFailureReporter, SeerImageSource
 
 PROMPT_MAX_ITEMS = 30
 ATTACK_MARK_THRESHOLD = 54
@@ -64,10 +64,12 @@ class MintmarkQueryService:
         images: SeerImageSource,
         *,
         merge_connected: bool,
+        image_failure_reporter: ImageFailureReporter | None = None,
     ) -> None:
         self._data = data
         self._images = images
         self._merge_connected = merge_connected
+        self._image_failure_reporter = image_failure_reporter
 
     async def search_mintmark(self, arg: str) -> QueryResult[int]:
         if not arg.strip():
@@ -106,8 +108,7 @@ class MintmarkQueryService:
             if not mintmarks:
                 return QueryResult(
                     message=(
-                        f"❌未找到刻印 {mintmark_id}"
-                        "（这是一个bug，请反馈给开发者）"
+                        f"❌未找到刻印 {mintmark_id}（这是一个bug，请反馈给开发者）"
                     )
                 )
             views = build_mintmark_views(
@@ -117,8 +118,7 @@ class MintmarkQueryService:
             if not views:
                 return QueryResult(
                     message=(
-                        f"❌未找到刻印 {mintmark_id}"
-                        "（这是一个bug，请反馈给开发者）"
+                        f"❌未找到刻印 {mintmark_id}（这是一个bug，请反馈给开发者）"
                     )
                 )
             reply_data = self._reply_data(views[0])
@@ -156,8 +156,7 @@ class MintmarkQueryService:
             if category is None:
                 return QueryResult(
                     message=(
-                        f"❌未找到宝石 {category_id}"
-                        "（这是一个bug，请反馈给开发者）"
+                        f"❌未找到宝石 {category_id}（这是一个bug，请反馈给开发者）"
                     )
                 )
             reply = _gem_reply(category)
@@ -185,6 +184,7 @@ class MintmarkQueryService:
             self._images,
             "mintmark",
             str(reply_data.mintmark_id),
+            self._image_failure_reporter,
         )
         return QueryReply(
             leading_text=f"💮【{reply_data.name}】\n",
@@ -246,17 +246,11 @@ def format_mintmark_choice_description(
     merge_connected: bool,
 ) -> str:
     attributes = _mark_attributes(view.mintmark)
-    description = (
-        _mark_type_description(attributes)
-        if attributes is not None
-        else ""
-    )
+    description = _mark_type_description(attributes) if attributes is not None else ""
     if merge_connected:
         id_text = "、".join(str(mintmark_id) for mintmark_id in view.ids)
         return " ".join(part for part in (id_text, description) if part)
-    related_text = "、".join(
-        str(mintmark_id) for mintmark_id in view.related_ids
-    )
+    related_text = "、".join(str(mintmark_id) for mintmark_id in view.related_ids)
     parts = [str(view.mintmark.id)]
     if related_text:
         parts.append(f"关联{related_text}")
@@ -273,9 +267,7 @@ def _format_mintmark_details(
     mintmark = view.mintmark
     id_text = "、".join(str(mintmark_id) for mintmark_id in view.ids)
     if not merge_connected and view.related_ids:
-        related = "、".join(
-            str(mintmark_id) for mintmark_id in view.related_ids
-        )
+        related = "、".join(str(mintmark_id) for mintmark_id in view.related_ids)
         id_text = f"{mintmark.id}（关联{related}）"
     text = f"🆔：{id_text}\n"
     if mintmark.pet:
@@ -293,9 +285,7 @@ def _format_mintmark_details(
         )
         text += f"系列：{class_name} \n"
     elif isinstance(part, SkillPartORM):
-        skills = " | ".join(
-            f"{skill.name}（{skill.id}）" for skill in mintmark.skill
-        )
+        skills = " | ".join(f"{skill.name}（{skill.id}）" for skill in mintmark.skill)
         return text + f"技能：{skills}\n效果：{mintmark.desc}"
     elif not isinstance(part, AbilityPartORM):
         raise UnknownMintmarkTypeError(part)
@@ -434,6 +424,4 @@ def _gem_reply(category: GemCategoryORM) -> QueryReply:
         + " | ".join(effect.info for effect in gem.skill_effect_in_use)
         for gem in category.gem
     ]
-    return QueryReply(
-        text=f"💎以下是{category.name}系列信息：\n" + "\n".join(lines)
-    )
+    return QueryReply(text=f"💎以下是{category.name}系列信息：\n" + "\n".join(lines))

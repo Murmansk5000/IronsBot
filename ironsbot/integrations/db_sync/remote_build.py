@@ -7,15 +7,6 @@ from collections.abc import Awaitable, Callable, MutableMapping
 from ironsbot.config.models.operations import RemoteBuildConfig, RemoteBuildStepConfig
 from ironsbot.integrations.db_sync.github_actions import WorkflowRunResult
 
-FORCE_INPUT_OVERRIDES = {
-    ("Murmansk-Seer/data-update-workflows", "update.yml"): {
-        "force-update-assets": True,
-        "force-update-config": True,
-    },
-    ("Murmansk-Seer/config-sources", "sync-upstream.yml"): {"force": True},
-    ("Murmansk-Seer/api-data", "main.yml"): {"force": True},
-    ("Murmansk-Seer/seerapi", "build-seerapi-data-db.yml"): {"force": True},
-}
 logger = logging.getLogger(__name__)
 
 TriggerWorkflowFn = Callable[
@@ -26,8 +17,7 @@ TriggerWorkflowFn = Callable[
 
 def workflow_page(config: RemoteBuildConfig | RemoteBuildStepConfig) -> str:
     return (
-        f"https://github.com/{config.repository}/actions/workflows/"
-        f"{config.workflow_id}"
+        f"https://github.com/{config.repository}/actions/workflows/{config.workflow_id}"
     )
 
 
@@ -41,9 +31,7 @@ def remote_build_failure(
         status="error",
         conclusion=None,
         html_url=(
-            workflow_page(config)
-            if config.repository and config.workflow_id
-            else ""
+            workflow_page(config) if config.repository and config.workflow_id else ""
         ),
         message=message,
     )
@@ -68,12 +56,7 @@ def configured_remote_build_steps(
     forced_steps: list[RemoteBuildStepConfig] = []
     for step in steps:
         inputs = dict(step.inputs)
-        inputs.update(
-            FORCE_INPUT_OVERRIDES.get(
-                (step.repository, step.workflow_id),
-                {},
-            )
-        )
+        inputs.update(step.force_inputs)
         forced_steps.append(step.model_copy(update={"inputs": inputs}))
     return forced_steps
 
@@ -114,8 +97,7 @@ async def run_remote_build(  # noqa: PLR0913
             results[name] = remote_build_failure(
                 config=step,
                 message=(
-                    f"远程构建步骤 {step.display_name} "
-                    "缺少 repository 或 workflow_id"
+                    f"远程构建步骤 {step.display_name} 缺少 repository 或 workflow_id"
                 ),
             )
             logger.warning(

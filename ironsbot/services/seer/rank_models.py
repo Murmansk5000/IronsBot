@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+from __future__ import annotations
+
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from ironsbot.services.seer.somua_models import SomuaCommonSlot
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,10 +30,12 @@ class RankLookupCost:
     cache_page_hits: int = 0
     online_page_fetches: int = 0
     restricted_miss: bool = False
+    reused_successful_observation: bool = False
+    conflict_retries: int = 0
 
     @property
     def lightweight_confirmed(self) -> bool:
-        return (
+        return self.reused_successful_observation or (
             self.anchor_page_start is not None
             and self.anchor_page_hit
             and self.page_starts == [self.anchor_page_start]
@@ -41,11 +50,32 @@ class RankLookupResult:
     score_name: str
     rank: int | None = None
     score: int | None = None
+    observed_score: int | None = None
     excluded: bool = False
     searched_limit: int = 0
     queried: bool = False
     failure: str | None = None
+    fallback_cached_at: float | None = None
+    fetched_at: float | None = None
     cost: RankLookupCost = field(default_factory=RankLookupCost)
+    common_somua: tuple[SomuaCommonSlot, ...] | None = None
+    common_fetched_at: float | None = None
+    common_failure: str | None = None
+
+    def record_page(self, start: int, page: RankPageResult) -> None:
+        """Retain the oldest page evidence and its observed query cost."""
+        self.include_observation(page.fetched_at)
+        self.queried = True
+        self.cost.page_starts.append(start)
+        if page.from_cache:
+            self.cost.cache_page_hits += 1
+        else:
+            self.cost.online_page_fetches += 1
+
+    def include_observation(self, fetched_at: float) -> None:
+        self.fetched_at = (
+            fetched_at if self.fetched_at is None else min(self.fetched_at, fetched_at)
+        )
 
 
 @dataclass(slots=True)
@@ -79,7 +109,8 @@ class RankScoreSearchResult:
     total_count: int = 0
     scanned_count: int = 0
     truncated: bool = False
-    fetched_at: float = 0.0
+    budget_exhausted: bool = False
+    fetched_at: float | None = None
     items: list[RankScoreSearchItem] = field(default_factory=list)
     higher_gap: RankScoreGap | None = None
     lower_gap: RankScoreGap | None = None
@@ -101,13 +132,25 @@ class RankPageResult:
 
 
 @dataclass(slots=True)
+class RankRangeResult:
+    """A composed window; no page read means no observation timestamp."""
+
+    items: list[Any]
+    fetched_at: float | None
+    from_cache: bool = False
+    ranks: list[int] | None = None
+    incomplete_reason: str | None = None
+
+
+@dataclass(slots=True)
 class RankSummaryProgress:
     current_title: str = ""
+    completed: dict[str, RankLookupResult] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
 class BookBreakdownSummary:
-    pet_kind_count: int = 0
+    pet_kind_count: int | None = 0
     pet_kind: RankLookupResult | None = None
     skin: RankLookupResult | None = None
     countermark: RankLookupResult | None = None
@@ -158,31 +201,38 @@ class PlayerRankSummary:
 
     @classmethod
     def empty(cls) -> "PlayerRankSummary":
-        return cls(
-            book=RankLookupResult(title="图鉴积分", score_name="图鉴积分"),
-            achieve=RankLookupResult(title="成就点数", score_name="成就点数"),
-            breakdown=BookBreakdownSummary.empty(),
-        )
+        return cls.from_results({})
 
-    def mark_failure(self, title: str, failure: str) -> None:
-        results = (
-            self.book,
-            self.achieve,
-            self.breakdown.pet_kind,
-            self.breakdown.skin,
-            self.breakdown.countermark,
-            self.breakdown.outfit_suit,
-            self.breakdown.outfit_part,
-            self.breakdown.mount,
+    @classmethod
+    def from_results(
+        cls,
+        results: Mapping[str, RankLookupResult],
+        *,
+        pet_kind_count: int | None = 0,
+        errors: tuple[str, ...] = (),
+        failure: str | None = None,
+    ) -> "PlayerRankSummary":
+        def item(key: str, title: str, score_name: str) -> RankLookupResult:
+            return results.get(key) or RankLookupResult(
+                title=title,
+                score_name=score_name,
+                failure=failure,
+            )
+
+        return cls(
+            book=item("book", "图鉴积分", "图鉴积分"),
+            achieve=item("achieve", "成就点数", "成就点数"),
+            breakdown=BookBreakdownSummary(
+                pet_kind_count=pet_kind_count,
+                pet_kind=item("pet_kind", "精灵图鉴", "精灵"),
+                skin=item("skin", "皮肤图鉴", "皮肤"),
+                countermark=item("countermark", "刻印图鉴", "刻印"),
+                outfit_suit=item("outfit_suit", "套装图鉴", "套装"),
+                outfit_part=item("outfit_part", "部件图鉴", "部件"),
+                mount=item("mount", "座驾图鉴", "座驾"),
+            ),
+            errors=errors,
         )
-        present_results = tuple(result for result in results if result is not None)
-        matching_results = tuple(
-            result
-            for result in present_results
-            if title in {result.title, f"{result.title}榜"}
-        )
-        for result in matching_results or present_results:
-            result.failure = failure
 
 
 @dataclass(slots=True)
@@ -190,17 +240,29 @@ class PeakSeasonRankSummary:
     standard: RankLookupResult
     wild: RankLookupResult
     expert: RankLookupResult
+    master: RankLookupResult
 
     @classmethod
     def empty(cls) -> "PeakSeasonRankSummary":
-        return cls(
-            standard=RankLookupResult(title="竞技赛季榜", score_name="段位分"),
-            wild=RankLookupResult(title="狂野赛季榜", score_name="段位分"),
-            expert=RankLookupResult(title="专家赛季榜", score_name="专家积分"),
-        )
+        return cls.from_results({})
 
-    def mark_failure(self, title: str, failure: str) -> None:
-        results = (self.standard, self.wild, self.expert)
-        matching_results = tuple(result for result in results if result.title == title)
-        for result in matching_results or results:
-            result.failure = failure
+    @classmethod
+    def from_results(
+        cls,
+        results: Mapping[str, RankLookupResult],
+        *,
+        failure: str | None = None,
+    ) -> "PeakSeasonRankSummary":
+        def item(key: str, title: str, score_name: str) -> RankLookupResult:
+            return results.get(key) or RankLookupResult(
+                title=title,
+                score_name=score_name,
+                failure=failure,
+            )
+
+        return cls(
+            standard=item("standard_peak", "竞技赛季榜", "段位分"),
+            wild=item("wild_peak", "狂野赛季榜", "段位分"),
+            expert=item("expert_peak", "专家赛季榜", "专家积分"),
+            master=item("master_peak", "大师赛季榜", "段位分"),
+        )

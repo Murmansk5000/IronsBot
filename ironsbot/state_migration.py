@@ -3,11 +3,9 @@
 
 from __future__ import annotations
 
-import argparse
+import asyncio
 import json
-import shutil
-import sqlite3
-import sys
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +13,7 @@ from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from ironsbot.core.platform import ActorRef, ConversationRef, Platform
+from ironsbot.core.time import TZ_CN
 from ironsbot.integrations.storage.activity import ActivitySentStore
 from ironsbot.integrations.storage.bilibili_preferences import (
     SqliteBiliPushPreferenceStore,
@@ -50,14 +49,13 @@ from ironsbot.integrations.storage.team_audit import SqliteTeamAuditReminderStor
 from ironsbot.integrations.storage.team_resources import (
     TeamResourceSubscriptionStore,
 )
-from ironsbot.platform_state_migration import (
-    PlatformStateMigrationError,
-    format_platform_state_migration_result,
-    migrate_platform_state_identities,
+from ironsbot.services.identity_principals import default_conversation_principal
+from ironsbot.state_migration_files import (
+    SqliteBundleChange,
+    apply_sqlite_bundle_changes,
+    cleanup_sqlite_bundles,
+    copy_sqlite_bundle,
 )
-
-if TYPE_CHECKING:
-    from collections.abc import Iterable
 
 QQ_STATE_NAMESPACES = frozenset(
     {
@@ -70,6 +68,9 @@ QQ_STATE_NAMESPACES = frozenset(
         "team_resources",
     }
 )
+
+if TYPE_CHECKING:
+    import sqlite3
 RUNTIME_STATE_NAMESPACES = frozenset({"activity_reminder", "skin_window", "team_audit"})
 
 
@@ -247,7 +248,6 @@ def migrate_state_databases(  # noqa: PLR0913
 
     temp_qq = _temporary_target(qq_state)
     temp_runtime = _temporary_target(runtime_state)
-    installed_targets: list[Path] = []
     try:
         _initialize_state_databases(temp_qq, temp_runtime)
         migrated_rows = _copy_legacy_data(
@@ -267,19 +267,22 @@ def migrate_state_databases(  # noqa: PLR0913
             migrated_rows=migrated_rows,
             created_at=now or datetime.now(timezone.utc),
         )
-        qq_state.parent.mkdir(parents=True, exist_ok=True)
-        runtime_state.parent.mkdir(parents=True, exist_ok=True)
-        temp_qq.replace(qq_state)
-        installed_targets.append(qq_state)
-        temp_runtime.replace(runtime_state)
-        installed_targets.append(runtime_state)
-        _archive_active_legacy_files(data_root, sources)
-    except BaseException:
-        _remove_sqlite_files(temp_qq)
-        _remove_sqlite_files(temp_runtime)
-        for installed in installed_targets:
-            _remove_sqlite_files(installed)
-        raise
+        apply_sqlite_bundle_changes(
+            (
+                SqliteBundleChange(qq_state, temp_qq),
+                SqliteBundleChange(runtime_state, temp_runtime),
+                *(
+                    SqliteBundleChange(
+                        path,
+                        backup=backup_path / "legacy" / path.relative_to(data_root),
+                    )
+                    for _, path in sources
+                    if path.is_relative_to(data_root)
+                ),
+            )
+        )
+    finally:
+        cleanup_sqlite_bundles((temp_qq, temp_runtime))
     return MigrationResult(
         applied=True,
         already_migrated=False,
@@ -314,24 +317,30 @@ def _initialize_state_databases(qq_state: Path, runtime_state: Path) -> None:
     migration_actor = ActorRef(Platform.ONEBOT, "0")
     SqlitePlayerBindingStore(qq_state).get(migration_actor)
     SqlitePlayerQueryLimitStore(qq_state).status(
-        local_date=datetime.now(timezone.utc).date(),
+        local_date=datetime.now(TZ_CN).date(),
         actor=migration_actor,
         scope="bound_default",
         player_id=0,
         action_key="migration",
         limit=1,
     )
-    PushUnsubscribeStore(qq_state).preference_targets()
-    SqliteBiliPushPreferenceStore(qq_state).get_mode("private", 0, 0)
-    SqliteLuckySkinWatchPreferenceStore(qq_state).get(migration_actor)
-    SqliteRankDisplayStore(qq_state).get(
-        ConversationRef(Platform.ONEBOT, "group", "0")
+    migration_conversation = ConversationRef(Platform.ONEBOT, "private", "0")
+    PushUnsubscribeStore(qq_state).preference_conversations()
+    SqliteBiliPushPreferenceStore(qq_state).get_mode(
+        migration_conversation,
+        0,
     )
+    SqliteLuckySkinWatchPreferenceStore(qq_state).get(migration_actor)
+    SqliteRankDisplayStore(qq_state).get(ConversationRef(Platform.ONEBOT, "group", "0"))
     TeamResourceSubscriptionStore(qq_state).list_all()
 
     ActivitySentStore(runtime_state).filter_unsent([])
     SqliteLuckySkinWindowCache(runtime_state).initialize()
-    SqliteTeamAuditReminderStore(runtime_state).list_all()
+    asyncio.run(
+        SqliteTeamAuditReminderStore(
+            runtime_state, spawn=asyncio.create_task
+        ).list_all()
+    )
 
 
 def _backup_legacy_sources(
@@ -343,12 +352,7 @@ def _backup_legacy_sources(
     for _, source_path in sources:
         relative = source_path.relative_to(data_root)
         destination = backup_path / "legacy" / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source_path, destination)
-        for suffix in ("-wal", "-shm"):
-            sidecar = Path(f"{source_path}{suffix}")
-            if sidecar.is_file():
-                shutil.copy2(sidecar, Path(f"{destination}{suffix}"))
+        copy_sqlite_bundle(source_path, destination)
 
 
 def _copy_legacy_data(
@@ -362,7 +366,7 @@ def _copy_legacy_data(
         if source.target is None:
             continue
         target_path = qq_state if source.target == "qq" else runtime_state
-        with open_sqlite_connection(target_path) as target:
+        with closing(open_sqlite_connection(target_path)) as target:
             if source.target == "qq":
                 copy_qq_state(source_path, target)
             elif "pending_team_audit_reminders" in source.tables:
@@ -400,7 +404,7 @@ def _copy_compatible_table(
 ) -> int:
     """Copy an identity-free table after the target schema is initialized."""
 
-    with _read_only_connection(source_path) as source:
+    with closing(open_sqlite_connection(source_path, read_only=True)) as source:
         if not _table_exists(source, "main", table):
             return 0
         source_columns = _table_columns(source, "main", table)
@@ -421,8 +425,8 @@ def _copy_compatible_table(
 
 
 def _copy_private_unsubscriptions(target_path: Path, source_path: Path) -> int:
-    with open_sqlite_connection(target_path) as target:
-        with _read_only_connection(source_path) as source:
+    with closing(open_sqlite_connection(target_path)) as target:
+        with closing(open_sqlite_connection(source_path, read_only=True)) as source:
             if not _table_exists(source, "main", "private_push_unsubscriptions"):
                 return 0
             rows = source.execute(
@@ -434,24 +438,36 @@ def _copy_private_unsubscriptions(target_path: Path, source_path: Path) -> int:
         before = int(
             target.execute("SELECT COUNT(*) FROM push_unsubscriptions").fetchone()[0]
         )
-        target.executemany(
-            """
-            INSERT OR IGNORE INTO push_unsubscriptions (
-                conversation_platform, conversation_kind, conversation_id,
-                subscription_key, feature, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
+        converted = []
+        for user_id, schedule_key, feature, created_at in rows:
+            conversation = ConversationRef(
+                Platform.ONEBOT,
+                "private",
+                str(user_id),
+            )
+            principal = default_conversation_principal(conversation)
+            converted.append(
                 (
+                    principal.kind,
+                    principal.id,
                     *ConversationIdentityColumns.from_conversation(
-                        ConversationRef(Platform.ONEBOT, "private", str(user_id))
+                        conversation
                     ).values(),
                     schedule_key,
                     feature,
                     created_at,
                 )
-                for user_id, schedule_key, feature, created_at in rows
-            ),
+            )
+        target.executemany(
+            """
+            INSERT OR IGNORE INTO push_unsubscriptions (
+                principal_kind, principal_id,
+                conversation_platform, conversation_account_id,
+                conversation_kind, conversation_id, subscription_key,
+                feature, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            converted,
         )
         target.commit()
         after = int(
@@ -495,7 +511,7 @@ def _legacy_row_counts(
     for source, path in sources:
         if not source.tables:
             continue
-        with _read_only_connection(path) as connection:
+        with closing(open_sqlite_connection(path, read_only=True)) as connection:
             for table in source.tables:
                 if not _table_exists(connection, "main", table):
                     continue
@@ -514,7 +530,9 @@ def _legacy_row_counts(
         None,
     )
     if legacy_private is not None:
-        with _read_only_connection(legacy_private) as connection:
+        with closing(
+            open_sqlite_connection(legacy_private, read_only=True)
+        ) as connection:
             if _table_exists(
                 connection,
                 "main",
@@ -531,7 +549,7 @@ def _legacy_row_counts(
 def _source_table_counts(path: Path, tables: tuple[str, ...]) -> dict[str, int]:
     if not tables:
         return {}
-    with _read_only_connection(path) as connection:
+    with closing(open_sqlite_connection(path, read_only=True)) as connection:
         return {
             table: int(
                 connection.execute(
@@ -552,7 +570,7 @@ def _expected_target_row_counts(
     push_keys: set[tuple[str, int, str]] = set()
     for source, path in sources:
         if source.relative_path == "messaging/push_unsubscriptions.sqlite":
-            with _read_only_connection(path) as connection:
+            with closing(open_sqlite_connection(path, read_only=True)) as connection:
                 if _table_exists(connection, "main", "push_unsubscriptions"):
                     rows = connection.execute(
                         "SELECT target_type, target_id, subscription_key "
@@ -563,7 +581,7 @@ def _expected_target_row_counts(
                         for target_type, target_id, subscription_key in rows
                     )
         elif source.relative_path == "messaging/private_push_unsubscriptions.sqlite":
-            with _read_only_connection(path) as connection:
+            with closing(open_sqlite_connection(path, read_only=True)) as connection:
                 if _table_exists(
                     connection,
                     "main",
@@ -586,7 +604,7 @@ def _state_row_counts(qq_state: Path, runtime_state: Path) -> dict[str, int]:
     for path in (qq_state, runtime_state):
         if not path.is_file():
             continue
-        with _read_only_connection(path) as connection:
+        with closing(open_sqlite_connection(path, read_only=True)) as connection:
             tables = connection.execute(
                 "SELECT name FROM sqlite_master "
                 "WHERE type = 'table' AND name != 'ironsbot_schema_migrations'"
@@ -633,7 +651,7 @@ def _validate_existing_targets(qq_state: Path, runtime_state: Path) -> None:
 
 
 def _validate_namespaces(path: Path, expected: frozenset[str]) -> None:
-    with _read_only_connection(path) as connection:
+    with closing(open_sqlite_connection(path, read_only=True)) as connection:
         if not _table_exists(
             connection,
             "main",
@@ -651,37 +669,19 @@ def _validate_namespaces(path: Path, expected: frozenset[str]) -> None:
 
 
 def _validate_integrity(path: Path) -> None:
-    with _read_only_connection(path) as connection:
+    with closing(open_sqlite_connection(path, read_only=True)) as connection:
         result = connection.execute("PRAGMA integrity_check").fetchone()
     if result is None or str(result[0]).lower() != "ok":
         raise StateMigrationError.integrity_failed(path)
 
 
 def _prepare_for_atomic_replace(path: Path) -> None:
-    with open_sqlite_connection(path) as connection:
+    with closing(open_sqlite_connection(path)) as connection:
         connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         connection.execute("PRAGMA journal_mode=DELETE")
         result = connection.execute("PRAGMA integrity_check").fetchone()
     if result is None or str(result[0]).lower() != "ok":
         raise StateMigrationError.integrity_failed(path)
-
-
-def _archive_active_legacy_files(
-    data_root: Path,
-    sources: tuple[tuple[LegacySource, Path], ...],
-) -> None:
-    for _, source_path in sources:
-        if source_path.is_relative_to(data_root):
-            _remove_sqlite_files(source_path)
-
-
-def _remove_sqlite_files(path: Path) -> None:
-    for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
-        candidate.unlink(missing_ok=True)
-
-
-def _read_only_connection(path: Path) -> sqlite3.Connection:
-    return open_sqlite_connection(path, read_only=True)
 
 
 def _write_manifest(  # noqa: PLR0913
@@ -708,7 +708,7 @@ def _write_manifest(  # noqa: PLR0913
     )
 
 
-def _format_result(result: MigrationResult) -> str:
+def format_state_migration_result(result: MigrationResult) -> str:
     lines = []
     if result.already_migrated:
         lines.append("State databases are already consolidated.")
@@ -729,68 +729,7 @@ def _format_result(result: MigrationResult) -> str:
     return "\n".join(lines)
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Consolidate legacy IronsBot state SQLite files.",
-    )
-    parser.add_argument("--data-root", type=Path, default=Path("data"))
-    parser.add_argument("--qq-state", type=Path)
-    parser.add_argument("--runtime-state", type=Path)
-    parser.add_argument("--ai-memory", type=Path)
-    parser.add_argument("--backup-root", type=Path)
-    parser.add_argument(
-        "--platform-identities",
-        action="store_true",
-        help=(
-            "Convert persisted OneBot integer identities to platform-neutral "
-            "actor and conversation columns."
-        ),
-    )
-    parser.add_argument(
-        "--apply",
-        action="store_true",
-        help="Apply the migration. Without this flag only a dry run is performed.",
-    )
-    return parser
-
-
-def main(argv: Iterable[str] | None = None) -> int:
-    args = _parser().parse_args(None if argv is None else list(argv))
-    if args.platform_identities:
-        return _run_platform_identity_migration(args)
-    try:
-        result = migrate_state_databases(
-            data_root=args.data_root,
-            qq_state_path=args.qq_state,
-            runtime_state_path=args.runtime_state,
-            backup_root=args.backup_root,
-            apply=args.apply,
-        )
-    except (OSError, sqlite3.Error, StateMigrationError) as error:
-        sys.stderr.write(f"State migration failed: {error}\n")
-        return 1
-    sys.stdout.write(f"{_format_result(result)}\n")
-    return 0
-
-
-def _run_platform_identity_migration(args: argparse.Namespace) -> int:
-    """Run the explicit second-stage platform identity migration."""
-
-    try:
-        result = migrate_platform_state_identities(
-            data_root=args.data_root,
-            qq_state_path=args.qq_state,
-            runtime_state_path=args.runtime_state,
-            ai_memory_path=args.ai_memory,
-            backup_root=args.backup_root,
-            apply=args.apply,
-        )
-    except (OSError, sqlite3.Error, PlatformStateMigrationError) as error:
-        sys.stderr.write(f"Platform identity migration failed: {error}\n")
-        return 1
-    sys.stdout.write(f"{format_platform_state_migration_result(result)}\n")
-    return 0
-
-
 if __name__ == "__main__":
+    from ironsbot.state_migration_cli import main
+
     raise SystemExit(main())

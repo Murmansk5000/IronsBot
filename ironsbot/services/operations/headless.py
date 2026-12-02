@@ -9,7 +9,10 @@ from logging import getLogger
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from zoneinfo import ZoneInfo
 
-from ironsbot.core.time import daily_time_parts
+from ironsbot.core.platform import reference_digest
+from ironsbot.core.time import scheduled_clock_time
+from ironsbot.services.error_diagnostics import ErrorDiagnostic
+from ironsbot.services.messaging.delivery_tasks import DeliveryIntent
 from ironsbot.services.operations.headless_activity import HeadlessOperationTracker
 from ironsbot.services.operations.headless_errors import (
     DisconnectedError,
@@ -27,9 +30,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from ironsbot.config.models.operations import HeadlessConfig, HeadlessNoticeConfig
-    from ironsbot.config.player_accounts import PlayerAccount
     from ironsbot.core.tasks import TaskSpawner
+    from ironsbot.services.identity.player_accounts import PlayerAccount
     from ironsbot.services.messaging.admin_notice import AdminNoticeService
+    from ironsbot.services.operations.headless_maintenance import (
+        HeadlessMaintenanceEvent,
+        HeadlessMaintenanceNotifier,
+    )
     from ironsbot.services.operations.scheduler import Scheduler
 
 logger = getLogger(__name__)
@@ -78,6 +85,7 @@ class HeadlessLoginRequest:
     reconnect_delay_max: float
     state_notifier: HeadlessStateNotifier
     request_interval_seconds: float = 0.0
+    maintenance_notifier: HeadlessMaintenanceNotifier | None = None
 
 
 class HeadlessGame(Protocol):
@@ -201,6 +209,8 @@ class HeadlessService:
         ]
         self._state = HeadlessState()
         self._state_lock = asyncio.Lock()
+        self._maintenance_lock = asyncio.Lock()
+        self._maintenance_deadlines: set[datetime] = set()
         self._available = asyncio.Event()
         self._state_listeners: list[HeadlessStateListener] = []
         operations = (
@@ -245,6 +255,10 @@ class HeadlessService:
         return self._dispatcher.idle_worker_count
 
     @property
+    def rank_page_parallelism(self) -> int:
+        return self._dispatcher.rank_page_parallelism
+
+    @property
     def pending_request_counts(self) -> dict[HeadlessRequestPriority, int]:
         """Ready public-pool packets grouped by their effective priority."""
 
@@ -271,7 +285,7 @@ class HeadlessService:
         try:
             worker.client.get_client()
         except Exception as error:  # noqa: BLE001
-            return f"{worker.name}({worker.user_id}): {error}"
+            return f"{worker.name}: {error}"
         return None
 
     def get_game(self) -> HeadlessGame:
@@ -309,10 +323,10 @@ class HeadlessService:
             raise RuntimeError(errors or "无头工作账号均未登录成功")
         self._dispatcher.dispatch()
         logger.info(
-            "headless worker pool ready: healthy=%s configured=%s accounts=%s",
+            "headless worker pool ready: healthy=%s configured=%s account_refs=%s",
             self.healthy_worker_count,
             self.configured_worker_count,
-            ",".join(str(user_id) for user_id in successful),
+            ",".join(reference_digest(str(user_id)) for user_id in successful),
         )
         return successful[0]
 
@@ -345,10 +359,11 @@ class HeadlessService:
                     **kwargs,
                 ),
                 request_interval_seconds=self._request_interval_seconds,
+                maintenance_notifier=self.handle_maintenance_notice,
             )
         )
         if not game.is_logged_in:
-            message = f"{worker.name}({worker.user_id}) 登录未完成，已进入自动重连"
+            message = f"{worker.name} 登录未完成，已进入自动重连"
             raise RuntimeError(message)
         await self._record_worker_state(
             worker,
@@ -358,6 +373,43 @@ class HeadlessService:
             notify=False,
         )
         return worker.user_id
+
+    async def handle_maintenance_notice(self, event: HeadlessMaintenanceEvent) -> None:
+        """Validate deadlines and deduplicate maintenance notices across workers."""
+        scheduled_at = event.scheduled_at
+        if scheduled_at.tzinfo is None or scheduled_at.utcoffset() is None:
+            logger.warning("headless maintenance notice rejected: naive deadline")
+            return
+        now = self._now()
+        if scheduled_at <= now:
+            logger.info("headless maintenance notice expired")
+            return
+        async with self._maintenance_lock:
+            self._maintenance_deadlines = {
+                value for value in self._maintenance_deadlines if value > now
+            }
+            if scheduled_at in self._maintenance_deadlines:
+                return
+            self._maintenance_deadlines.add(scheduled_at)
+        remaining = int((scheduled_at - now).total_seconds())
+        try:
+            await self._admin_notices.send_feature_notice(
+                "⚠️ 服务器维护通知\n预计停服时间："
+                f"{scheduled_at.astimezone(LOCAL_TZ):%Y-%m-%d %H:%M:%S}（北京时间）\n"
+                f"剩余时间：{remaining // 60}分{remaining % 60}秒",
+                action_name="headless maintenance notice",
+                subscription_key="seer_maintenance_notice",
+                feature="server_status_query",
+                intent=DeliveryIntent(
+                    f"maintenance:{scheduled_at.isoformat()}",
+                    min(
+                        scheduled_at.timestamp(), (now + timedelta(days=1)).timestamp()
+                    ),
+                    feature="server_status_query",
+                ),
+            )
+        except Exception:
+            logger.exception("headless maintenance delivery failed")
 
     async def start(self) -> None:
         if not self.configured:
@@ -389,8 +441,10 @@ class HeadlessService:
                     reason=reason,
                 ),
                 action_name="headless seer failure notice",
-                interval_seconds=1.2,
                 subscription_key="headless_seer_notice",
+                diagnostic=ErrorDiagnostic.background(
+                    "游戏连接启动检查", "connect", task=self.user_id_text
+                ),
             )
 
     async def reconnect(self, scheduled_time: str) -> None:
@@ -421,15 +475,15 @@ class HeadlessService:
     def register_reconnect_jobs(self, scheduler: Scheduler) -> None:
         registry = JobRegistry(scheduler, prefix="headless_reconnect_check:")
         for scheduled_time in self.reconnect_times:
-            hour, minute = daily_time_parts(scheduled_time)
-            registry.add(
+            clock_time = scheduled_clock_time(
+                scheduled_time,
+                error_message="invalid headless reconnect time",
+            )
+            registry.add_daily(
                 self.reconnect,
-                "cron",
-                job_id=scheduled_time,
+                clock_time=clock_time,
+                job_id=str(clock_time),
                 args=[scheduled_time],
-                hour=hour,
-                minute=minute,
-                second=0,
                 timezone="Asia/Shanghai",
             )
 
@@ -490,7 +544,10 @@ class HeadlessService:
     ) -> None:
         worker = self._worker_for_user_id(user_id)
         if worker is None:
-            logger.warning("unknown headless worker state update: user_id=%s", user_id)
+            logger.warning(
+                "unknown headless worker state update: worker_ref=%s",
+                reference_digest(str(user_id)),
+            )
             return
         await self._record_worker_state(
             worker,
@@ -612,8 +669,18 @@ class HeadlessService:
                 ),
             ),
             action_name="headless state notice",
-            interval_seconds=1.2,
+            diagnostic=ErrorDiagnostic.background(
+                "游戏连接状态", "connect", task=f"账号 {worker.user_id} / {source}"
+            )
+            if not connected
+            else None,
             subscription_key="headless_seer_notice",
+            intent=DeliveryIntent(
+                f"headless:{worker.user_id}:{now.isoformat()}",
+                (now + timedelta(days=1)).timestamp(),
+                feature="admin_notice",
+                supersedes=f"headless:{reference_digest(str(worker.user_id))}",
+            ),
         )
 
     def _worker_for_user_id(

@@ -5,14 +5,26 @@ from __future__ import annotations
 
 import base64
 import re
-from difflib import SequenceMatcher
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+from ironsbot.services.seer.pet_info_views import (
+    PetInfoAssets,
+    PetInfoRenderDocument,
+    PetInfoSnapshot,
+    PetItemSnapshot,
+    PetPartnerSnapshot,
+    PetSkillEffectSnapshot,
+    PetSkillSnapshot,
+    PetSoulmarkDisplayAddition,
+    PetSoulmarkSnapshot,
+)
+
 from .analyze_description import (
+    annotate_soulmark_boss_effects,
     format_analyze_description,
     format_plain_analyze_description,
 )
@@ -25,21 +37,11 @@ from .custom_pet_models import (
     PetPartnerDict,
     SkillDict,
     SoulmarkDict,
+    SpecialEffectDict,
 )
-from .pet_info_models import (
-    PetInfoAssets,
-    PetInfoRenderDocument,
-    PetInfoSnapshot,
-    PetItemSnapshot,
-    PetPartnerSnapshot,
-    PetSkillEffectSnapshot,
-    PetSkillSnapshot,
-    PetSoulmarkSnapshot,
-)
+from .pet_effect_presentation import assign_special_effect_colors
 
-_SPECIAL_SOULMARK_PET_ID = 2500
 _HIDDEN_SKILL_ID = 19002
-_PARTNER_UPGRADE_MIN_SIMILARITY = 0.8
 _RICH_TEXT_COLOR_OPEN_RE = re.compile(r"<color=(#[0-9a-fA-F]{6})>")
 _RICH_TEXT_TAG_RE = re.compile(r"</?[^>]+>")
 
@@ -53,27 +55,23 @@ def present_pet_info(
     activation_items = {
         item.id: _item_view(item, item_icons) for item in snapshot.activation_items
     }
-    effect_colors: Mapping[str, str] = {}
-    soulmarks = _soulmark_views(snapshot, effect_colors)
-    if snapshot.pet.id == _SPECIAL_SOULMARK_PET_ID:
-        soulmarks.append(
-            SoulmarkDict(
-                id=0,
-                desc="登场首回合所有攻击先制+1同时增加20%暴击率",
-                intensified=True,
-                intensified_to_id=None,
-                is_adv=False,
-                pve_effective=None,
-                tags=[],
-                icon_id=None,
-                icon_asset_url=None,
-                icon=None,
-            )
+    special_effects = _special_effect_views(snapshot)
+    effect_colors = {
+        effect["name"]: color
+        for effect in special_effects
+        if (color := effect.get("color")) is not None
+    }
+    soulmarks = _soulmark_views(snapshot, effect_colors, assets.soulmark_icon_by_id)
+    soulmarks.extend(
+        _soulmark_display_addition_views(
+            snapshot.display.soulmark_display_additions,
+            effect_colors,
         )
+    )
     partner = _partner_view(snapshot.partner, item_icons)
     base_soulmarks, upgraded_soulmarks = _partition_soulmarks(
         soulmarks,
-        snapshot.partner,
+        snapshot.display.soulmark_display_kind_by_id,
     )
     all_skills = [
         item
@@ -102,6 +100,13 @@ def present_pet_info(
             "prop": _data_uri(type_assets["prop"]),
         },
         "pet_introduction": snapshot.pet.introduction,
+        "pet_height": f"{snapshot.pet.height:g} cm"
+        if snapshot.pet.height is not None
+        else "未知",
+        "pet_weight": f"{snapshot.pet.weight:g} kg"
+        if snapshot.pet.weight is not None
+        else "未知",
+        "pet_food": (snapshot.pet.food or "").strip(),
         "stats": _stats_view(snapshot.base_stats),
         "advance_stats": (
             _stats_view(snapshot.advance_stats)
@@ -112,7 +117,7 @@ def present_pet_info(
         "base_soulmarks": tuple(base_soulmarks),
         "upgraded_soulmarks": tuple(upgraded_soulmarks),
         "pet_partner": partner,
-        "special_effects": snapshot.display.special_effects,
+        "special_effects": tuple(sorted(special_effects, key=_special_effect_order)),
         "skill_marks": tuple(_skill_mintmark_views(snapshot, assets)),
         "fifth_skills": tuple(reversed(fifth_skills)),
         "advanced_skills": tuple(reversed(advanced_skills)),
@@ -168,9 +173,33 @@ def _asset_data_uri(asset: bytes | None) -> str | None:
     return _data_uri(asset) if asset is not None else None
 
 
+def _special_effect_order(effect: SpecialEffectDict) -> bool:
+    return effect["related"]
+
+
+def _special_effect_views(
+    snapshot: PetInfoSnapshot,
+) -> list[SpecialEffectDict]:
+    effects = [
+        SpecialEffectDict(
+            name=effect.name,
+            desc=effect.description,
+            sources=[],
+            related=bool(effect.parent_effect_keys),
+            glossary_id=effect.glossary_id,
+            status_id=effect.status_id,
+            icons=(),
+        )
+        for effect in snapshot.display.special_effects
+    ]
+    assign_special_effect_colors(effects, snapshot.rich_texts)
+    return effects
+
+
 def _soulmark_views(
     snapshot: PetInfoSnapshot,
     effect_colors: Mapping[str, str],
+    unity_icons: Mapping[int, bytes],
 ) -> list[SoulmarkDict]:
     order = snapshot.display.soulmark_order_by_id
     icons = snapshot.display.soulmark_icon_by_id
@@ -184,6 +213,9 @@ def _soulmark_views(
         ),
     ):
         icon = icons.get(soulmark.id)
+        icon_png = unity_icons.get(soulmark.id)
+        if icon_png is None and icon is not None:
+            icon_png = icon.png
         result.append(
             SoulmarkDict(
                 id=soulmark.id,
@@ -196,9 +228,7 @@ def _soulmark_views(
                 icon_id=icon.icon_id if icon is not None else None,
                 icon_asset_url=None,
                 icon=(
-                    _data_uri(icon.png, icon.content_type)
-                    if icon is not None
-                    else None
+                    _data_uri(icon_png, "image/png") if icon_png is not None else None
                 ),
             )
         )
@@ -206,17 +236,46 @@ def _soulmark_views(
 
 
 def _format_soulmark_description(
-    soulmark: PetSoulmarkSnapshot,
+    soulmark: PetSoulmarkSnapshot | PetSoulmarkDisplayAddition,
     effect_colors: Mapping[str, str],
 ) -> str:
     if soulmark.analyze_desc:
-        return format_analyze_description(soulmark.analyze_desc, effect_colors)
-    if soulmark.formatting_adjustment:
+        value = soulmark.analyze_desc
+    elif soulmark.formatting_adjustment:
         value = soulmark.formatting_adjustment.replace("\r\n", "|").replace("\n", "|")
         value = _RICH_TEXT_COLOR_OPEN_RE.sub(r"[color=\1]", value)
         value = _RICH_TEXT_TAG_RE.sub("", value.replace("</color>", "[/color]"))
-        return format_analyze_description(value, effect_colors)
-    return format_analyze_description(soulmark.desc, effect_colors)
+    else:
+        value = soulmark.desc
+    return format_analyze_description(
+        annotate_soulmark_boss_effects(value), effect_colors
+    )
+
+
+def _soulmark_display_addition_views(
+    additions: Sequence[PetSoulmarkDisplayAddition],
+    effect_colors: Mapping[str, str],
+) -> list[SoulmarkDict]:
+    """Append build-time display corrections after raw soulmarks.
+
+    Their source schema mirrors the raw presentation fields, allowing a future
+    data correction to use rich text and tags without a pet-specific branch.
+    """
+    return [
+        SoulmarkDict(
+            id=addition.id,
+            desc=_format_soulmark_description(addition, effect_colors),
+            intensified=addition.intensified,
+            intensified_to_id=addition.intensified_to_id,
+            is_adv=addition.is_adv,
+            pve_effective=addition.pve_effective,
+            tags=list(addition.tags),
+            icon_id=None,
+            icon_asset_url=None,
+            icon=None,
+        )
+        for addition in additions
+    ]
 
 
 def _partner_view(
@@ -259,69 +318,19 @@ def _partner_item_view(
 
 def _partition_soulmarks(
     soulmarks: Sequence[SoulmarkDict],
-    partner: PetPartnerSnapshot | None,
+    display_kind_by_id: Mapping[int, str],
 ) -> tuple[list[SoulmarkDict], list[SoulmarkDict]]:
     upgraded = {
-        index for index, soulmark in enumerate(soulmarks) if soulmark["intensified"]
+        index
+        for index, soulmark in enumerate(soulmarks)
+        if soulmark["intensified"]
+        or display_kind_by_id.get(soulmark["id"])
+        in {"intensified", "partner_upgrade", "advance"}
     }
-    if partner is not None and (
-        index := _find_partner_upgrade_soulmark_index(soulmarks, partner)
-    ) is not None:
-        upgraded.add(index)
     return (
         [value for index, value in enumerate(soulmarks) if index not in upgraded],
         [value for index, value in enumerate(soulmarks) if index in upgraded],
     )
-
-
-def _find_partner_upgrade_soulmark_index(
-    soulmarks: Sequence[SoulmarkDict],
-    partner: PetPartnerSnapshot,
-) -> int | None:
-    indexes = {soulmark["id"]: index for index, soulmark in enumerate(soulmarks)}
-    for soulmark in soulmarks:
-        target = soulmark["intensified_to_id"]
-        if target is not None and target in indexes:
-            return indexes[target]
-    after = _normalize_soulmark_text(partner.after_description)
-    before = _normalize_soulmark_text(partner.before_description)
-    if not after:
-        return None
-    candidates = [
-        (
-            SequenceMatcher(
-                None, _normalize_soulmark_text(value["desc"]), after
-            ).ratio(),
-            SequenceMatcher(
-                None, _normalize_soulmark_text(value["desc"]), before
-            ).ratio(),
-            index,
-        )
-        for index, value in enumerate(soulmarks)
-    ]
-    if not candidates:
-        return None
-    after_score, _before_score, after_index = max(
-        candidates,
-        key=lambda value: (value[0] - value[1], value[0]),
-    )
-    if after_score < _PARTNER_UPGRADE_MIN_SIMILARITY:
-        return None
-    _after_score, before_score, before_index = max(
-        candidates,
-        key=lambda value: (value[1] - value[0], value[1]),
-    )
-    if (
-        before_score >= _PARTNER_UPGRADE_MIN_SIMILARITY
-        and before_index != after_index
-        and soulmarks[before_index]["id"] > soulmarks[after_index]["id"]
-    ):
-        return before_index
-    return after_index
-
-
-def _normalize_soulmark_text(value: str | None) -> str:
-    return re.sub(r"[\W_]+", "", re.sub(r"<[^>]+>", "", value or "")).casefold()
 
 
 def _skill_views(

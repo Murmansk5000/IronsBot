@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING
 
 from ironsbot.core.commands import normalize_command_text, strip_command_prefix
-from ironsbot.services.seer.ids import is_valid_player_id
 from ironsbot.services.seer.rank_catalog import RANK_COMMAND_MAP
+from ironsbot.services.seer.rank_command_text import normalize_rank_command_text
 from ironsbot.services.seer.rank_list_models import (
     BATCH_CACHE_PREFIXES,
     GLOBAL_RANKS,
@@ -19,17 +18,10 @@ from ironsbot.services.seer.rank_list_models import (
     RankListCommand,
     RankPageCacheRefreshCommand,
     RankPageCacheStatusCommand,
-    RankPlayerCommand,
+    RankPlayerTargetCommand,
     RankScoreCommand,
 )
 from ironsbot.services.seer.rank_peak import parse_peak_rating_score_text
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
-
-def with_admin_prefix(commands: tuple[str, ...]) -> tuple[str, ...]:
-    return tuple(f"/{command}" for command in commands)
 
 
 def parse_rank_list_command(
@@ -38,7 +30,7 @@ def parse_rank_list_command(
     default_limit: int = RANK_LIST_SIZE,
     max_limit: int = RANK_LIST_MAX_SIZE,
 ) -> RankListCommand | None:
-    command = normalize_command_text(text)
+    command = normalize_rank_command_text(text)
     parsed = _match_rank_list_command(command)
     if parsed is None:
         return None
@@ -52,8 +44,6 @@ def parse_rank_list_command(
         return None
 
     start_rank, requested_count = window
-    if start_rank <= 0 or requested_count <= 0:
-        return None
     limit = max(1, min(requested_count, max_limit))
     end_rank = start_rank + requested_count - 1
     return RankListCommand(
@@ -66,7 +56,7 @@ def parse_rank_list_command(
 
 
 def parse_rank_score_command(text: str) -> RankScoreCommand | None:
-    command = normalize_command_text(text)
+    command = normalize_rank_command_text(text)
     parsed = _match_rank_list_command(command)
     if parsed is None:
         return None
@@ -76,10 +66,12 @@ def parse_rank_score_command(text: str) -> RankScoreCommand | None:
         return None
 
     spec = GLOBAL_RANKS[rank_key]
+    if spec.score_format == "completion_time":
+        return None
     unit_pattern = "|".join(
         re.escape(unit)
         for unit in sorted(
-            {rank_spec.unit for rank_spec in GLOBAL_RANKS.values()}
+            {rank_spec.unit for rank_spec in GLOBAL_RANKS.values() if rank_spec.unit}
             | {spec.unit, "分数", "积分"},
             key=len,
             reverse=True,
@@ -91,28 +83,25 @@ def parse_rank_score_command(text: str) -> RankScoreCommand | None:
     return RankScoreCommand(rank_key=rank_key, score=score)
 
 
-def parse_rank_player_command(
-    text: str,
-    *,
-    resolve_player_id: Callable[[str], int | None] | None = None,
-) -> RankPlayerCommand | None:
-    command = normalize_command_text(text)
+def parse_rank_player_target_command(text: str) -> RankPlayerTargetCommand | None:
+    """Parse a global-rank player target without resolving platform input."""
+
+    command = normalize_rank_command_text(text)
     parsed = _match_rank_list_command(command)
     if parsed is None:
         return None
 
     kind, rank_key, suffix = parsed
-    if kind != "global" or not suffix:
+    if kind != "global":
         return None
-    if resolve_player_id is not None:
-        player_id = resolve_player_id(suffix)
-    elif suffix.isdecimal():
-        player_id = int(suffix) if is_valid_player_id(int(suffix)) else None
-    else:
-        player_id = None
-    if player_id is None:
+    if suffix and _parse_rank_window(suffix) is not None:
         return None
-    return RankPlayerCommand(rank_key=rank_key, player_id=player_id)
+    if parse_rank_score_command(text) is not None:
+        return None
+    return RankPlayerTargetCommand(
+        rank_key=rank_key,
+        player_reference=suffix or None,
+    )
 
 
 def parse_rank_cache_batch_command(text: str) -> RankCacheBatchCommand | None:
@@ -135,12 +124,7 @@ def parse_rank_cache_batch_command(text: str) -> RankCacheBatchCommand | None:
     start_rank = int(start_text)
     end_rank = int(end_text)
 
-    if (
-        rank_command is None
-        or rank_command[0] != "global"
-        or start_rank <= 0
-        or end_rank < start_rank
-    ):
+    if rank_command is None or rank_command[0] != "global":
         return None
 
     return RankCacheBatchCommand(

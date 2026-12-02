@@ -4,31 +4,56 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock, Mock
 
 import nonebot
 import pytest
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
 
+from ironsbot.config.models.features import FeatureConfig
+from ironsbot.config.models.messaging import (
+    CommandCooldownConfig,
+    CommandCooldownWindowConfig,
+)
 from ironsbot.config.models.operations import HeadlessConfig, HeadlessNoticeConfig
 from ironsbot.config.models.seer import TeamResourceConfig
-from ironsbot.core.features import FeatureConfig, FeatureService
+from ironsbot.core.command_catalog import CommandCatalog, CommandContext
+from ironsbot.core.outbound import SendResult
 from ironsbot.core.platform import ActorRef, ConversationRef, Platform
+from ironsbot.core.plugin_install import PluginContribution
 from ironsbot.integrations.headless_seer.client import ClientManager
 from ironsbot.integrations.storage.team_resources import TeamResourceSubscriptionStore
+from ironsbot.services.ai.input_routing import AiInputRoutingService
+from ironsbot.services.messaging.addressed_input import AddressedInputHintService
+from ironsbot.services.messaging.command_cooldown import CommandCooldownService
 from ironsbot.services.operations.headless import HeadlessService
+from ironsbot.services.portable_commands import PortableCommandRouter
+from ironsbot.services.portable_query_sessions import PortableQuerySessions
+from ironsbot.services.portable_reply import deliver_portable_reply
+from ironsbot.services.portable_team_resource_commands import (
+    build_portable_team_resource_operations,
+)
+from ironsbot.services.seer.player_id_resolver import PlayerIdResolution
 from ironsbot.services.team.resource import (
-    TeamResourcePrivateSubscriptionUpdate,
+    TeamResourceQueryError,
     TeamResourceResult,
     TeamResourceService,
+)
+from ironsbot.services.team.resource_commands import team_resource_command_contracts
+from ironsbot.services.team.resource_subscriptions import (
+    TeamResourcePrivateSubscriptionUpdate,
     TeamResourceSubscriptionTarget,
     TeamResourceSubscriptionUpdate,
 )
 from tests.helpers.onebot_events import group_message_event, private_message_event
+from tests.helpers.onebot_inputs import message_input_context
 from tests.helpers.runtime import build_test_runtime
 
 if TYPE_CHECKING:
-    from nonebot.adapters.onebot.v11 import Bot
-    from nonebot.matcher import Matcher
+    from ironsbot.core.feature_policy import FeatureService
+    from ironsbot.services.ai.service import AiService
+    from ironsbot.services.seer.player_id_resolver import PlayerIdResolver
+    from ironsbot.services.seer.team import SeerTeamQueryService
 
 os.environ["APP_CONFIG_PATH"] = str(
     Path(__file__).resolve().parents[1] / "config.example.toml"
@@ -39,9 +64,9 @@ try:
 except ValueError:
     nonebot.init()
 
-from ironsbot.plugins.onebot import team_resource as resource
-
 TEAM_ID = 1234567
+SECOND_TEAM_ID = 1234568
+TEAM_MEMBER_COUNT = 60
 TEAM_THRESHOLD = 2000
 GROUP_ID = 456
 OWNER_ID = 123
@@ -97,19 +122,56 @@ def _service(
     )
 
 
-TEAM_RESOURCE_REGISTRY = TEST_RUNTIME.matcher_registry()
 TEAM_RESOURCE_SERVICE = _service(TeamResourceConfig())
-resource.install(TEAM_RESOURCE_REGISTRY, TEAM_RESOURCE_SERVICE)
 
 
-def _team_resource_matcher(command_id: str) -> type[Matcher]:
-    for matcher in TEAM_RESOURCE_REGISTRY.message_matchers:
-        if TEAM_RESOURCE_REGISTRY.cooldown_registration(matcher) == (
-            "command",
-            command_id,
-        ):
-            return matcher
-    raise AssertionError(command_id)
+def _catalog(service: TeamResourceService) -> CommandCatalog:
+    catalog = CommandCatalog()
+    catalog.load(
+        (
+            PluginContribution(
+                id="team_resource",
+                commands=team_resource_command_contracts(
+                    enabled=service.enabled, query_commands=service.query_commands
+                ),
+            ),
+        ),
+        known_features={"team_resource_subscription"},
+    )
+    return catalog
+
+
+def _router(
+    service: TeamResourceService,
+    features: FeatureService,
+    sessions: PortableQuerySessions | None = None,
+) -> PortableCommandRouter:
+    sessions = sessions or PortableQuerySessions()
+    catalog = _catalog(service)
+    operations = build_portable_team_resource_operations(
+        service,
+        cast(
+            "PlayerIdResolver",
+            Mock(
+                resolve=Mock(return_value=PlayerIdResolution(None, offer_binding=False))
+            ),
+        ),
+        cast("SeerTeamQueryService", object()),
+        sessions,
+    )
+    return PortableCommandRouter(
+        catalog,
+        {
+            key: operation
+            for key, operation in operations.items()
+            if key in catalog.command_ids
+        },
+        features,
+        ai=cast("AiService", object()),
+        ai_input_routing=AiInputRoutingService(features, catalog),
+        addressed_input_hints=AddressedInputHintService(),
+        query_sessions=sessions,
+    )
 
 
 class FakeScheduler:
@@ -139,7 +201,7 @@ class FakeJob:
 
 def test_register_team_resource_jobs_uses_standard_scheduler_fields() -> None:
     scheduler = FakeScheduler()
-    service = _service(TeamResourceConfig(enabled=True, times=["22:30", "23:45"]))
+    service = _service(TeamResourceConfig(enabled=True, times=["22:30:15", "23:45"]))
 
     service.register_jobs(scheduler)
 
@@ -148,18 +210,20 @@ def test_register_team_resource_jobs_uses_standard_scheduler_fields() -> None:
         {
             "func": scan,
             "trigger": "cron",
-            "id": "team_resource_scan_2230",
+            "id": "team_resource_scan_223015",
             "replace_existing": True,
             "hour": 22,
             "minute": 30,
+            "second": 15,
         },
         {
             "func": scan,
             "trigger": "cron",
-            "id": "team_resource_scan_2345",
+            "id": "team_resource_scan_234500",
             "replace_existing": True,
             "hour": 23,
             "minute": 45,
+            "second": 0,
         },
     ]
 
@@ -171,6 +235,38 @@ def test_register_team_resource_jobs_skips_when_disabled() -> None:
     )
 
     assert scheduler.jobs == []
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("commands", [[], ["资源查询", "本群资源"]])
+@pytest.mark.asyncio
+async def test_team_config_keeps_catalog_and_shared_route_in_sync(
+    tmp_path: Path, *, enabled: bool, commands: list[str]
+) -> None:
+    config = TeamResourceConfig(enabled=enabled, commands=commands)
+    service = _service(config, state_path=tmp_path / "qq.sqlite")
+    catalog = _catalog(service)
+    router = _router(service, TEST_RUNTIME.features)
+    assert len(catalog.command_ids) == (3 + bool(commands) if enabled else 0)
+    context = CommandContext(_actor(OWNER_ID), _group())
+    target = TeamResourceSubscriptionTarget(_group())
+    for text in ("资源查询", "本群资源", "战队"):
+        expected = enabled and text in commands
+        assert (
+            catalog.claims_direct_input(context, TEST_RUNTIME.features, text)
+            is expected
+        )
+        assert (
+            service.matches_target_query(text, actor=context.actor, target=target)
+            is expected
+        )
+        reply = await router.dispatch(message_input_context(group_message_event(text)))
+        assert (reply is not None) is expected
+        if reply is not None:
+            await deliver_portable_reply(
+                reply,
+                AsyncMock(return_value=SendResult(delivered=True, message_id=text)),
+            )
 
 
 def test_parse_team_resource_manage_commands() -> None:
@@ -198,10 +294,37 @@ def test_parse_team_resource_manage_command_ignores_manual_at_id_as_threshold() 
     assert command.has_manual_mention
 
 
-def test_team_resource_manage_uses_command_cooldown() -> None:
-    assert TEAM_RESOURCE_REGISTRY.cooldown_registration(
-        _team_resource_matcher("team_resource_manage"),
-    ) == ("command", "team_resource_manage")
+@pytest.mark.asyncio
+async def test_team_resource_manage_uses_shared_command_cooldown() -> None:
+    sessions = PortableQuerySessions()
+    cooldown = Mock(
+        wraps=CommandCooldownService(
+            CommandCooldownConfig(
+                enabled=True,
+                windows=[
+                    CommandCooldownWindowConfig(window_seconds=60, max_requests=1)
+                ],
+            ),
+            TEST_RUNTIME.features,
+        )
+    )
+    sessions.interactions.cooldown = cooldown
+    router = _router(TEAM_RESOURCE_SERVICE, TEST_RUNTIME.features, sessions)
+    for index in range(2):
+        reply = await router.dispatch(
+            message_input_context(group_message_event("战队订阅"))
+        )
+        assert reply is not None
+        text = str(reply.message.parts)
+        assert ("操作过于频繁" in text) is (index == 1)
+        await deliver_portable_reply(
+            reply,
+            AsyncMock(return_value=SendResult(delivered=True, message_id=str(index))),
+        )
+    assert [call.kwargs["command_id"] for call in cooldown.admit.call_args_list] == [
+        "team_resource.list",
+        "team_resource.list",
+    ]
 
 
 @pytest.mark.asyncio
@@ -219,10 +342,10 @@ async def test_team_resource_manage_rule_reads_direct_member_mentions() -> None:
         reply_sender_user_id=345,
     )
 
-    assert resource._mention_actors_from_event(event) == (_actor(234),)
-    matcher = _team_resource_matcher("team_resource_manage")
-    assert await matcher.rule(cast("Bot", None), event, {})
-    assert await matcher.rule(cast("Bot", None), replied_event, {})
+    assert message_input_context(event).member_mentions == (_actor(234),)
+    router = _router(TEAM_RESOURCE_SERVICE, TEST_RUNTIME.features)
+    assert router.recognizes(message_input_context(event))
+    assert router.recognizes(message_input_context(replied_event))
 
 
 @pytest.mark.asyncio
@@ -239,29 +362,12 @@ async def test_team_resource_private_rules_allow_enabled_user() -> None:
         runtime.features,
         FakeTeamResourceNoticeSender(),
     )
-    registry = runtime.matcher_registry()
-    resource.install(registry, service)
-    manage = next(
-        matcher
-        for matcher in registry.message_matchers
-        if registry.cooldown_registration(matcher)
-        == ("command", "team_resource_manage")
+    router = _router(service, runtime.features)
+    assert router.recognizes(
+        message_input_context(private_message_event(f"订阅战队{TEAM_ID}", user_id=123))
     )
-    query = next(
-        matcher
-        for matcher in registry.message_matchers
-        if registry.cooldown_registration(matcher) == ("command", "team_resource_query")
-    )
-
-    assert await manage.rule(
-        cast("Bot", None),
-        private_message_event(f"订阅战队{TEAM_ID}", user_id=123),
-        {},
-    )
-    assert await query.rule(
-        cast("Bot", None),
-        private_message_event("战队", user_id=123),
-        {},
+    assert router.recognizes(
+        message_input_context(private_message_event("战队", user_id=123))
     )
 
 
@@ -311,6 +417,57 @@ async def test_team_resource_notice_uses_typed_target(
 
 
 @pytest.mark.asyncio
+async def test_team_overview_places_bound_team_first_and_keeps_partial_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    store = TeamResourceSubscriptionStore(tmp_path / "qq_state.sqlite")
+    for team_id in (TEAM_ID, SECOND_TEAM_ID):
+        store.upsert(
+            TeamResourceSubscriptionUpdate(
+                conversation=_group(),
+                team_id=team_id,
+                team_name=f"战队{team_id}",
+                threshold=1000,
+                mention_actors=(),
+                operator=_actor(1),
+            )
+        )
+    service = TeamResourceService(
+        TeamResourceConfig(),
+        store,
+        HEADLESS,
+        TEST_RUNTIME.features,
+        FakeTeamResourceNoticeSender(),
+    )
+
+    async def fake_query(
+        _self: TeamResourceService,
+        team_id: int,
+    ) -> TeamResourceResult:
+        if team_id == SECOND_TEAM_ID:
+            raise TeamResourceQueryError.timeout(team_id)
+        return TeamResourceResult(
+            team_id,
+            f"战队{team_id}",
+            "",
+            500,
+            TEAM_MEMBER_COUNT,
+        )
+
+    monkeypatch.setattr(TeamResourceService, "query", fake_query)
+
+    items = await service.query_overview(
+        TeamResourceSubscriptionTarget(_group()),
+        first_team_id=SECOND_TEAM_ID,
+    )
+
+    assert [item.team_id for item in items] == [SECOND_TEAM_ID, TEAM_ID]
+    assert "查询超时" in items[0].error
+    assert items[1].member_count == TEAM_MEMBER_COUNT
+
+
+@pytest.mark.asyncio
 async def test_team_resource_scan_keeps_private_superuser_bypass(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -334,6 +491,7 @@ async def test_team_resource_scan_keeps_private_superuser_bypass(
             threshold=1000,
         )
     )
+
     async def fake_query(
         _self: TeamResourceService,
         team_id: int,
@@ -346,3 +504,47 @@ async def test_team_resource_scan_keeps_private_superuser_bypass(
     await service.scan()
 
     assert sender.sent[0][0] == TeamResourceSubscriptionTarget(_actor(OWNER_ID))
+
+
+@pytest.mark.asyncio
+async def test_default_mentions_do_not_cross_platforms(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    store = TeamResourceSubscriptionStore(tmp_path / "qq_state.sqlite")
+    service = TeamResourceService(
+        TeamResourceConfig(),
+        store,
+        HEADLESS,
+        TEST_RUNTIME.features,
+        FakeTeamResourceNoticeSender(),
+        (_actor(OWNER_ID),),
+    )
+    conversation = ConversationRef(
+        Platform.QQ_OFFICIAL,
+        "group",
+        "official-group",
+    )
+    operator = ActorRef(
+        Platform.QQ_OFFICIAL,
+        "official-owner",
+        "member",
+        conversation.id,
+    )
+
+    async def fake_query(
+        _self: TeamResourceService,
+        team_id: int,
+    ) -> TeamResourceResult:
+        return TeamResourceResult(team_id, "示例战队", "", 500)
+
+    monkeypatch.setattr(TeamResourceService, "query", fake_query)
+
+    await service.add_target_subscription(
+        target=TeamResourceSubscriptionTarget(conversation),
+        team_id=TEAM_ID,
+        threshold=None,
+        operator=operator,
+    )
+
+    assert store.list_conversation(conversation)[0].mention_actors == ()

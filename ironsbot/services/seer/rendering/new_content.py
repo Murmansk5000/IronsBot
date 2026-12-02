@@ -15,8 +15,11 @@ from ironsbot.services.seer.render_paths import (
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from ironsbot.services.seer.new_content_diff import FieldDiff
+
     from . import HtmlTemplateRenderer
     from .custom_pet_models import SkillDict
+    from .new_content_pool_changes import PoolChangePreview
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +45,13 @@ class NewContentMenuItem:
     image: str | None
     skill: SkillDict | None
     friend_skill: SkillDict | None
+    pool_preview: PoolChangePreview | None = None
+    image_notice: str = ""
+    entity_key: tuple[str, int] | None = None
+    diff_fields: tuple[FieldDiff, ...] = ()
+    diff_notice: str = ""
+    preview: bool = False
+    change_label: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,14 +61,18 @@ class NewContentMenuDocument:
     content_date: str
     items: tuple[NewContentMenuItem, ...]
     skill_type_icons: tuple[tuple[int | str, str], ...]
+    menu_title: str = "新增内容"
+    navigation_label: str = "退出"
 
     @property
     def templates(self) -> Mapping[str, object]:
         return MappingProxyType(
             {
                 "content_date": self.content_date,
+                "menu_title": self.menu_title,
                 "items": self.items,
                 "skill_type_icons": MappingProxyType(dict(self.skill_type_icons)),
+                "navigation_label": self.navigation_label,
             }
         )
 
@@ -67,12 +81,17 @@ def present_new_content_menu(
     content_date: str,
     items: Sequence[NewContentMenuItem],
     skill_type_icons: Mapping[int | str, str],
+    menu_title: str = "新增内容",
+    *,
+    navigation_label: str = "退出",
 ) -> NewContentMenuDocument:
     """Freeze prepared menu values into a render-ready document."""
     return NewContentMenuDocument(
         content_date=content_date,
         items=tuple(items),
         skill_type_icons=tuple(skill_type_icons.items()),
+        menu_title=menu_title,
+        navigation_label=navigation_label,
     )
 
 

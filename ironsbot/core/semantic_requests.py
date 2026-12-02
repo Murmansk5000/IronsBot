@@ -9,8 +9,12 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
 
+from ironsbot.core.action_categories import RequestCategory, category_for_action
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from ironsbot.core.platform import ActorRef
 
 
 class SemanticRequestError(ValueError):
@@ -38,6 +42,7 @@ class ActionDefinition:
     id: str
     label: str
     cooldown_key: str | None = None
+    category: RequestCategory | None = None
 
     def __post_init__(self) -> None:
         action_id = self.id.strip()
@@ -46,6 +51,13 @@ class ActionDefinition:
             raise SemanticRequestError.missing_action()
         object.__setattr__(self, "id", action_id)
         object.__setattr__(self, "label", label)
+        object.__setattr__(
+            self,
+            "category",
+            category_for_action(action_id)
+            if self.category is None
+            else RequestCategory(self.category),
+        )
         cooldown_key = self.cooldown_key
         object.__setattr__(
             self,
@@ -91,7 +103,7 @@ class SemanticRequestTrace:
     """Request metadata carried into low-level operation tracing."""
 
     request: SemanticRequest
-    user_id: int | None
+    actor: ActorRef | None
 
 
 _CURRENT_TRACE: ContextVar[SemanticRequestTrace | None] = ContextVar(
@@ -104,12 +116,19 @@ _CURRENT_TRACE: ContextVar[SemanticRequestTrace | None] = ContextVar(
 def semantic_request_scope(
     request: SemanticRequest | None,
     *,
-    user_id: int | None,
+    actor: ActorRef | None,
 ) -> Iterator[None]:
     if request is None:
         yield
         return
-    token = _CURRENT_TRACE.set(SemanticRequestTrace(request, user_id))
+    with semantic_request_trace_scope(SemanticRequestTrace(request, actor)):
+        yield
+
+
+@contextmanager
+def semantic_request_trace_scope(trace: SemanticRequestTrace | None) -> Iterator[None]:
+    """Restore a saved execution trace, including an explicitly empty scope."""
+    token = _CURRENT_TRACE.set(trace)
     try:
         yield
     finally:

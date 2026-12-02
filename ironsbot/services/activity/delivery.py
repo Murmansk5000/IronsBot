@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, TypeAlias
+from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias
 
 from ironsbot.core.outbound import OutboundMessage, TextPart
 from ironsbot.core.platform import ActorRef, ConversationRef
@@ -40,10 +40,18 @@ class ActivityReminderDelivery:
     group_conversations: tuple[ConversationRef, ...] = ()
     private_actors: tuple[ActorRef, ...] = ()
     action_name: str = ""
+    expires_at: float | None = None
+    business_id: str = ""
 
     @property
     def should_send(self) -> bool:
         return self.status == "send"
+
+
+class ActivityReminderSender(Protocol):
+    """Platform adapter port for actively delivering an activity reminder."""
+
+    async def send(self, reminder: ActivityReminderDelivery) -> bool: ...
 
 
 def format_reminder_message(
@@ -98,6 +106,12 @@ def build_reminder_delivery(
         group_conversations=targets.group_conversations,
         private_actors=targets.private_actors,
         action_name=f"activity ending reminder {lead_hours}h",
+        expires_at=min(reminder.end_time.timestamp() for reminder in reminders),
+        business_id=f"activity:{lead_hours}:"
+        + ",".join(
+            f"{reminder.activity_id}:{reminder.end_time.isoformat()}"
+            for reminder in reminders
+        ),
     )
 
 

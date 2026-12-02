@@ -1,212 +1,441 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Render the release-level new-content menu as a game-style image."""
+"""Materialize and render a prepared release-level new-content menu."""
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
+import io
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
-from ironsbot.services.seer.autocard import (
-    AutocardEntry,
-    AutocardPromptValue,
-    AutocardService,
+from PIL import Image, ImageOps
+
+from ironsbot.services.seer.data import PublishedDataIncompleteError
+from ironsbot.services.seer.images import (
+    ImageSourceError,
+    SeerImageSource,
+    to_data_uri,
 )
-from ironsbot.services.seer.images import ImageSourceError, SeerImageSource, to_data_uri
 from ironsbot.services.seer.new_content import (
     CATEGORY_NAMES,
+    PEAK_POOL_NEW_CONTENT_CATEGORIES,
     NewContentCategory,
     NewContentItem,
     NewContentSnapshot,
+    format_new_content_category_count,
+    new_content_category_preview_items,
 )
-from ironsbot.services.seer.render_paths import (
-    PET_INFO_IMAGES_PATH,
+from ironsbot.services.seer.new_content_diff import (
+    compared_text_values,
+    present_field_changes,
+    without_compared_skill_text,
 )
+from ironsbot.services.seer.new_content_text import (
+    plain_weekly_skill,
+    plain_weekly_text,
+)
+from ironsbot.services.seer.render_paths import PET_INFO_IMAGES_PATH
+from ironsbot.services.seer.rendering.cache_key import render_request_cache_key
 from ironsbot.services.seer.rendering.new_content import (
     NewContentMenuItem,
     present_new_content_menu,
     render_new_content_document,
 )
-from ironsbot.services.seer.skin_image_resolution import load_skin_image_resolutions
+from ironsbot.services.seer.rendering.new_content_pool_changes import (
+    PoolChangePreview,
+    present_pool_changes,
+)
 
-from .new_content_details import (
-    SKILL_CATEGORY_ATTRIBUTE as _SKILL_CATEGORY_ATTRIBUTE,
-)
-from .new_content_details import (
-    NewContentItemDetails as _ItemDetails,
-)
-from .new_content_details import (
-    load_new_content_skill_details as _skill_details,
+from .new_content_details import SKILL_CATEGORY_ATTRIBUTE
+from .new_content_snapshot import (
+    NewContentAssetRequest,
+    NewContentPreparedItem,
+    NewContentSnapshotBuilder,
 )
 
 if TYPE_CHECKING:
-    from ironsbot.services.seer.data import SeerDataAccess
-    from ironsbot.services.seer.new_content import NewContentItem
+    from ironsbot.services.seer.autocard import AutocardService
+    from ironsbot.services.seer.data import SeerDataReader
     from ironsbot.services.seer.render_cache import RenderCache
     from ironsbot.services.seer.rendering import HtmlTemplateRenderer
 
 
-_EQUIP_PART_TYPE_NAMES = {
-    0: "头部",
-    1: "眼部",
-    2: "腰部",
-    3: "手部",
-    4: "脚部",
-    5: "背景",
-    6: "星际座驾",
-}
-
-
 async def render_new_content_menu(  # noqa: PLR0913
     cache: RenderCache,
-    data: SeerDataAccess,
+    data: SeerDataReader,
     images: SeerImageSource,
     autocard: AutocardService,
     render_html: HtmlTemplateRenderer,
     snapshot: NewContentSnapshot,
     display_categories: tuple[NewContentCategory, ...],
     focused_category: NewContentCategory | None,
+    menu_title: str = "新增内容",
+    expanded_categories: frozenset[NewContentCategory] = frozenset(),
+    auto_expand_max_items: int = 5,
+    navigation_label: str = "退出",
 ) -> bytes:
-    """Render the active categories and items without requiring every asset."""
+    """Render a release menu after all database state is frozen in a snapshot."""
 
-    content_key = _cache_key(
+    request_key = _cache_key(
         snapshot,
         display_categories,
         focused_category,
+        menu_title,
+        expanded_categories,
+        auto_expand_max_items,
     )
-    if cached := cache.get("new_content", content_key):
+    request_key += f":navigation={navigation_label}"
+    cache_entry = cache.entry("new_content", request_key)
+    if cached := cache_entry.get():
         return cached
 
-    rows: list[NewContentMenuItem] = []
-    item_rows: list[tuple[int, NewContentItem, _ItemDetails]] = []
-    if focused_category is not None:
-        for index, item in enumerate(snapshot.items_for(focused_category), start=1):
-            details = _item_details(data, autocard, item)
-            rows.append(
-                NewContentMenuItem(
-                    code=str(index),
-                    name=item.name,
-                    description=details.description,
-                    metadata=details.metadata,
-                    side_title=details.side_title,
-                    side_description=details.side_description,
-                    stats=details.stats,
-                    stats_layout=details.stats_layout,
-                    stats_total=details.stats_total,
-                    type_name=details.type_name,
-                    gender_name=details.gender_name,
-                    type_icon=None,
-                    gender_icon=_gender_icon_data_uri(details.gender_id),
-                    image_layout=_item_image_layout(item),
-                    is_category=False,
-                    expanded=False,
-                    image=None,
-                    skill=details.skill,
-                    friend_skill=details.friend_skill,
-                )
-            )
-            item_rows.append((len(rows) - 1, item, details))
-    else:
-        for index, category in enumerate(display_categories):
-            code = chr(ord("a") + index)
-            items = snapshot.items_for(category)
-            rows.append(
-                NewContentMenuItem(
-                    code=code,
-                    name=CATEGORY_NAMES[category],
-                    description=f"{len(items)} 项",
-                    metadata="",
-                    side_title="",
-                    side_description="",
-                    stats=(),
-                    stats_layout="inline",
-                    stats_total="",
-                    type_name="",
-                    gender_name="",
-                    type_icon=None,
-                    gender_icon=None,
-                    image_layout="square",
-                    is_category=True,
-                    expanded=False,
-                    image=None,
-                    skill=None,
-                    friend_skill=None,
-                )
-            )
-
-    image_results = await asyncio.gather(
-        *(
-            _item_visuals(data, images, autocard, item, details)
-            for _row_index, item, details in item_rows
+    # All ORM and domain-service reads complete before the first await below.
+    expanded: frozenset[NewContentCategory] = frozenset(
+        category
+        for category in display_categories
+        if category in expanded_categories
+        and category not in PEAK_POOL_NEW_CONTENT_CATEGORIES
+    )
+    builder = NewContentSnapshotBuilder(data, autocard)
+    preview_items = {
+        category: new_content_category_preview_items(
+            snapshot,
+            category,
+            auto_expand_max_items,
+        )
+        for category in expanded
+    }
+    prepared_items = tuple(
+        builder.prepare_item(item)
+        for category in display_categories
+        if focused_category is not None or category in expanded
+        for item in (
+            snapshot.items_for(category)
+            if focused_category is not None
+            else preview_items[category]
         )
     )
-    cacheable = True
-    for (row_index, item, _details), (image, type_icon) in zip(
-        item_rows,
-        image_results,
-        strict=True,
-    ):
-        rows[row_index] = replace(
-            rows[row_index],
+    incomplete = next(
+        (prepared for prepared in prepared_items if not prepared.details.complete),
+        None,
+    )
+    if incomplete is not None:
+        raise PublishedDataIncompleteError(
+            f"new_content_{incomplete.item.category}",
+            entity_id=incomplete.item.entity_id,
+        )
+    visuals, (pool_previews, pool_images_complete) = await asyncio.gather(
+        asyncio.gather(
+            *(
+                _item_visuals(images, prepared, preview=focused_category is None)
+                for prepared in prepared_items
+            )
+        ),
+        _pool_change_previews(images, snapshot, display_categories, focused_category),
+    )
+    rows = _initial_rows(
+        snapshot,
+        display_categories,
+        prepared_items,
+        focused_category,
+        expanded,
+        pool_previews,
+    )
+
+    cacheable = (
+        all(prepared.details.complete for prepared in prepared_items)
+        and pool_images_complete
+    )
+    prepared_by_key = {
+        (prepared.item.category, prepared.item.entity_id): (prepared, visual)
+        for prepared, visual in zip(prepared_items, visuals, strict=True)
+    }
+    for index, row in enumerate(rows):
+        if row.entity_key is None or row.entity_key not in prepared_by_key:
+            continue
+        prepared, visual = prepared_by_key[row.entity_key]
+        image, type_icon = visual
+        rows[index] = replace(
+            rows[index],
             image=image,
             type_icon=type_icon,
+            image_notice=(
+                "官方图片暂未上线"
+                if prepared.asset is not None
+                and image is None
+                and rows[index].image_layout == "square"
+                else ""
+            ),
         )
-        if _item_requires_image(item) and image is None:
+        if prepared.asset is not None and prepared.asset.required and image is None:
+            cacheable = False
+        if prepared.details.type_id is not None and type_icon is None:
             cacheable = False
 
-    skill_type_icons = await _load_skill_type_icons(
-        images,
-        item_rows,
-        image_results,
-    )
-
+    skill_icons = await _load_skill_type_icons(images, prepared_items, visuals)
+    if (
+        any(
+            prepared.details.skill is not None
+            and prepared.details.skill["category_id"] == SKILL_CATEGORY_ATTRIBUTE
+            for prepared in prepared_items
+        )
+        and not skill_icons["prop"]
+    ):
+        cacheable = False
     document = present_new_content_menu(
         snapshot.weekly_cycle,
         rows,
-        skill_type_icons,
+        skill_icons,
+        f"{snapshot.update_label} · {menu_title}"
+        if snapshot.update_label
+        else menu_title,
+        navigation_label=navigation_label,
     )
     result = await render_new_content_document(render_html, document)
     if cacheable:
-        cache.put("new_content", content_key, result)
+        cache_entry.put(result)
     return result
 
 
-async def _load_skill_type_icons(
-    images: SeerImageSource,
-    item_rows: list[tuple[int, NewContentItem, _ItemDetails]],
-    image_results: list[tuple[str | None, str | None]],
-) -> dict[int | str, str]:
-    """Build the icon map expected by the shared pet skill-card macro."""
+def _cache_key(  # noqa: PLR0913
+    snapshot: NewContentSnapshot,
+    display_categories: tuple[NewContentCategory, ...],
+    focused_category: NewContentCategory | None,
+    menu_title: str,
+    expanded_categories: frozenset[NewContentCategory],
+    auto_expand_max_items: int,
+) -> str:
+    return render_request_cache_key(
+        "new_content_revision_v5_boss_tokens_pet_rows",
+        (
+            snapshot,
+            display_categories,
+            focused_category,
+            menu_title,
+            tuple(sorted(expanded_categories)),
+            auto_expand_max_items,
+        ),
+    )
 
-    type_icons: dict[int | str, str] = {"prop": ""}
-    has_attribute_skill = False
-    for (_row_index, _item, details), (_image, type_icon) in zip(
-        item_rows,
-        image_results,
-        strict=True,
-    ):
-        if details.skill is None:
-            continue
-        type_icons[details.skill["type_id"]] = type_icon or ""
-        has_attribute_skill |= details.skill["category_id"] == _SKILL_CATEGORY_ATTRIBUTE
-    if has_attribute_skill:
-        type_icons["prop"] = await _type_icon(images, "prop") or ""
-    return type_icons
+
+def _initial_rows(  # noqa: PLR0913 - the render inputs remain explicit
+    snapshot: NewContentSnapshot,
+    display_categories: tuple[NewContentCategory, ...],
+    prepared_items: tuple[NewContentPreparedItem, ...],
+    focused_category: NewContentCategory | None,
+    expanded_categories: frozenset[NewContentCategory],
+    pool_previews: dict[NewContentCategory, PoolChangePreview],
+) -> list[NewContentMenuItem]:
+    if focused_category is not None:
+        return [
+            _content_row(str(index), prepared)
+            for index, prepared in enumerate(prepared_items, start=1)
+        ]
+    rows: list[NewContentMenuItem] = []
+    prepared_by_category = {
+        category: [item for item in prepared_items if item.item.category == category]
+        for category in display_categories
+    }
+    for index, category in enumerate(display_categories):
+        code = chr(ord("a") + index)
+        rows.append(
+            NewContentMenuItem(
+                code=code,
+                name=CATEGORY_NAMES[category],
+                description=format_new_content_category_count(
+                    snapshot.items_for(category)
+                ),
+                metadata="",
+                side_title="",
+                side_description="",
+                stats=(),
+                stats_layout="inline",
+                stats_total="",
+                type_name="",
+                gender_name="",
+                type_icon=None,
+                gender_icon=None,
+                image_layout="square",
+                image_notice="",
+                is_category=True,
+                expanded=category in expanded_categories,
+                image=None,
+                skill=None,
+                friend_skill=None,
+                pool_preview=pool_previews.get(category),
+            )
+        )
+        if category in expanded_categories:
+            rows.extend(
+                _content_row(f"{code}{item_index}", prepared, preview=True)
+                for item_index, prepared in enumerate(
+                    prepared_by_category[category], start=1
+                )
+            )
+    return rows
+
+
+def _content_row(
+    code: str, prepared: NewContentPreparedItem, *, preview: bool = False
+) -> NewContentMenuItem:
+    details = prepared.details
+    diffs, notice = present_field_changes(prepared.item)
+    compared = compared_text_values(prepared.item)
+    description = plain_weekly_text(details.description)
+    side_description = plain_weekly_text(details.side_description)
+    if side_description.strip() in compared:
+        side_description = ""
+    row = NewContentMenuItem(
+        code=code,
+        name=prepared.item.name,
+        description="" if description.strip() in compared else description,
+        metadata=details.metadata,
+        side_title=details.side_title if side_description else "",
+        side_description=side_description,
+        stats=details.stats,
+        stats_layout=details.stats_layout,
+        stats_total=details.stats_total,
+        type_name=details.type_name,
+        gender_name=details.gender_name,
+        type_icon=None,
+        gender_icon=_gender_icon_data_uri(details.gender_id),
+        image_layout=(
+            prepared.asset.layout if prepared.asset is not None else "square"
+        ),
+        image_notice="",
+        is_category=False,
+        expanded=False,
+        image=None,
+        skill=without_compared_skill_text(plain_weekly_skill(details.skill), compared),
+        friend_skill=without_compared_skill_text(
+            plain_weekly_skill(details.friend_skill), compared
+        ),
+        entity_key=(prepared.item.category, prepared.item.entity_id),
+        diff_fields=diffs,
+        diff_notice=notice,
+        preview=preview,
+        change_label="修改" if prepared.item.change_kind == "modified" else "新增",
+    )
+    if preview:
+        return replace(
+            row,
+            description="",
+            metadata="",
+            side_title="",
+            side_description="",
+            stats=(),
+            stats_total="",
+            skill=None,
+            friend_skill=None,
+            diff_fields=(),
+            diff_notice="",
+        )
+    return row
+
+
+async def _pool_change_images(
+    images: SeerImageSource,
+    items: tuple[NewContentItem, ...],
+) -> dict[tuple[NewContentCategory, int], str | None]:
+    results = await asyncio.gather(
+        *(_pool_change_image(images, item) for item in items)
+    )
+    return {
+        (item.category, item.entity_id): image
+        for item, image in zip(items, results, strict=True)
+    }
+
+
+async def _pool_change_previews(
+    images: SeerImageSource,
+    snapshot: NewContentSnapshot,
+    display_categories: tuple[NewContentCategory, ...],
+    focused_category: NewContentCategory | None,
+) -> tuple[dict[NewContentCategory, PoolChangePreview], bool]:
+    if focused_category is not None:
+        return {}, True
+    pool_categories = cast(
+        "tuple[NewContentCategory, ...]",
+        tuple(
+            category
+            for category in display_categories
+            if category in PEAK_POOL_NEW_CONTENT_CATEGORIES
+        ),
+    )
+    pool_items = tuple(
+        item for category in pool_categories for item in snapshot.items_for(category)
+    )
+    loaded_images = await _pool_change_images(images, pool_items)
+    previews: dict[NewContentCategory, PoolChangePreview] = {}
+    for category in pool_categories:
+        previews[category] = present_pool_changes(
+            category,
+            snapshot.items_for(category),
+            loaded_images,
+        )
+    return previews, all(image is not None for image in loaded_images.values())
+
+
+async def _pool_change_image(
+    images: SeerImageSource,
+    item: NewContentItem,
+) -> str | None:
+    try:
+        return _fitted_image(
+            await images.fetch("pet_head", str(item.entity_id), fallback=False),
+            (42, 42),
+        )
+    except (ImageSourceError, RuntimeError, TypeError, ValueError, OSError):
+        return None
 
 
 async def _item_visuals(
-    data: SeerDataAccess,
     images: SeerImageSource,
-    autocard: AutocardService,
-    item: NewContentItem,
-    details: _ItemDetails,
+    prepared: NewContentPreparedItem,
+    *,
+    preview: bool = False,
 ) -> tuple[str | None, str | None]:
     image, type_icon = await asyncio.gather(
-        _item_image(data, images, autocard, item),
-        _type_icon(images, details.type_id),
+        _asset_data_uri(images, prepared.asset, preview=preview),
+        _type_icon(images, prepared.details.type_id),
     )
     return image, type_icon
+
+
+async def _asset_data_uri(
+    images: SeerImageSource,
+    request: NewContentAssetRequest | None,
+    *,
+    preview: bool = False,
+) -> str | None:
+    if request is None:
+        return None
+    try:
+        if request.kind and request.key:
+            size = (74, 102) if request.layout == "portrait" else (102, 102)
+            if preview:
+                size = (28, 40) if request.layout == "portrait" else (40, 40)
+            return _fitted_image(
+                await images.fetch(request.kind, request.key, fallback=False),  # type: ignore[arg-type]
+                size,
+            )
+    except (ImageSourceError, RuntimeError, TypeError, ValueError, OSError):
+        return None
+    return None
+
+
+def _fitted_image(raw: bytes, size: tuple[int, int]) -> str:
+    # Fit before HTML layout: the native renderer does not implement object-fit.
+    with Image.open(io.BytesIO(raw)) as image:
+        fitted = ImageOps.pad(
+            image.convert("RGBA"),
+            size,
+            method=Image.Resampling.LANCZOS,
+            color=(0, 0, 0, 0),
+        )
+    output = io.BytesIO()
+    fitted.save(output, format="PNG")
+    return to_data_uri(output.getvalue())
 
 
 async def _type_icon(
@@ -216,255 +445,31 @@ async def _type_icon(
     if type_id is None:
         return None
     try:
-        if isinstance(type_id, str):
-            return to_data_uri(
-                await images.fetch("element_type", type_id, fallback=False)  # type: ignore[arg-type]
-            )
-        return await _fetch_data_uri(images, "element_type", type_id)
+        return to_data_uri(
+            await images.fetch("element_type", str(type_id), fallback=False)  # type: ignore[arg-type]
+        )
     except ImageSourceError:
         return None
 
 
-def _item_details(
-    data: SeerDataAccess,
-    autocard: AutocardService,
-    item: NewContentItem,
-) -> _ItemDetails:
-    """Read the small amount of extra data worth putting on one menu row."""
+async def _load_skill_type_icons(
+    images: SeerImageSource,
+    prepared_items: tuple[NewContentPreparedItem, ...],
+    visuals: list[tuple[str | None, str | None]],
+) -> dict[int | str, str]:
+    """Build the icon map expected by the shared pet skill-card macro."""
 
-    resolvers = {
-        "pet": lambda: _pet_details(data, item),
-        "pet_skin": lambda: _skin_details(data, item),
-        "skill": lambda: _skill_details(data, item),
-        "mintmark": lambda: _mintmark_details(data, item),
-        "suit": lambda: _suit_details(data, item),
-        "equip": lambda: _equip_details(data, item),
-        "mount": lambda: _equip_details(data, item),
-        "achievement": lambda: _achievement_details(data, item),
-        "autocard_card": lambda: _autocard_details(autocard, item),
-        "autocard_role": lambda: _autocard_details(autocard, item),
-    }
-    try:
-        resolver = resolvers.get(item.category)
-        if resolver is not None:
-            return resolver()
-    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
-        # A new-content index can briefly get ahead of a data table. The menu
-        # still remains useful with its release-index wording in that case.
-        pass
-    return _fallback_details(item)
-
-
-def _pet_details(data: SeerDataAccess, item: NewContentItem) -> _ItemDetails:
-    with data.get(data.pet, item.entity_id) as pet:
-        if pet is None:
-            return _fallback_details(item)
-        attributes = pet.base_stats.to_model().round()
-        return _ItemDetails(
-            metadata=f"ID: {pet.id}",
-            description=pet.encyclopedia.introduction.strip()
-            if pet.encyclopedia is not None
-            else "暂无官方简介",
-            stats=_two_column_stats(attributes),
-            stats_layout="two_column",
-            stats_total=_stats_total(attributes),
-            type_id=int(pet.type.id),
-            gender_id=int(pet.gender.id),
-            type_name=str(pet.type.name),
-            gender_name=_gender_name(str(pet.gender.name)),
-        )
-
-
-def _skin_details(data: SeerDataAccess, item: NewContentItem) -> _ItemDetails:
-    with data.get(data.pet_skin, item.entity_id) as skin:
-        if skin is None:
-            return _fallback_details(item)
-        pet = skin.pet
-        return _ItemDetails(
-            metadata=(
-                f"ID：{skin.id}｜绑定精灵：{pet.name}"
-                if pet is not None
-                else f"ID：{skin.id}"
-            ),
-            description=str(getattr(skin, "description", "") or "暂无官方简介"),
-            type_id=None if pet is None else int(pet.type.id),
-            gender_id=None if pet is None else int(pet.gender.id),
-            type_name="" if pet is None else str(pet.type.name),
-            gender_name=("" if pet is None else _gender_name(str(pet.gender.name))),
-        )
-
-
-def _mintmark_details(data: SeerDataAccess, item: NewContentItem) -> _ItemDetails:
-    with data.get(data.mintmark, item.entity_id) as mintmark:
-        if mintmark is None:
-            return _fallback_details(item)
-        attributes = _mintmark_attributes(mintmark)
-        return _ItemDetails(
-            metadata=f"ID：{mintmark.id}",
-            # The six stat cells are the useful compact summary here. The
-            # raw part description repeats those values and makes the row
-            # needlessly tall; full details remain available via the item.
-            description="",
-            stats=() if attributes is None else _two_column_stats(attributes),
-            stats_layout="two_column",
-            stats_total="" if attributes is None else _stats_total(attributes),
-        )
-
-
-def _suit_details(data: SeerDataAccess, item: NewContentItem) -> _ItemDetails:
-    with data.get(data.suit, item.entity_id) as suit:
-        if suit is None:
-            return _fallback_details(item)
-        return _ItemDetails(
-            metadata=f"ID：{suit.id}",
-            description="",
-            side_title="套装效果",
-            side_description=str(suit.suit_desc or "暂无官方简介").strip(),
-        )
-
-
-def _equip_details(data: SeerDataAccess, item: NewContentItem) -> _ItemDetails:
-    with data.get(data.equip, item.entity_id) as equip:
-        if equip is None:
-            return _fallback_details(item)
-        part_name = _EQUIP_PART_TYPE_NAMES.get(
-            int(getattr(equip.part_type, "id", -1)),
-            str(equip.part_type.name),
-        )
-        suit_name = str(equip.suit.name) if equip.suit is not None else "无"
-        description = (
-            str(equip.bonus.desc).strip()
-            if equip.bonus is not None and equip.bonus.desc
-            else "暂无官方简介"
-        )
-        return _ItemDetails(
-            metadata=f"ID：{equip.id}｜类型：{part_name}｜套装：{suit_name}",
-            description=description,
-        )
-
-
-def _achievement_details(data: SeerDataAccess, item: NewContentItem) -> _ItemDetails:
-    titles = item.payload.get("titles", [])
-    first_title = titles[0] if isinstance(titles, list) and titles else {}
-    title_id = 0
-    title_name = ""
-    if isinstance(first_title, dict):
-        title_id = int(first_title.get("id", first_title.get("title_id", 0)))
-        title_name = str(first_title.get("name", ""))
-    bonus = "暂无称号加成"
-    if title_id:
-        with data.get(data.title, title_id) as title:
-            if title is not None and title.ability_desc:
-                bonus = str(title.ability_desc).strip()
-    point = int(item.payload.get("point", 0))
-    suffix = f"｜称号：{title_name}" if title_name else ""
-    return _ItemDetails(
-        metadata=f"成就 ID：{item.entity_id}｜{point} 点{suffix}",
-        description="",
-        side_title="称号加成",
-        side_description=bonus,
-    )
-
-
-def _autocard_details(
-    autocard: AutocardService,
-    item: NewContentItem,
-) -> _ItemDetails:
-    entry = autocard.select(
-        AutocardPromptValue(
-            kind="role" if item.category == "autocard_role" else "card",
-            item_id=item.entity_id,
-        )
-    )
-    if entry is None:
-        return _fallback_details(item)
-    skill_lines = [entry.skill_text]
-    if entry.skill_upgrade:
-        skill_lines.append(f"升级：{entry.skill_upgrade}")
-    side_description = "\n".join(line for line in skill_lines if line)
-    return _ItemDetails(
-        metadata=f"ID：{entry.item_id}｜{'角色' if entry.kind == 'role' else '卡牌'}",
-        description=entry.description,
-        side_title=(
-            f"技能：{entry.skill_name}"
-            if entry.skill_name
-            else ("技能效果" if side_description else "")
-        ),
-        side_description=side_description,
-    )
-
-
-def _fallback_details(item: NewContentItem) -> _ItemDetails:
-    change = "修改" if item.change_kind == "modified" else "新增"
-    if item.category == "autocard_sanctuary_effect":
-        sanctuary = str(item.payload.get("sanctuary_name", "")).strip()
-        phase = int(item.payload.get("unlock_round", 0))
-        return _ItemDetails(
-            metadata=f"ID：{item.entity_id}",
-            description=(
-                f"圣域：{sanctuary or '未命名'}｜"
-                f"{'基础圣域' if phase == 0 else f'第 {phase} 回合祝印'}"
-            ),
-            side_title="圣域效果",
-            side_description=str(item.payload.get("description", "") or "暂无官方说明"),
-        )
-    return _ItemDetails(
-        metadata=f"{change}｜ID：{item.entity_id}",
-        description="暂无官方简介",
-    )
-
-
-def _six_stats(attributes: object) -> tuple[tuple[str, str], ...]:
-    return tuple(
-        (label, str(getattr(attributes, key, 0)))
-        for label, key in (
-            ("攻击", "atk"),
-            ("特攻", "sp_atk"),
-            ("速度", "spd"),
-            ("防御", "def_"),
-            ("特防", "sp_def"),
-            ("体力", "hp"),
-        )
-    )
-
-
-def _two_column_stats(attributes: object) -> tuple[tuple[str, str], ...]:
-    """Pair physical/special stats into the right-side 3x2 mintmark table."""
-
-    return tuple(
-        (label, str(getattr(attributes, key, 0)))
-        for label, key in (
-            ("攻击", "atk"),
-            ("防御", "def_"),
-            ("特攻", "sp_atk"),
-            ("特防", "sp_def"),
-            ("速度", "spd"),
-            ("体力", "hp"),
-        )
-    )
-
-
-def _stats_total(attributes: object) -> str:
-    total = float(getattr(attributes, "total", 0))
-    return str(int(total)) if total.is_integer() else f"{total:g}"
-
-
-def _mintmark_attributes(mintmark: object) -> object | None:
-    part = (
-        getattr(mintmark, "ability_part", None)
-        or getattr(mintmark, "skill_part", None)
-        or getattr(mintmark, "universal_part", None)
-    )
-    if part is None or getattr(mintmark, "skill_part", None) is part:
-        return None
-    max_value = getattr(part, "max_attr_value", None)
-    if max_value is None:
-        return None
-    attributes = max_value.to_model()
-    extra_value = getattr(part, "extra_attr_value", None)
-    if extra_value is not None:
-        attributes = attributes + extra_value.to_model()
-    return attributes.round()
+    type_icons: dict[int | str, str] = {"prop": ""}
+    has_attribute_skill = False
+    for prepared, (_image, type_icon) in zip(prepared_items, visuals, strict=True):
+        skill = prepared.details.skill
+        if skill is None:
+            continue
+        type_icons[skill["type_id"]] = type_icon or ""
+        has_attribute_skill |= skill["category_id"] == SKILL_CATEGORY_ATTRIBUTE
+    if has_attribute_skill:
+        type_icons["prop"] = await _type_icon(images, "prop") or ""
+    return type_icons
 
 
 def _gender_icon_data_uri(gender_id: int | None) -> str | None:
@@ -474,218 +479,3 @@ def _gender_icon_data_uri(gender_id: int | None) -> str | None:
     if not icon_path.exists():
         icon_path = PET_INFO_IMAGES_PATH / "0.png"
     return to_data_uri(icon_path.read_bytes())
-
-
-def _gender_name(value: str) -> str:
-    return {
-        "male": "雄性",
-        "female": "雌性",
-        "none": "无性别",
-    }.get(value.casefold(), value)
-
-
-def _cache_key(
-    snapshot: NewContentSnapshot,
-    categories: tuple[NewContentCategory, ...],
-    focused_category: NewContentCategory | None,
-) -> str:
-    raw = "|".join(
-        (
-            snapshot.config_version,
-            ",".join(categories),
-            focused_category or "root",
-        )
-    )
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-
-
-async def _item_image(
-    data: SeerDataAccess,
-    images: SeerImageSource,
-    autocard: AutocardService,
-    item: NewContentItem,
-) -> str | None:
-    try:
-        image: str | None = None
-        if item.category == "skill":
-            image = None
-        elif item.category == "autocard_sanctuary_effect":
-            image = await _sanctuary_item_image(images, autocard, item)
-        elif item.category == "achievement":
-            image = await _achievement_title_image(images, item)
-        elif item.category in {"autocard_card", "autocard_role"}:
-            image = await _autocard_item_image(images, autocard, item)
-        elif image_request := _item_image_request(data, item):
-            kind, resource_id = image_request
-            image = await _fetch_data_uri(images, kind, resource_id)
-    except (ImageSourceError, RuntimeError, ValueError, TypeError):
-        return None
-    else:
-        return image
-
-
-def _item_image_request(
-    data: SeerDataAccess,
-    item: NewContentItem,
-) -> tuple[str, int] | None:
-    if item.category == "pet":
-        return "pet_head", int(item.payload.get("resource_id", item.entity_id))
-    if item.category == "pet_skin":
-        return "pet_head", _skin_head_resource_id(data, item)
-    image_kinds = {
-        "mintmark": "mintmark",
-        "suit": "suit",
-        "equip": "equip",
-        "mount": "equip",
-    }
-    kind = image_kinds.get(item.category)
-    return None if kind is None else (kind, item.entity_id)
-
-
-def _item_requires_image(item: NewContentItem) -> bool:
-    if item.category in {
-        "pet",
-        "pet_skin",
-        "mintmark",
-        "suit",
-        "equip",
-        "mount",
-        "autocard_card",
-        "autocard_role",
-    }:
-        return True
-    if item.category != "achievement":
-        return False
-    titles = item.payload.get("titles", [])
-    return bool(
-        isinstance(titles, list)
-        and titles
-        and isinstance(titles[0], dict)
-        and titles[0].get("id", titles[0].get("title_id", 0))
-    )
-
-
-async def _autocard_item_image(
-    images: SeerImageSource,
-    autocard: AutocardService,
-    item: NewContentItem,
-) -> str | None:
-    entry = autocard.select(
-        AutocardPromptValue(
-            kind="role" if item.category == "autocard_role" else "card",
-            item_id=item.entity_id,
-        )
-    )
-    return await _autocard_entry_image(images, entry)
-
-
-async def _sanctuary_item_image(
-    images: SeerImageSource,
-    autocard: AutocardService,
-    item: NewContentItem,
-) -> str | None:
-    """Use the explicit sanctuary relation instead of guessing from its name."""
-
-    relation_kind, resource_id = _sanctuary_relation(item.payload)
-    if relation_kind == "card":
-        entry = autocard.select(AutocardPromptValue(kind="card", item_id=resource_id))
-        return await _autocard_entry_image(images, entry)
-    if relation_kind == "pet":
-        return await _fetch_data_uri(images, "pet_head", resource_id)
-    return None
-
-
-def _sanctuary_relation(payload: dict[str, object]) -> tuple[str, int]:
-    """Return the explicit target kind and ID carried by a sanctuary record."""
-
-    relation_type = str(
-        payload.get("target_type")
-        or payload.get("source_type")
-        or payload.get("entity_type")
-        or ""
-    ).casefold()
-    card_id = _payload_id(
-        payload,
-        "sanctuary_card_id",
-        "autocard_card_id",
-        "card_id",
-    )
-    pet_id = _payload_id(payload, "sanctuary_pet_id", "pet_id", "monster_id")
-    target_id = _payload_id(payload, "target_id", "source_id", "entity_id")
-
-    if relation_type in {"card", "autocard_card"}:
-        card_id = card_id or target_id
-    elif relation_type in {"pet", "monster", "seer_pet"}:
-        pet_id = pet_id or target_id
-
-    if card_id:
-        return "card", card_id
-    if pet_id:
-        return "pet", pet_id
-    return "", 0
-
-
-def _item_image_layout(item: NewContentItem) -> str:
-    if item.category in {"autocard_card", "autocard_role"}:
-        return "portrait"
-    if item.category == "autocard_sanctuary_effect":
-        relation_kind, _resource_id = _sanctuary_relation(item.payload)
-        return "portrait" if relation_kind == "card" else "square"
-    return "square"
-
-
-async def _autocard_entry_image(
-    images: SeerImageSource,
-    entry: AutocardEntry | None,
-) -> str | None:
-    if entry is None or not entry.image_url:
-        return None
-    return to_data_uri(await images.fetch_url(entry.image_url))
-
-
-def _payload_id(payload: dict[str, object], *keys: str) -> int:
-    for key in keys:
-        raw_value = payload.get(key, 0)
-        if not isinstance(raw_value, int | str | float):
-            continue
-        try:
-            value = int(raw_value)
-        except (TypeError, ValueError):
-            continue
-        if value > 0:
-            return value
-    return 0
-
-
-def _skin_head_resource_id(data: SeerDataAccess, item: NewContentItem) -> int:
-    with data.query(
-        lambda session: load_skin_image_resolutions(session, (item.entity_id,))
-    ) as resolutions:
-        resolution = resolutions.get(item.entity_id)
-    return (
-        resolution.head_resource_id
-        if resolution is not None and resolution.head_resource_id > 0
-        else int(item.payload.get("resource_id", item.entity_id))
-    )
-
-
-async def _achievement_title_image(
-    images: SeerImageSource,
-    item: NewContentItem,
-) -> str | None:
-    titles = item.payload.get("titles", [])
-    if not isinstance(titles, list) or not titles or not isinstance(titles[0], dict):
-        return None
-    title_id = titles[0].get("id", titles[0].get("title_id", 0))
-    return await _fetch_data_uri(images, "title", int(title_id)) if title_id else None
-
-
-async def _fetch_data_uri(
-    images: SeerImageSource,
-    kind: str,
-    key: int,
-) -> str | None:
-    if key <= 0:
-        return None
-    data = await images.fetch(kind, str(key), fallback=False)  # type: ignore[arg-type]
-    return to_data_uri(data)

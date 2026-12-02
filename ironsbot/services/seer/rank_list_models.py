@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 from dataclasses import dataclass
+from typing import Literal
 
 from ironsbot.services.seer.rank_constants import (
     ACHIEVE_RANK_KEY,
     ACHIEVE_RANK_SUB_KEY,
     AUTOCARD_RANK_KEY,
     AUTOCARD_RANK_SUB_KEY,
+    BEIMING_TRIAL_RANK_KEY,
+    BEIMING_TRIAL_RANK_SUB_KEY,
     BOOK_RANK_KEY,
     BOOK_RANK_SUB_KEY,
     COUNTERMARK_RANK_KEY,
     COUNTERMARK_RANK_SUB_KEY,
     EXPERT_PEAK_USER_RANK_KEY,
+    MASTER_PEAK_USER_RANK_KEY,
     MOUNT_RANK_SUB_KEY,
     OUTFIT_PART_RANK_SUB_KEY,
     OUTFIT_RANK_KEY,
@@ -22,6 +26,7 @@ from ironsbot.services.seer.rank_constants import (
     STANDARD_PEAK_USER_RANK_KEY,
     WILD_PEAK_USER_RANK_KEY,
 )
+from ironsbot.services.seer.somua import SOMUA_RANK_KEY, SOMUA_RANK_SUB_KEY
 
 RANK_LIST_SIZE = 10
 RANK_LIST_MAX_SIZE = 100
@@ -30,8 +35,11 @@ RANK_PAGE_CACHE_STATUS_PREFIXES = (
     "榜单情况",
     "榜单状态",
 )
-RANK_PAGE_CACHE_REFRESH_PREFIXES = (
-    "刷新榜单",
+RANK_PAGE_CACHE_REFRESH_PREFIXES = ("刷新榜单",)
+RANK_SAMPLE_STATUS_COMMANDS = ("/样本情况", "/样本状态")
+RANK_SAMPLE_REFRESH_COMMANDS = ("/刷新样本",)
+RANK_PAGE_OVERVIEW_COMMANDS = tuple(
+    f"/{prefix}" for prefix in RANK_PAGE_CACHE_STATUS_PREFIXES
 )
 MAX_CACHE_INTERVALS_SHOWN = 20
 
@@ -42,8 +50,15 @@ class GlobalRankSpec:
     key: int
     sub_key: int
     unit: str
-    peak_season_sub_key: bool = False
+    sub_key_source: Literal["fixed", "peak_season"] = "fixed"
     score_format: str = ""
+    ascending: bool = False
+    beast_metric: str = ""
+    numbering: Literal["official", "filtered_prefix"] = "official"
+
+    @property
+    def season_limited(self) -> bool:
+        return self.sub_key_source != "fixed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +98,30 @@ class RankPlayerCommand:
 
 
 @dataclass(frozen=True, slots=True)
+class RankPlayerTargetCommand:
+    """A global-rank player query before platform input is resolved."""
+
+    rank_key: str
+    player_reference: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class RankListSelection:
+    """One player row exactly as numbered in a rendered rank result."""
+
+    rank: int
+    player_id: int
+    nick: str
+
+
+@dataclass(frozen=True, slots=True)
+class RankListPreparedReply:
+    message: str
+    selections: tuple[RankListSelection, ...] = ()
+    request_succeeded: bool = True
+
+
+@dataclass(frozen=True, slots=True)
 class RankCacheBatchCommand:
     rank_key: str
     start_rank: int
@@ -100,36 +139,81 @@ class RankPageCacheRefreshCommand:
 
 
 GLOBAL_RANKS: dict[str, GlobalRankSpec] = {
-    "图鉴积分": GlobalRankSpec("图鉴积分榜", BOOK_RANK_KEY, BOOK_RANK_SUB_KEY, "分"),
+    "图鉴积分": GlobalRankSpec(
+        "图鉴积分榜",
+        BOOK_RANK_KEY,
+        BOOK_RANK_SUB_KEY,
+        "分",
+        numbering="filtered_prefix",
+    ),
     "成就点数": GlobalRankSpec(
-        "成就点数榜", ACHIEVE_RANK_KEY, ACHIEVE_RANK_SUB_KEY, "点"
+        "成就点数榜",
+        ACHIEVE_RANK_KEY,
+        ACHIEVE_RANK_SUB_KEY,
+        "点",
+        numbering="filtered_prefix",
     ),
     "精灵图鉴": GlobalRankSpec(
         "精灵图鉴榜",
         PET_KIND_RANK_KEY,
         PET_KIND_RANK_SUB_KEY,
         "项",
+        numbering="filtered_prefix",
     ),
-    "皮肤图鉴": GlobalRankSpec("皮肤图鉴榜", SKIN_RANK_KEY, SKIN_RANK_SUB_KEY, "款"),
+    "皮肤图鉴": GlobalRankSpec(
+        "皮肤图鉴榜",
+        SKIN_RANK_KEY,
+        SKIN_RANK_SUB_KEY,
+        "款",
+        numbering="filtered_prefix",
+    ),
     "套装图鉴": GlobalRankSpec(
-        "套装图鉴榜", OUTFIT_RANK_KEY, OUTFIT_SUIT_RANK_SUB_KEY, "套"
+        "套装图鉴榜",
+        OUTFIT_RANK_KEY,
+        OUTFIT_SUIT_RANK_SUB_KEY,
+        "套",
+        numbering="filtered_prefix",
     ),
     "部件图鉴": GlobalRankSpec(
-        "部件图鉴榜", OUTFIT_RANK_KEY, OUTFIT_PART_RANK_SUB_KEY, "件"
+        "部件图鉴榜",
+        OUTFIT_RANK_KEY,
+        OUTFIT_PART_RANK_SUB_KEY,
+        "件",
+        numbering="filtered_prefix",
     ),
-    "座驾图鉴": GlobalRankSpec("座驾图鉴榜", OUTFIT_RANK_KEY, MOUNT_RANK_SUB_KEY, "个"),
+    "座驾图鉴": GlobalRankSpec(
+        "座驾图鉴榜",
+        OUTFIT_RANK_KEY,
+        MOUNT_RANK_SUB_KEY,
+        "个",
+        numbering="filtered_prefix",
+    ),
     "刻印图鉴": GlobalRankSpec(
-        "刻印图鉴榜", COUNTERMARK_RANK_KEY, COUNTERMARK_RANK_SUB_KEY, "枚"
+        "刻印图鉴榜",
+        COUNTERMARK_RANK_KEY,
+        COUNTERMARK_RANK_SUB_KEY,
+        "枚",
+        numbering="filtered_prefix",
     ),
     "群星牌": GlobalRankSpec(
         "群星之巅榜", AUTOCARD_RANK_KEY, AUTOCARD_RANK_SUB_KEY, "分"
+    ),
+    "苏摩": GlobalRankSpec("苏摩榜", SOMUA_RANK_KEY, SOMUA_RANK_SUB_KEY, "分"),
+    "北冥试炼": GlobalRankSpec(
+        "北冥试炼·玄武榜",
+        BEIMING_TRIAL_RANK_KEY,
+        BEIMING_TRIAL_RANK_SUB_KEY,
+        "",
+        score_format="completion_time",
+        ascending=True,
+        beast_metric="beast_beiming_completion",
     ),
     "竞技段位": GlobalRankSpec(
         "竞技段位榜",
         STANDARD_PEAK_USER_RANK_KEY,
         0,
         "分",
-        peak_season_sub_key=True,
+        sub_key_source="peak_season",
         score_format="peak_rating",
     ),
     "狂野段位": GlobalRankSpec(
@@ -137,7 +221,7 @@ GLOBAL_RANKS: dict[str, GlobalRankSpec] = {
         WILD_PEAK_USER_RANK_KEY,
         0,
         "分",
-        peak_season_sub_key=True,
+        sub_key_source="peak_season",
         score_format="peak_rating",
     ),
     "专家段位": GlobalRankSpec(
@@ -145,11 +229,24 @@ GLOBAL_RANKS: dict[str, GlobalRankSpec] = {
         EXPERT_PEAK_USER_RANK_KEY,
         0,
         "分",
-        peak_season_sub_key=True,
+        sub_key_source="peak_season",
+    ),
+    "大师段位": GlobalRankSpec(
+        "大师段位榜",
+        MASTER_PEAK_USER_RANK_KEY,
+        0,
+        "分",
+        sub_key_source="peak_season",
+        score_format="peak_rating",
     ),
 }
 
 LOCAL_RANKS: dict[str, LocalRankSpec] = {
+    **{
+        key: LocalRankSpec(f"样本{spec.title}", spec.beast_metric, season_limited=True)
+        for key, spec in GLOBAL_RANKS.items()
+        if spec.beast_metric
+    },
     "图鉴积分": LocalRankSpec("样本图鉴积分榜", "book_score"),
     "成就点数": LocalRankSpec("样本成就点数榜", "achievement_score"),
     "精灵数量": LocalRankSpec("样本精灵总数榜", "pet_total_count"),
@@ -162,9 +259,7 @@ LOCAL_RANKS: dict[str, LocalRankSpec] = {
     "群星牌": LocalRankSpec("样本群星积分榜", "autocard_score"),
     "已解锁图鉴": LocalRankSpec("样本已解锁图鉴榜", "unlocked_book_entries"),
     "成就数量": LocalRankSpec("样本成就数量榜", "achievement_count"),
-    "竞技段位": LocalRankSpec(
-        "样本竞技段位榜", "peak_standard", season_limited=True
-    ),
+    "竞技段位": LocalRankSpec("样本竞技段位榜", "peak_standard", season_limited=True),
     "竞技胜率": LocalRankSpec(
         "样本竞技胜率榜", "peak_standard_win_rate", season_limited=True
     ),
@@ -185,7 +280,14 @@ LOCAL_RANKS: dict[str, LocalRankSpec] = {
     "专家场次": LocalRankSpec(
         "样本专家场次榜", "peak_expert_matches", season_limited=True
     ),
+    "大师段位": LocalRankSpec("样本大师段位榜", "peak_master", season_limited=True),
+    "大师胜率": LocalRankSpec(
+        "样本大师胜率榜", "peak_master_win_rate", season_limited=True
+    ),
+    "大师场次": LocalRankSpec(
+        "样本大师场次榜", "peak_master_matches", season_limited=True
+    ),
     "巅峰总场次": LocalRankSpec(
-        "样本巅峰总场次榜", "peak_total_matches", season_limited=True
+        "样本巅峰总场次榜", "peak_total_matches_v4", season_limited=True
     ),
 }

@@ -5,7 +5,11 @@ import asyncio
 import logging
 import os
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from enum import Enum
 from typing import TYPE_CHECKING, Literal, Protocol
+
+from ironsbot.core.selection import EXIT_SELECTION_LINE
 
 from .docker_formatting import (
     format_docker_image_check_reply,
@@ -27,8 +31,55 @@ if TYPE_CHECKING:
 
 RestartAction = Literal["none", "process", "docker"]
 ProcessRestarter = Callable[[], Awaitable[None]]
+ProgressReporter = Callable[[str], Awaitable[None]]
 RESTART_DELAY_SECONDS = 1.0
+DOCKER_IMAGE_CHECK_START_MESSAGE = "🔄 正在检查 Docker 镜像更新，请稍等。"
 logger = logging.getLogger(__name__)
+
+
+class DockerMaintenanceChoice(str, Enum):
+    """Administrator-selected Docker maintenance action."""
+
+    RESTART_ONLY = "restart_only"
+    UPDATE_AND_RESTART = "update_and_restart"
+
+
+@dataclass(frozen=True, slots=True)
+class DockerMaintenanceOption:
+    key: str
+    label: str
+    choice: DockerMaintenanceChoice
+
+
+DOCKER_MAINTENANCE_OPTIONS = (
+    DockerMaintenanceOption("1", "仅重启机器人", DockerMaintenanceChoice.RESTART_ONLY),
+    DockerMaintenanceOption(
+        "2",
+        "检查并更新镜像后重启",
+        DockerMaintenanceChoice.UPDATE_AND_RESTART,
+    ),
+)
+
+
+def parse_docker_maintenance_choice(text: str) -> DockerMaintenanceChoice | None:
+    normalized = text.strip()
+    return next(
+        (
+            option.choice
+            for option in DOCKER_MAINTENANCE_OPTIONS
+            if option.key == normalized
+        ),
+        None,
+    )
+
+
+def docker_maintenance_menu_text() -> str:
+    lines = ["选择机器人维护操作："]
+    lines.extend(
+        f"{option.key}. {option.label}" for option in DOCKER_MAINTENANCE_OPTIONS
+    )
+    lines.extend((EXIT_SELECTION_LINE, "", "输入序号后会立即执行。"))
+    return "\n".join(lines)
 
 
 class DockerGateway(Protocol):
@@ -69,6 +120,23 @@ class DockerGateway(Protocol):
         timeout_seconds: float,
     ) -> None: ...
 
+    async def remove_image_if_unused(
+        self,
+        *,
+        image_id: str,
+        socket_path: str,
+        timeout_seconds: float,
+    ) -> bool: ...
+
+    async def remove_stale_images(
+        self,
+        *,
+        repository_image: str,
+        current_image_id: str,
+        socket_path: str,
+        timeout_seconds: float,
+    ) -> tuple[int, int]: ...
+
 
 class DockerUpdateService:
     def __init__(
@@ -95,51 +163,62 @@ class DockerUpdateService:
             result = await self._docker.start_update(self._request(container_name))
         return container_name, result
 
-    async def check_image_update(self) -> str:
+    async def check_image_update(self, *, progress: ProgressReporter) -> str:
         """Check the registry manifest without pulling or restarting anything."""
 
-        container_name = str(self._config.container_name)
-        async with self._lock:
-            result = await self._docker.check_update(self._request(container_name))
+        await progress(DOCKER_IMAGE_CHECK_START_MESSAGE)
+        container_name, result = await self._check_update()
         return format_docker_image_check_reply(
             container_name=container_name,
             image=str(self._config.image),
             result=result,
         )
 
+    async def _check_update(self) -> tuple[str, DockerImageCheckResult]:
+        container_name = str(self._config.container_name)
+        async with self._lock:
+            result = await self._docker.check_update(self._request(container_name))
+        return container_name, result
+
     async def confirm_update_handoff(
         self,
         *,
+        previous_image_id: str,
         expected_image_id: str,
         updater_container_id: str,
     ) -> bool:
-        """Confirm a recreated container really runs the pulled image."""
+        """Allow the target to boot; the independent supervisor owns cleanup."""
+        del previous_image_id, updater_container_id
 
         socket_path = str(self._config.docker_socket_path)
         if not socket_path or not await self._docker.socket_exists(socket_path):
             return False
         async with self._lock:
-            matches = await self._docker.container_uses_image(
+            return await self._docker.container_uses_image(
                 container_name=str(self._config.container_name),
                 expected_image_id=expected_image_id,
                 socket_path=socket_path,
                 timeout_seconds=float(self._config.timeout_seconds),
             )
-            if not matches:
-                return False
-            try:
-                await self._docker.remove_container(
-                    container_id=updater_container_id,
-                    socket_path=socket_path,
-                    timeout_seconds=float(self._config.timeout_seconds),
-                )
-            except (OSError, RuntimeError):
-                logger.warning(
-                    "could not remove completed Watchtower updater: %s",
-                    updater_container_id,
-                    exc_info=True,
-                )
-            return True
+
+    async def abandon_update_handoff(
+        self,
+        *,
+        updater_container_id: str,
+    ) -> None:
+        """Remove a failed one-shot updater before the current image boots."""
+
+        if not updater_container_id:
+            return
+        socket_path = str(self._config.docker_socket_path)
+        if not socket_path or not await self._docker.socket_exists(socket_path):
+            return
+        async with self._lock:
+            await self._docker.remove_container(
+                container_id=updater_container_id,
+                socket_path=socket_path,
+                timeout_seconds=float(self._config.timeout_seconds),
+            )
 
     def _request(self, container_name: str) -> DockerUpdateRequest:
         return DockerUpdateRequest(
@@ -161,9 +240,8 @@ class DockerUpdateService:
             return None
         return DockerRegistryCredentials(username=username, token=token)
 
-    async def prepare_manual_restart(self) -> tuple[str, RestartAction]:
-        if not bool(self._config.check_on_restart):
-            return await self._prepare_restart_without_image_check()
+    async def prepare_update_and_restart(self) -> tuple[str, RestartAction]:
+        """Check for an image update, apply it when present, then restart."""
 
         container_name, result = await self.run_update()
         reply = format_docker_update_reply(
@@ -186,6 +264,26 @@ class DockerUpdateService:
             else "镜像检查失败，继续普通进程重启。"
         )
         return f"{reply}\n\n{suffix}", action
+
+    async def prepare_restart_only(self) -> tuple[str, RestartAction]:
+        """Prepare a restart without checking or updating the image."""
+
+        action = await self._ordinary_restart_action()
+        target = "机器人容器" if action == "docker" else "机器人进程"
+        return (
+            f"正在重启{target}。\n本次选择“仅重启”，不会检查或更新 Docker 镜像。",
+            action,
+        )
+
+    async def prepare_maintenance(
+        self,
+        choice: DockerMaintenanceChoice,
+    ) -> tuple[str, RestartAction]:
+        """Prepare exactly the maintenance action selected by an administrator."""
+
+        if choice is DockerMaintenanceChoice.RESTART_ONLY:
+            return await self.prepare_restart_only()
+        return await self.prepare_update_and_restart()
 
     def _save_manual_handoff(
         self,
@@ -231,16 +329,6 @@ class DockerUpdateService:
                 "docker container restart failed; falling back to process restart"
             )
             await self._restart_process()
-
-    async def _prepare_restart_without_image_check(self) -> tuple[str, RestartAction]:
-        action = await self._ordinary_restart_action()
-        if action == "docker":
-            return (
-                "正在重启机器人容器。\n"
-                "当前配置未启用重启前镜像检查；将直接重启当前 Docker 容器。",
-                action,
-            )
-        return "正在重启机器人进程。", action
 
     async def _ordinary_restart_action(self) -> RestartAction:
         socket_path = str(self._config.docker_socket_path).strip()

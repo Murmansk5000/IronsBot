@@ -5,11 +5,18 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from ironsbot.services.seer.asset_diagnostics import (
+    AssetProgress,
+    asset_stage,
+    asset_wait,
+    shared_asset_progress,
+)
 from ironsbot.services.seer.images import (
     ImageKind,
     ImageSourceError,
@@ -23,10 +30,12 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from ironsbot.config.models.seer import RenderConfig
-    from ironsbot.services.seer.images import SeerImageSource
+    from ironsbot.core.tasks import TaskSpawner
+    from ironsbot.services.seer.images import SeerImageRequestSource, SeerImageSource
 
 
 _NEGATIVE_STATUS_CODES = frozenset({404, 410})
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,23 +46,31 @@ class SeerAssetStoreLimits:
     negative_ttl_seconds: float
 
 
+@dataclass(frozen=True, slots=True)
+class _SharedAsset:
+    task: asyncio.Task[bytes]
+    progress: AssetProgress
+
+
 class SeerAssetStore:
     """Cache image fetches with bounded memory, verified disk, and singleflight."""
 
     def __init__(
         self,
-        source: SeerImageSource,
+        source: SeerImageRequestSource,
         cache_dir: Path,
         limits: SeerAssetStoreLimits,
+        *,
+        spawn: TaskSpawner,
     ) -> None:
         self._source = source
+        self._spawn = spawn
         self._memory = _MemoryAssetCache(limits.memory_max_size_bytes)
         self._disk = VerifiedFileCache(cache_dir, limits.disk_max_size_bytes)
         self._network = asyncio.Semaphore(limits.max_network_concurrent)
         self._negative_ttl_seconds = limits.negative_ttl_seconds
         self._negative: dict[str, float] = {}
-        self._inflight: dict[str, asyncio.Future[bytes]] = {}
-        self._inflight_lock = asyncio.Lock()
+        self._inflight: dict[str, _SharedAsset] = {}
 
     async def fetch(
         self,
@@ -62,15 +79,33 @@ class SeerAssetStore:
         *,
         fallback: bool = True,
     ) -> bytes:
-        cache_key = _cache_key("image", kind, key, str(fallback))
-        return await self._get_or_fetch(
-            cache_key,
-            lambda: self._source.fetch(kind, key, fallback=fallback),
-        )
+        return await self._fetch_from(self._source, kind, key, fallback=fallback)
 
-    async def fetch_url(self, url: str) -> bytes:
-        cache_key = _cache_key("url", url)
-        return await self._get_or_fetch(cache_key, lambda: self._source.fetch_url(url))
+    def bind(self, source: SeerImageRequestSource) -> SeerImageSource:
+        """Reuse storage and concurrency limits with an immutable request source."""
+        return _BoundAssetSource(self, source)
+
+    async def _fetch_from(
+        self,
+        source: SeerImageRequestSource,
+        kind: ImageKind,
+        key: str,
+        *,
+        fallback: bool,
+    ) -> bytes:
+        request = source.prepare(kind, key, fallback=fallback)
+        cache_key = _cache_key(
+            "prepared-image-v3-decoded",
+            request.identity,
+            kind,
+            key,
+        )
+        try:
+            return await self._get_or_fetch(cache_key, request.fetch)
+        except ImageSourceError:
+            if request.fallback is None:
+                raise
+            return request.fallback()
 
     async def _get_or_fetch(
         self,
@@ -78,12 +113,11 @@ class SeerAssetStore:
         fetch: Callable[[], Awaitable[bytes]],
     ) -> bytes:
         if (asset := self._memory.get(cache_key)) is not None:
+            logger.debug("Seer asset memory hit: asset=%s", cache_key[:12])
             return asset
         if self._is_negative(cache_key):
+            asset_stage("缺失缓存")
             raise ImageSourceStatusError(404, "cached missing image")
-        if (asset := await asyncio.to_thread(self._disk.get, cache_key)) is not None:
-            self._memory.put(cache_key, asset)
-            return asset
         return await self._await_shared_fetch(cache_key, fetch)
 
     async def _await_shared_fetch(
@@ -91,33 +125,45 @@ class SeerAssetStore:
         cache_key: str,
         fetch: Callable[[], Awaitable[bytes]],
     ) -> bytes:
-        async with self._inflight_lock:
-            future = self._inflight.get(cache_key)
-            if future is None:
-                future = asyncio.get_running_loop().create_future()
-                future.add_done_callback(_consume_future_exception)
-                self._inflight[cache_key] = future
-                is_owner = True
-            else:
-                is_owner = False
-        if not is_owner:
-            return await asyncio.shield(future)
+        shared = self._inflight.get(cache_key)
+        if shared is None:
+            progress = AssetProgress(cache_key[:12])
+            token = shared_asset_progress.set(progress)
+            waiter_token = asset_wait.set(None)
+            try:
+                task = self._spawn(
+                    self._load_or_fetch(cache_key, fetch),
+                    name=f"seer-asset:{cache_key}",
+                )
+            finally:
+                asset_wait.reset(waiter_token)
+                shared_asset_progress.reset(token)
+            shared = _SharedAsset(task, progress)
+            self._inflight[cache_key] = shared
+            task.add_done_callback(lambda done: self._finish_fetch(cache_key, done))
+        if (waiter := asset_wait.get()) is not None:
+            waiter.progress = shared.progress
+            waiter.task = shared.task
+        return await asyncio.shield(shared.task)
 
-        try:
-            asset = await self._fetch_and_store(cache_key, fetch)
-        except asyncio.CancelledError:
-            future.cancel()
-            raise
-        except BaseException as error:
-            future.set_exception(error)
-            raise
-        else:
-            future.set_result(asset)
+    def _finish_fetch(self, cache_key: str, task: asyncio.Task[bytes]) -> None:
+        shared = self._inflight.get(cache_key)
+        if shared is not None and shared.task is task:
+            self._inflight.pop(cache_key)
+        if not task.cancelled():
+            task.exception()
+
+    async def _load_or_fetch(
+        self,
+        cache_key: str,
+        fetch: Callable[[], Awaitable[bytes]],
+    ) -> bytes:
+        asset_stage("磁盘缓存读取")
+        if (asset := await asyncio.to_thread(self._disk.get, cache_key)) is not None:
+            logger.debug("Seer asset disk hit: asset=%s", cache_key[:12])
+            self._memory.put(cache_key, asset)
             return asset
-        finally:
-            async with self._inflight_lock:
-                if self._inflight.get(cache_key) is future:
-                    self._inflight.pop(cache_key, None)
+        return await self._fetch_and_store(cache_key, fetch)
 
     async def _fetch_and_store(
         self,
@@ -125,7 +171,9 @@ class SeerAssetStore:
         fetch: Callable[[], Awaitable[bytes]],
     ) -> bytes:
         try:
+            asset_stage("下载名额排队")
             async with self._network:
+                asset_stage("上游请求")
                 asset = await fetch()
         except ImageSourceStatusError as error:
             if error.status_code in _NEGATIVE_STATUS_CODES:
@@ -139,6 +187,7 @@ class SeerAssetStore:
             raise ImageSourceError("图片响应为空")
         self._negative.pop(cache_key, None)
         self._memory.put(cache_key, asset)
+        asset_stage("缓存写入")
         await asyncio.to_thread(self._disk.put, cache_key, asset)
         return asset
 
@@ -150,6 +199,15 @@ class SeerAssetStore:
             return True
         self._negative.pop(cache_key, None)
         return False
+
+
+@dataclass(frozen=True, slots=True)
+class _BoundAssetSource:
+    store: SeerAssetStore
+    source: SeerImageRequestSource
+
+    async def fetch(self, kind: ImageKind, key: str, *, fallback: bool = True) -> bytes:
+        return await self.store._fetch_from(self.source, kind, key, fallback=fallback)
 
 
 class _MemoryAssetCache:
@@ -182,16 +240,12 @@ def _cache_key(*parts: str) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _consume_future_exception(future: asyncio.Future[bytes]) -> None:
-    if future.cancelled():
-        return
-    _ = future.exception()
-
-
 def build_seer_asset_store(
-    source: SeerImageSource,
+    source: SeerImageRequestSource,
     cache_dir: Path,
     render_config: RenderConfig,
+    *,
+    spawn: TaskSpawner,
 ) -> SeerAssetStore:
     """Build the shared Seer image asset port from application configuration."""
     return SeerAssetStore(
@@ -201,10 +255,9 @@ def build_seer_asset_store(
             memory_max_size_bytes=(
                 render_config.asset_memory_max_size_mb * 1024 * 1024
             ),
-            disk_max_size_bytes=(
-                render_config.asset_cache_max_size_mb * 1024 * 1024
-            ),
+            disk_max_size_bytes=(render_config.asset_cache_max_size_mb * 1024 * 1024),
             max_network_concurrent=render_config.asset_fetch_max_concurrent,
             negative_ttl_seconds=render_config.asset_negative_ttl_seconds,
         ),
+        spawn=spawn,
     )

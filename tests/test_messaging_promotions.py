@@ -1,11 +1,29 @@
 from __future__ import annotations
 
-from ironsbot.core.features import FeatureConfig
-from ironsbot.core.messaging import MessageTarget
-from ironsbot.services.messaging.promotions import (
-    fire_manual_ad_enabled_for_target,
+from ironsbot.config.models.features import FeatureConfig
+from ironsbot.core.outbound import OutboundMessage, TextPart
+from ironsbot.core.platform import ConversationRef, Platform
+from ironsbot.services.messaging.proactive_delivery import (
+    append_push_promotions,
 )
+from tests.helpers.promotions import FIRE_MANUAL_PROMOTION, FIRE_MANUAL_PROMOTIONS
 from tests.helpers.runtime import build_test_runtime
+
+
+def _message_text(message: OutboundMessage) -> str:
+    return "".join(part.text for part in message.parts if isinstance(part, TextPart))
+
+
+def _with_promotions(
+    features: object,
+    conversation: ConversationRef,
+) -> OutboundMessage:
+    return append_push_promotions(
+        OutboundMessage((TextPart("正文"),)),
+        conversation=conversation,
+        features=features,  # type: ignore[arg-type]
+        promotions=FIRE_MANUAL_PROMOTIONS,
+    )
 
 
 def test_fire_manual_push_attachment_is_independent_from_ai_intents() -> None:
@@ -26,36 +44,49 @@ def test_fire_manual_push_attachment_is_independent_from_ai_intents() -> None:
         )
     ).features
 
-    assert not fire_manual_ad_enabled_for_target(
-        ai_only,
-        MessageTarget("group", 1001),
+    assert FIRE_MANUAL_PROMOTION.message not in _message_text(
+        _with_promotions(
+            ai_only,
+            ConversationRef(Platform.ONEBOT, "group", "1001"),
+        )
     )
-    assert not fire_manual_ad_enabled_for_target(
-        ai_only,
-        MessageTarget("private", 2001),
+    assert FIRE_MANUAL_PROMOTION.message not in _message_text(
+        _with_promotions(
+            ai_only,
+            ConversationRef(Platform.ONEBOT, "private", "2001"),
+        )
     )
-    assert fire_manual_ad_enabled_for_target(
-        explicit_ad,
-        MessageTarget("group", 1001),
+    assert FIRE_MANUAL_PROMOTION.message in _message_text(
+        _with_promotions(
+            explicit_ad,
+            ConversationRef(Platform.ONEBOT, "group", "1001"),
+        )
     )
-    assert fire_manual_ad_enabled_for_target(
-        explicit_ad,
-        MessageTarget("private", 2001),
+    assert FIRE_MANUAL_PROMOTION.message in _message_text(
+        _with_promotions(
+            explicit_ad,
+            ConversationRef(Platform.ONEBOT, "private", "2001"),
+        )
     )
 
 
-def test_fire_manual_push_attachment_respects_all_bundle_and_not_superuser_bypass(
-) -> None:
+def test_fire_manual_push_attachment_respects_all_bundle_and_not_superuser_bypass() -> (
+    None
+):
     features = build_test_runtime(
         feature_config=FeatureConfig(user_policy={"2001": ["all"]}),
         superuser_ids=(1002,),
     ).features
 
-    assert fire_manual_ad_enabled_for_target(
-        features,
-        MessageTarget("private", 2001),
+    assert FIRE_MANUAL_PROMOTION.message in _message_text(
+        _with_promotions(
+            features,
+            ConversationRef(Platform.ONEBOT, "private", "2001"),
+        )
     )
-    assert not fire_manual_ad_enabled_for_target(
-        features,
-        MessageTarget("private", 1002),
+    assert FIRE_MANUAL_PROMOTION.message not in _message_text(
+        _with_promotions(
+            features,
+            ConversationRef(Platform.ONEBOT, "private", "1002"),
+        )
     )

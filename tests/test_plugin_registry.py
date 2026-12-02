@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import os
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import nonebot
-import tomli
+import tomllib
 
 if TYPE_CHECKING:
-    from nonebot.internal.driver import Driver
+    from ironsbot.config.models.operations import StartupConfig
+    from ironsbot.services.operations.startup import StartupNoticeService
 
 ROOT = Path(__file__).resolve().parents[1]
 os.environ["APP_CONFIG_PATH"] = str(ROOT / "config.example.toml")
@@ -19,15 +22,19 @@ try:
 except ValueError:
     nonebot.init()
 
-from ironsbot.plugins.onebot.ai import command_descriptors as ai_chat_commands
-from ironsbot.plugins.onebot.ai.intent import command_descriptors as ai_intent_commands
-
 from ironsbot.app.lifecycle import ApplicationLifecycle, TaskOwner
 from ironsbot.config.models.settings import Settings
 from ironsbot.core.features import Feature
-from ironsbot.runtime.plugins import (
+from ironsbot.core.plugin_install import (
     OPTIONAL_PRIVATE_FEATURES,
     validate_plugin_contributions,
+)
+from ironsbot.plugins.onebot.startup_notice import (
+    plugin_contribution as startup_notice_plugin_contribution,
+)
+from ironsbot.services.ai.command_contracts import (
+    ai_chat_command_contracts,
+    ai_intent_command_contracts,
 )
 from tests.helpers.plugin_registry import build_test_plugin_registry
 
@@ -51,7 +58,7 @@ def test_plugin_contributions_cover_feature_ownership() -> None:
     assert len(DEFINITIONS_BY_ID) == len(DEFINITIONS)
 
 
-def test_manifest_sendpic_owns_its_command_descriptors() -> None:
+def test_manifest_sendpic_owns_its_command_contracts() -> None:
     contribution = DEFINITIONS_BY_ID["sendpic"]
 
     assert contribution.features == frozenset({Feature.IMAGE})
@@ -74,7 +81,7 @@ def test_manifest_blacklist_owns_its_feature() -> None:
     assert contribution.commands == ()
 
 
-def test_manifest_red_packet_owns_its_passive_matchers() -> None:
+def test_manifest_red_packet_declares_passive_service_availability() -> None:
     contribution = DEFINITIONS_BY_ID["red_packet_notice"]
 
     assert contribution.features == frozenset()
@@ -88,14 +95,14 @@ def test_manifest_fire_manual_ad_owns_its_feature() -> None:
     assert contribution.commands == ()
 
 
-def test_manifest_help_hint_owns_its_passive_matcher() -> None:
-    contribution = DEFINITIONS_BY_ID["help_hint"]
+def test_manifest_poke_reply_declares_passive_service_availability() -> None:
+    contribution = DEFINITIONS_BY_ID["poke_reply"]
 
     assert contribution.features == frozenset()
     assert contribution.commands == ()
 
 
-def test_manifest_rank_help_owns_its_command_descriptors() -> None:
+def test_manifest_rank_help_owns_its_command_contracts() -> None:
     contribution = DEFINITIONS_BY_ID["rank_help"]
 
     assert contribution.features == frozenset({Feature.SEER_RANK})
@@ -116,7 +123,7 @@ def test_manifest_team_audit_owns_its_feature_and_lifecycle() -> None:
     assert contribution.features == frozenset({Feature.TEAM_AUDIT})
     assert contribution.commands == ()
     assert [name for name, _hook in contribution.hooks.bot_connect] == [
-        "team_audit_followups"
+        "team_audit_recovery"
     ]
 
 
@@ -142,12 +149,12 @@ def test_manifest_activity_owns_its_commands_and_schedule() -> None:
     ]
 
 
-def test_manifest_data_sync_owns_its_commands_and_schedule() -> None:
+def test_manifest_data_sync_owns_only_its_onebot_commands() -> None:
     contribution = DEFINITIONS_BY_ID["db_sync"]
 
     assert contribution.commands
     assert {command.plugin_id for command in contribution.commands} == {"db_sync"}
-    assert [name for name, _hook in contribution.hooks.startup] == ["db_sync"]
+    assert contribution.hooks.startup == ()
 
 
 def test_manifest_bilibili_owns_its_commands_and_lifecycle() -> None:
@@ -171,9 +178,10 @@ def test_manifest_messaging_owns_its_commands_and_schedule() -> None:
         {
             Feature.TEXT,
             Feature.TEXT_PUSH,
-            Feature.WEB_ACTIVITY_LINK,
-            Feature.WEB_ACTIVITY_PUSH,
+            Feature.WEB_ACTIVITY,
+            Feature.WEB_ACTIVITY,
             Feature.SEERINFO,
+            Feature.PUSH_TOPICS,
         }
     )
     assert {command.plugin_id for command in contribution.commands} == {"messaging"}
@@ -184,10 +192,10 @@ def test_manifest_ai_chat_owns_its_features_and_commands() -> None:
     contribution = DEFINITIONS_BY_ID["ai_chat"]
 
     assert contribution.features == frozenset({Feature.AI_CHAT, Feature.ADMIN_NOTICE})
-    assert contribution.commands == ()
-    assert {command.plugin_id for command in ai_chat_commands(enabled=True)} == {
-        "ai_chat"
-    }
+    assert contribution.commands == ai_chat_command_contracts(enabled=False)
+    assert {
+        command.plugin_id for command in ai_chat_command_contracts(enabled=True)
+    } == {"ai_chat"}
 
 
 def test_manifest_ai_intent_owns_its_features_and_commands() -> None:
@@ -201,10 +209,52 @@ def test_manifest_ai_intent_owns_its_features_and_commands() -> None:
         }
     )
     assert contribution.commands == ()
-    enabled_settings = Settings.model_validate({"ai": {"api_key": "test"}})
-    assert {command.plugin_id for command in ai_intent_commands(enabled_settings)} == {
-        "ai_intent"
-    }
+    assert not ai_intent_command_contracts(
+        Settings.model_validate(
+            {
+                "ai": {
+                    "providers": {
+                        "test": {
+                            "api_key": "test",
+                            "base_url": "https://example.test/v1",
+                            "models": ["test-model"],
+                        }
+                    }
+                }
+            }
+        )
+    )
+    enabled_settings = Settings.model_validate(
+        {
+            "promotions": {
+                "manual": {
+                    "feature": "fire_manual_ad",
+                    "text": "手册：{url}",
+                }
+            },
+            "ai": {
+                "providers": {
+                    "test": {
+                        "api_key": "test",
+                        "base_url": "https://example.test/v1",
+                        "models": ["test-model"],
+                    }
+                },
+                "intent_actions": {
+                    "manual": {
+                        "feature": "ai_intent_fire_manual",
+                        "keywords": ["手册"],
+                        "action": "promotion",
+                        "promotion": "manual",
+                        "intent": "判断用户是否索要手册链接。",
+                    }
+                },
+            },
+        }
+    )
+    assert {
+        command.plugin_id for command in ai_intent_command_contracts(enabled_settings)
+    } == {"ai_intent"}
 
 
 def test_manifest_server_status_owns_its_commands_and_feature() -> None:
@@ -256,6 +306,20 @@ def test_manifest_startup_notice_owns_its_lifecycle() -> None:
     ]
 
 
+def test_startup_notice_uses_only_shared_first_ready_hook() -> None:
+    base = DEFINITIONS_BY_ID["startup_notice"]
+    contribution = startup_notice_plugin_contribution(
+        service=cast("StartupNoticeService", object()),
+        config=cast("StartupConfig", object()),
+    )
+
+    assert base.hooks.startup == ()
+    assert contribution.hooks.startup == ()
+    assert [name for name, _hook in contribution.hooks.first_bot_connect] == [
+        "startup_notice"
+    ]
+
+
 def test_manifest_headless_runtime_owns_its_lifecycle() -> None:
     contribution = DEFINITIONS_BY_ID["headless_seer"]
 
@@ -273,18 +337,10 @@ def test_manifest_scheduled_restart_owns_its_lifecycle() -> None:
     ]
 
 
-def test_manifest_scheduler_owns_its_lifecycle() -> None:
-    contribution = DEFINITIONS_BY_ID["scheduler"]
-
-    assert contribution.commands == ()
-    assert [name for name, _hook in contribution.hooks.startup] == ["scheduler"]
-    assert [name for name, _hook in contribution.hooks.shutdown] == ["scheduler"]
-
-
-def test_manifest_contributions_follow_the_legacy_bridge() -> None:
+def test_contributions_follow_the_production_factory_order() -> None:
     plugin_ids = tuple(definition.id for definition in DEFINITIONS)
 
-    assert plugin_ids[0] == "scheduler"
+    assert plugin_ids[:2] == ("clock_startup_check", "seer_query")
     assert plugin_ids.index("seer_query") < plugin_ids.index("bilibili")
     assert plugin_ids.index("bilibili") < plugin_ids.index("messaging")
     assert plugin_ids.index("messaging") < plugin_ids.index("ai_chat")
@@ -296,20 +352,19 @@ def test_manifest_contributions_follow_the_legacy_bridge() -> None:
 
 def test_contributions_define_the_lifecycle_order() -> None:
     lifecycle = ApplicationLifecycle.from_contributions(
-        cast("Driver", object()),
         DEFINITIONS,
         task_owner=TaskOwner(),
     )
 
     assert [name for name, _hook in lifecycle.startup_hooks] == [
-        "scheduler",
+        "render_crash_capture",
         "local_rank_jobs",
         "rank_page_jobs",
         "bilibili_monitor_jobs",
         "messaging",
         "docker_update",
-        "db_sync",
         "lucky_skin_window_schedule",
+        "team_audit_followups",
         "team_resource_jobs",
         "activity_reminder_jobs",
         "headless_reconnect_jobs",
@@ -317,229 +372,62 @@ def test_contributions_define_the_lifecycle_order() -> None:
         "scheduled_restart_jobs",
     ]
     assert [name for name, _hook in lifecycle.shutdown_hooks] == [
-        "scheduler",
+        "push_topics",
+        "team_audit_followups",
         "headless_seer",
     ]
     assert [name for name, _hook in lifecycle.first_bot_connect_hooks] == [
+        "clock_startup_check",
         "render_crash_report",
         "bilibili_check",
         "startup_notice",
         "headless_seer_check",
     ]
     assert [name for name, _hook in lifecycle.bot_connect_hooks] == [
-        "team_audit_followups",
+        "team_audit_recovery",
     ]
 
 
-def test_internal_plugins_use_only_the_matcher_registry() -> None:
-    forbidden_imports = {
-        "MatcherGroup",
-        "PluginMetadata",
-        "on_command",
-        "on_fullmatch",
-        "on_message",
-        "on_notice",
-    }
-    violations: list[str] = []
+def test_contribution_shutdown_executes_in_reverse_registration_order() -> None:
+    lifecycle = ApplicationLifecycle.from_contributions(
+        DEFINITIONS,
+        task_owner=TaskOwner(),
+    )
+    executed: list[str] = []
 
+    def record(name: str) -> None:
+        executed.append(name)
+
+    lifecycle.shutdown_hooks = tuple(
+        (name, partial(record, name)) for name, _hook in lifecycle.shutdown_hooks
+    )
+    asyncio.run(lifecycle.shutdown())
+    assert executed == [
+        "headless_seer",
+        "team_audit_followups",
+        "push_topics",
+    ]
+
+
+def test_internal_plugins_have_no_framework_imports_or_native_handlers() -> None:
+    violations: list[str] = []
     for path in sorted((ROOT / "ironsbot" / "plugins").rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module in {
-                "nonebot",
-                "nonebot.plugin",
-                "nonebot.plugin.on",
-            }:
-                imported = forbidden_imports.intersection(
-                    alias.name for alias in node.names
-                )
-                if path in {
-                    ROOT / "ironsbot" / "plugins" / "onebot" / "bootstrap.py",
-                        ROOT
-                        / "ironsbot"
-                        / "plugins"
-                        / "onebot"
-                        / "about"
-                        / "__init__.py",
-                        ROOT
-                        / "ironsbot"
-                        / "plugins"
-                        / "onebot"
-                        / "help"
-                        / "__init__.py",
-                        ROOT
-                        / "ironsbot"
-                        / "plugins"
-                        / "onebot"
-                        / "help"
-                        / "hint.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "sendpic"
-                    / "__init__.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "pet_config"
-                    / "__init__.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "messaging"
-                    / "blacklist.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "messaging"
-                    / "__init__.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "messaging"
-                    / "meeting.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "messaging"
-                    / "red_packet.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "bilibili"
-                    / "__init__.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "ai"
-                    / "__init__.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "ai"
-                    / "intent.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "fire_manual_ad"
-                    / "__init__.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "seer"
-                    / "rank_help"
-                    / "__init__.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "seer"
-                    / "query"
-                    / "__init__.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "lucky_skin_window.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "team_audit.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "team_resource.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "activity"
-                    / "__init__.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "operations"
-                    / "db_sync.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "operations"
-                    / "docker_update.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "operations"
-                    / "server_status.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "startup_notice"
-                    / "__init__.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "headless_seer_notice"
-                    / "__init__.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "headless_seer_runtime"
-                    / "__init__.py",
-                    ROOT
-                    / "ironsbot"
-                    / "plugins"
-                    / "onebot"
-                    / "scheduled_restart"
-                    / "__init__.py",
-                        ROOT
-                        / "ironsbot"
-                        / "plugins"
-                        / "onebot"
-                        / "scheduler"
-                        / "__init__.py",
-                } and imported == {"PluginMetadata"}:
-                    continue
-                if imported:
-                    violations.append(
-                        f"{path.relative_to(ROOT)} imports {sorted(imported)}"
-                    )
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "nonebot"
-                and node.func.attr in forbidden_imports
-            ):
-                violations.append(
-                    f"{path.relative_to(ROOT)} calls nonebot.{node.func.attr}"
-                )
-
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            imports = (
+                (node.module or "",)
+                if isinstance(node, ast.ImportFrom)
+                else tuple(alias.name for alias in node.names)
+                if isinstance(node, ast.Import)
+                else ()
+            )
+            if any(name.startswith("nonebot") for name in imports):
+                violations.append(f"{path.relative_to(ROOT)}:{node.lineno}")
     assert violations == []
 
 
 def test_pyproject_does_not_define_plugin_loading_lists() -> None:
-    pyproject = tomli.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    nonebot_config = pyproject["tool"]["nonebot"]
-
-    assert nonebot_config.get("plugin_dirs") == []
-    assert nonebot_config.get("builtin_plugins") == []
-    assert "plugins" not in nonebot_config
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "nonebot" not in pyproject["tool"]

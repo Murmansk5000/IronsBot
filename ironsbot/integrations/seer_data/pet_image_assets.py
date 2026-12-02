@@ -7,6 +7,7 @@ import asyncio
 from typing import TYPE_CHECKING
 
 from ironsbot.services.seer.images import to_data_uri
+from ironsbot.services.seer.render_assets import RenderAssetSession
 from ironsbot.services.seer.rendering.pet_image_assets import PetImageAssets
 
 if TYPE_CHECKING:
@@ -26,14 +27,18 @@ async def load_pet_image_assets(
     distinct_type_ids = tuple(sorted({id_ for id_ in type_ids if id_ > 0}))
     values = await asyncio.gather(
         *(
-            images.fetch("pet_head", str(resource_id))
+            images.fetch("pet_head", str(resource_id), fallback=False)
             for resource_id in distinct_resource_ids
         ),
-        *(images.fetch("element_type", str(type_id)) for type_id in distinct_type_ids),
+        *(
+            images.fetch("element_type", str(type_id), fallback=False)
+            for type_id in distinct_type_ids
+        ),
     )
     head_values = values[: len(distinct_resource_ids)]
     type_values = values[len(distinct_resource_ids) :]
     return PetImageAssets(
+        complete=not isinstance(images, RenderAssetSession) or images.complete,
         pet_heads=tuple(
             (resource_id, to_data_uri(value))
             for resource_id, value in zip(

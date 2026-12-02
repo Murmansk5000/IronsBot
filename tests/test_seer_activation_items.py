@@ -5,7 +5,7 @@ from typing import Any, cast
 from pytest import MonkeyPatch
 
 from ironsbot.integrations.seer_data.pet_info_repository import _load_activation_items
-from ironsbot.services.seer.rendering.pet_info_models import PetItemPriceSnapshot
+from ironsbot.services.seer.pet_info_views import PetItemPriceSnapshot
 
 SPECIAL_SKILL_ITEM_ID = 1728277
 
@@ -28,9 +28,11 @@ def test_special_skill_uses_shop_item_when_upstream_item_is_missing(
     )
     monkeypatch.setattr(
         "ironsbot.integrations.seer_data.pet_info_repository._load_item_exchange_prices",
-        lambda _session, item_ids: {SPECIAL_SKILL_ITEM_ID: (price,)}
-        if set(item_ids) == {SPECIAL_SKILL_ITEM_ID}
-        else {},
+        lambda _session, item_ids: (
+            {SPECIAL_SKILL_ITEM_ID: (price,)}
+            if set(item_ids) == {SPECIAL_SKILL_ITEM_ID}
+            else {}
+        ),
     )
 
     items = _load_activation_items(cast("Any", object()), [link])

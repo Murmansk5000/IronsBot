@@ -7,6 +7,7 @@ Business services must not assume an ID is a QQ number.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
@@ -23,9 +24,31 @@ class Platform(str, Enum):
 
 ConversationKind = Literal["private", "group", "channel", "guild"]
 ActorKind = Literal["user", "member"]
+ActorPrincipalKind = Literal[
+    "qq",
+    "configured_user",
+    "official_union",
+    "official_endpoint",
+]
+ConversationPrincipalKind = Literal[
+    "qq_group",
+    "configured_group",
+    "official_group",
+    "conversation",
+]
+
+
+def reference_digest(value: str) -> str:
+    """Return a stable diagnostic label without exposing a transport ID."""
+
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
 
 
 class PlatformReferenceError(ValueError):
+    @classmethod
+    def empty_account_id(cls) -> PlatformReferenceError:
+        return cls("account id must not be empty")
+
     @classmethod
     def empty_actor_id(cls) -> PlatformReferenceError:
         return cls("actor id must not be empty")
@@ -67,8 +90,28 @@ class PlatformReferenceError(ValueError):
         return cls("actor and conversation platforms must match")
 
     @classmethod
+    def actor_conversation_account_mismatch(cls) -> PlatformReferenceError:
+        return cls("actor and conversation accounts must match")
+
+    @classmethod
     def mention_conversation_platform_mismatch(cls) -> PlatformReferenceError:
         return cls("direct mention and conversation platforms must match")
+
+    @classmethod
+    def mention_conversation_account_mismatch(cls) -> PlatformReferenceError:
+        return cls("direct mention and conversation accounts must match")
+
+    @classmethod
+    def private_conversation_requires_user_actor(cls) -> PlatformReferenceError:
+        return cls("private conversation requires an unscoped user actor")
+
+    @classmethod
+    def empty_union_identity(cls) -> PlatformReferenceError:
+        return cls("official union identity must contain at least one identifier")
+
+    @classmethod
+    def union_identity_requires_official_platform(cls) -> PlatformReferenceError:
+        return cls("official union identity requires the QQ Official platform")
 
 
 def _required_id(
@@ -83,11 +126,27 @@ def _required_id(
 
 
 @dataclass(frozen=True, slots=True)
+class BotAccountRef:
+    """A connected application account, never a user or sending endpoint."""
+
+    platform: Platform
+    id: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "id",
+            _required_id(self.id, error=PlatformReferenceError.empty_account_id),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ActorRef:
     platform: Platform
     id: str
     kind: ActorKind = "user"
     scope_id: str | None = None
+    account_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in {"user", "member"}:
@@ -97,6 +156,15 @@ class ActorRef:
             "id",
             _required_id(self.id, error=PlatformReferenceError.empty_actor_id),
         )
+        if self.account_id is not None:
+            object.__setattr__(
+                self,
+                "account_id",
+                _required_id(
+                    self.account_id,
+                    error=PlatformReferenceError.empty_account_id,
+                ),
+            )
         if self.scope_id is not None:
             object.__setattr__(
                 self,
@@ -117,6 +185,7 @@ class ConversationRef:
     platform: Platform
     kind: ConversationKind
     id: str
+    account_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in {"private", "group", "channel", "guild"}:
@@ -129,32 +198,152 @@ class ConversationRef:
                 error=PlatformReferenceError.empty_conversation_id,
             ),
         )
+        if self.account_id is not None:
+            object.__setattr__(
+                self,
+                "account_id",
+                _required_id(
+                    self.account_id,
+                    error=PlatformReferenceError.empty_account_id,
+                ),
+            )
 
 
 @dataclass(frozen=True, slots=True)
-class IncomingMessageRef:
+class OfficialUnionIdentity:
+    """Non-addressable cross-application identity evidence from Tencent."""
+
+    union_openid: str | None = None
+    union_user_account: str | None = None
+
+    def __post_init__(self) -> None:
+        union_openid = (self.union_openid or "").strip() or None
+        union_user_account = (self.union_user_account or "").strip() or None
+        if union_openid is None and union_user_account is None:
+            raise PlatformReferenceError.empty_union_identity()
+        object.__setattr__(self, "union_openid", union_openid)
+        object.__setattr__(self, "union_user_account", union_user_account)
+
+
+@dataclass(frozen=True, slots=True)
+class ActorPrincipal:
+    """Non-addressable owner of user-scoped business state."""
+
+    kind: ActorPrincipalKind
     id: str
-    actor: ActorRef
-    conversation: ConversationRef
-    text: str
-    direct_mentions: tuple[ActorRef, ...] = ()
-    reply_to_id: str | None = None
-    sequence: str | None = None
-    reply_deadline: datetime | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
             self,
             "id",
-            _required_id(self.id, error=PlatformReferenceError.empty_message_id),
+            _required_id(self.id, error=PlatformReferenceError.empty_actor_id),
         )
-        if self.actor.platform is not self.conversation.platform:
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationPrincipal:
+    """Non-addressable owner of conversation-scoped business state."""
+
+    kind: ConversationPrincipalKind
+    id: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "id",
+            _required_id(
+                self.id,
+                error=PlatformReferenceError.empty_conversation_id,
+            ),
+        )
+
+
+def private_conversation_for_actor(actor: ActorRef) -> ConversationRef:
+    """Build the direct-message conversation owned by one user actor."""
+
+    if actor.kind != "user" or actor.scope_id is not None:
+        raise PlatformReferenceError.private_conversation_requires_user_actor()
+    return ConversationRef(
+        actor.platform,
+        "private",
+        actor.id,
+        account_id=actor.account_id,
+    )
+
+
+def is_supported_message_actor(actor: ActorRef, conversation: ConversationRef) -> bool:
+    """Validate group/private identity shape, not actual platform membership."""
+
+    if actor.platform is not conversation.platform:
+        return False
+    if actor.account_id != conversation.account_id:
+        return False
+    if conversation.kind == "group":
+        return actor.kind == "user" or actor.scope_id == conversation.id
+    if conversation.kind == "private":
+        return actor.kind == "user" and actor.id == conversation.id
+    return False
+
+
+def validate_reply_deadline(deadline: datetime | None) -> None:
+    """Require comparable instants at both sides of the transport boundary."""
+
+    if deadline is not None and (
+        deadline.tzinfo is None or deadline.utcoffset() is None
+    ):
+        raise PlatformReferenceError.naive_reply_deadline()
+
+
+@dataclass(frozen=True, slots=True)
+class IncomingMessageRef:
+    """Platform-neutral reference and direct-input facts for one message.
+
+    ``platform`` and ``message_id`` are explicit instead of inferred or named
+    generically. This keeps a future official-platform adapter from treating a
+    transport message identifier as a OneBot integer by convention.
+    """
+
+    platform: Platform
+    actor: ActorRef
+    conversation: ConversationRef
+    message_id: str
+    text: str
+    direct_mentions: tuple[ActorRef, ...] = ()
+    group_role: str | None = None
+    reply_to_id: str | None = None
+    sequence: str | None = None
+    reply_deadline: datetime | None = None
+    official_union_identity: OfficialUnionIdentity | None = None
+    reply_reference_ids: tuple[str, ...] = ()
+    quoted_content: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "message_id",
+            _required_id(
+                self.message_id,
+                error=PlatformReferenceError.empty_message_id,
+            ),
+        )
+        if (
+            self.platform is not self.actor.platform
+            or self.platform is not self.conversation.platform
+        ):
             raise PlatformReferenceError.actor_conversation_platform_mismatch()
+        if self.actor.account_id != self.conversation.account_id:
+            raise PlatformReferenceError.actor_conversation_account_mismatch()
         if any(
-            mention.platform is not self.conversation.platform
-            for mention in self.direct_mentions
+            mention.platform is not self.platform for mention in self.direct_mentions
         ):
             raise PlatformReferenceError.mention_conversation_platform_mismatch()
+        if any(
+            mention.account_id != self.conversation.account_id
+            for mention in self.direct_mentions
+        ):
+            raise PlatformReferenceError.mention_conversation_account_mismatch()
+        if self.group_role is not None:
+            object.__setattr__(self, "group_role", self.group_role.strip() or None)
         if self.reply_to_id is not None:
             object.__setattr__(
                 self,
@@ -173,11 +362,9 @@ class IncomingMessageRef:
                     error=PlatformReferenceError.empty_message_id,
                 ),
             )
+        validate_reply_deadline(self.reply_deadline)
         if (
-            self.reply_deadline is not None
-            and (
-                self.reply_deadline.tzinfo is None
-                or self.reply_deadline.utcoffset() is None
-            )
+            self.official_union_identity is not None
+            and self.platform is not Platform.QQ_OFFICIAL
         ):
-            raise PlatformReferenceError.naive_reply_deadline()
+            raise PlatformReferenceError.union_identity_requires_official_platform()

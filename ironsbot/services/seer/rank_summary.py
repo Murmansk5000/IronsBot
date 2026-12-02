@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Any
+from dataclasses import dataclass, replace
+from functools import partial
+from typing import Any, TypeVar
 
 from ironsbot.services.seer.rank_constants import (
     ACHIEVE_RANK_KEY,
@@ -13,6 +16,7 @@ from ironsbot.services.seer.rank_constants import (
     COUNTERMARK_RANK_KEY,
     COUNTERMARK_RANK_SUB_KEY,
     EXPERT_PEAK_USER_RANK_KEY,
+    MASTER_PEAK_USER_RANK_KEY,
     MOUNT_RANK_SUB_KEY,
     OUTFIT_PART_RANK_SUB_KEY,
     OUTFIT_RANK_KEY,
@@ -40,6 +44,38 @@ RunLookupJobs = Callable[
     Awaitable[dict[str, RankLookupResult]],
 ]
 _LOGGER = logging.getLogger("ironsbot.seer.rank_summary")
+SummaryT = TypeVar("SummaryT")
+
+
+@dataclass(frozen=True, slots=True)
+class _PeakRankLookupSpec:
+    id: str
+    title: str
+    score_name: str
+    key: int
+    sub_key: int
+    candidate_score: int | None
+    search_without_score: bool = False
+
+
+async def fetch_partial_rank_summary(
+    operation: Awaitable[SummaryT],
+    *,
+    progress: RankSummaryProgress,
+    timeout_seconds: float,
+    build_partial: Callable[[dict[str, RankLookupResult], str], SummaryT],
+) -> SummaryT:
+    """Recover completed boards on failure, without swallowing cancellation."""
+    try:
+        return await asyncio.wait_for(operation, timeout=timeout_seconds)
+    except Exception as error:  # noqa: BLE001
+        _LOGGER.warning(
+            "player rank summary interrupted: completed=%s last_started=%s",
+            tuple(progress.completed),
+            progress.current_title,
+            exc_info=True,
+        )
+        return build_partial(progress.completed, _format_rank_failure(error))
 
 
 def _display_rank_title(title: str) -> str:
@@ -101,7 +137,7 @@ async def _safe_find_pet_kind_rank(  # noqa: PLR0913
     game: Any,
     *,
     user_id: int,
-    pet_kind_count: int,
+    pet_kind_count: int | None,
     search_limit: int,
     find_pet_kind_rank: FindPetKindRank,
     errors: list[str] | None = None,
@@ -141,6 +177,7 @@ async def _find_current_peak_rank(  # noqa: PLR0913
     key: int,
     sub_key: int,
     candidate_score: int | None,
+    search_without_score: bool,
     progress: RankSummaryProgress | None,
     anchor_only: bool,
 ) -> RankLookupResult:
@@ -173,7 +210,7 @@ async def _find_current_peak_rank(  # noqa: PLR0913
         score_name=score_name,
         key=key,
         sub_key=sub_key,
-        search_limit=0,
+        search_limit=None if search_without_score else 0,
         progress=progress,
         anchor_only=anchor_only,
     )
@@ -183,7 +220,7 @@ async def fetch_book_breakdown_summary(  # noqa: PLR0913
     game: Any,
     user_id: int,
     *,
-    pet_kind_count: int = 0,
+    pet_kind_count: int | None = 0,
     skin_score: int | None = None,
     limit: int,
     find_pet_kind_rank: FindPetKindRank,
@@ -292,8 +329,10 @@ async def fetch_peak_season_rank_summary(  # noqa: PLR0913
     standard_score: int | None = None,
     wild_score: int | None = None,
     expert_score: int | None = None,
+    master_score: int | None = None,
     current_peak_sub_key: int | None,
     find_rank: FindRank,
+    modes: frozenset[str] | None = None,
     progress: RankSummaryProgress | None = None,
     anchor_only: bool = False,
     run_lookup_jobs: RunLookupJobs | None = None,
@@ -301,77 +340,77 @@ async def fetch_peak_season_rank_summary(  # noqa: PLR0913
     if current_peak_sub_key is None:
         return PeakSeasonRankSummary.empty()
 
-    jobs = (
-        PlayerRankLookupJob(
-            id="standard_peak",
-            title="竞技赛季榜",
-            key=STANDARD_PEAK_USER_RANK_KEY,
-            sub_key=current_peak_sub_key,
-            user_id=user_id,
-            target_score=standard_score,
-            operation=lambda: _find_current_peak_rank(
-                "standard_peak",
-                find_rank,
-                game,
-                user_id=user_id,
-                title="竞技赛季榜",
+    specs: list[_PeakRankLookupSpec] = []
+    if current_peak_sub_key is not None:
+        specs.extend(
+            (
+                _PeakRankLookupSpec(
+                    id="standard_peak",
+                    title="竞技赛季榜",
+                    score_name="段位分",
+                    key=STANDARD_PEAK_USER_RANK_KEY,
+                    sub_key=current_peak_sub_key,
+                    candidate_score=standard_score,
+                ),
+                _PeakRankLookupSpec(
+                    id="wild_peak",
+                    title="狂野赛季榜",
+                    score_name="段位分",
+                    key=WILD_PEAK_USER_RANK_KEY,
+                    sub_key=current_peak_sub_key,
+                    candidate_score=wild_score,
+                ),
+                _PeakRankLookupSpec(
+                    id="expert_peak",
+                    title="专家赛季榜",
+                    score_name="专家积分",
+                    key=EXPERT_PEAK_USER_RANK_KEY,
+                    sub_key=current_peak_sub_key,
+                    candidate_score=expert_score,
+                ),
+            )
+        )
+    if current_peak_sub_key is not None:
+        specs.append(
+            _PeakRankLookupSpec(
+                id="master_peak",
+                title="大师赛季榜",
                 score_name="段位分",
-                key=STANDARD_PEAK_USER_RANK_KEY,
+                key=MASTER_PEAK_USER_RANK_KEY,
                 sub_key=current_peak_sub_key,
-                candidate_score=standard_score,
-                progress=progress,
-                anchor_only=anchor_only,
-            ),
-        ),
+                candidate_score=master_score,
+                search_without_score=True,
+            )
+        )
+    jobs = tuple(
         PlayerRankLookupJob(
-            id="wild_peak",
-            title="狂野赛季榜",
-            key=WILD_PEAK_USER_RANK_KEY,
-            sub_key=current_peak_sub_key,
+            id=spec.id,
+            title=spec.title,
+            key=spec.key,
+            sub_key=spec.sub_key,
             user_id=user_id,
-            target_score=wild_score,
-            operation=lambda: _find_current_peak_rank(
-                "wild_peak",
+            target_score=spec.candidate_score,
+            operation=partial(
+                _find_current_peak_rank,
+                spec.id,
                 find_rank,
                 game,
                 user_id=user_id,
-                title="狂野赛季榜",
-                score_name="段位分",
-                key=WILD_PEAK_USER_RANK_KEY,
-                sub_key=current_peak_sub_key,
-                candidate_score=wild_score,
+                title=spec.title,
+                score_name=spec.score_name,
+                key=spec.key,
+                sub_key=spec.sub_key,
+                candidate_score=spec.candidate_score,
+                search_without_score=spec.search_without_score,
                 progress=progress,
                 anchor_only=anchor_only,
             ),
-        ),
-        PlayerRankLookupJob(
-            id="expert_peak",
-            title="专家赛季榜",
-            key=EXPERT_PEAK_USER_RANK_KEY,
-            sub_key=current_peak_sub_key,
-            user_id=user_id,
-            target_score=expert_score,
-            operation=lambda: _find_current_peak_rank(
-                "expert_peak",
-                find_rank,
-                game,
-                user_id=user_id,
-                title="专家赛季榜",
-                score_name="专家积分",
-                key=EXPERT_PEAK_USER_RANK_KEY,
-                sub_key=current_peak_sub_key,
-                candidate_score=expert_score,
-                progress=progress,
-                anchor_only=anchor_only,
-            ),
-        ),
+        )
+        for spec in specs
+        if modes is None or spec.id.removesuffix("_peak") in modes
     )
-    results = await _run_lookup_jobs(jobs, run_lookup_jobs)
-    return PeakSeasonRankSummary(
-        standard=results["standard_peak"],
-        wild=results["wild_peak"],
-        expert=results["expert_peak"],
-    )
+    results = await _run_lookup_jobs(jobs, run_lookup_jobs, progress)
+    return PeakSeasonRankSummary.from_results(results)
 
 
 async def fetch_autocard_rank_summary(
@@ -398,7 +437,7 @@ async def fetch_player_rank_summary(  # noqa: PLR0913
     *,
     book_score: int | None = None,
     achieve_score: int | None = None,
-    pet_kind_count: int = 0,
+    pet_kind_count: int | None = 0,
     skin_score: int | None = None,
     book_breakdown_limit: int,
     find_rank: FindRank,
@@ -417,10 +456,19 @@ async def fetch_player_rank_summary(  # noqa: PLR0913
             user_id=user_id,
             target_score=book_score,
             operation=lambda: _safe_find_rank(
-                "book", find_rank, game, user_id=user_id, title="图鉴积分",
-                score_name="图鉴积分", score=book_score, key=BOOK_RANK_KEY,
-                sub_key=BOOK_RANK_SUB_KEY, target_score=book_score, errors=errors,
-                progress=progress, anchor_only=anchor_only,
+                "book",
+                find_rank,
+                game,
+                user_id=user_id,
+                title="图鉴积分",
+                score_name="图鉴积分",
+                score=book_score,
+                key=BOOK_RANK_KEY,
+                sub_key=BOOK_RANK_SUB_KEY,
+                target_score=book_score,
+                errors=errors,
+                progress=progress,
+                anchor_only=anchor_only,
             ),
         ),
         PlayerRankLookupJob(
@@ -431,10 +479,19 @@ async def fetch_player_rank_summary(  # noqa: PLR0913
             user_id=user_id,
             target_score=achieve_score,
             operation=lambda: _safe_find_rank(
-                "achieve", find_rank, game, user_id=user_id, title="成就点数",
-                score_name="成就点数", score=achieve_score, key=ACHIEVE_RANK_KEY,
-                sub_key=ACHIEVE_RANK_SUB_KEY, target_score=achieve_score,
-                errors=errors, progress=progress, anchor_only=anchor_only,
+                "achieve",
+                find_rank,
+                game,
+                user_id=user_id,
+                title="成就点数",
+                score_name="成就点数",
+                score=achieve_score,
+                key=ACHIEVE_RANK_KEY,
+                sub_key=ACHIEVE_RANK_SUB_KEY,
+                target_score=achieve_score,
+                errors=errors,
+                progress=progress,
+                anchor_only=anchor_only,
             ),
         ),
         PlayerRankLookupJob(
@@ -445,10 +502,14 @@ async def fetch_player_rank_summary(  # noqa: PLR0913
             user_id=user_id,
             target_score=pet_kind_count or None,
             operation=lambda: _safe_find_pet_kind_rank(
-                game, user_id=user_id, pet_kind_count=pet_kind_count,
+                game,
+                user_id=user_id,
+                pet_kind_count=pet_kind_count,
                 search_limit=book_breakdown_limit,
-                find_pet_kind_rank=find_pet_kind_rank, errors=errors,
-                progress=progress, anchor_only=anchor_only,
+                find_pet_kind_rank=find_pet_kind_rank,
+                errors=errors,
+                progress=progress,
+                anchor_only=anchor_only,
             ),
         ),
         PlayerRankLookupJob(
@@ -459,11 +520,20 @@ async def fetch_player_rank_summary(  # noqa: PLR0913
             user_id=user_id,
             target_score=skin_score,
             operation=lambda: _safe_find_rank(
-                "skin", find_rank, game, user_id=user_id, title="皮肤图鉴",
-                score_name="皮肤", score=skin_score, key=SKIN_RANK_KEY,
-                sub_key=SKIN_RANK_SUB_KEY, target_score=skin_score,
-                search_limit=book_breakdown_limit, errors=errors,
-                progress=progress, anchor_only=anchor_only,
+                "skin",
+                find_rank,
+                game,
+                user_id=user_id,
+                title="皮肤图鉴",
+                score_name="皮肤",
+                score=skin_score,
+                key=SKIN_RANK_KEY,
+                sub_key=SKIN_RANK_SUB_KEY,
+                target_score=skin_score,
+                search_limit=book_breakdown_limit,
+                errors=errors,
+                progress=progress,
+                anchor_only=anchor_only,
             ),
         ),
         PlayerRankLookupJob(
@@ -474,10 +544,18 @@ async def fetch_player_rank_summary(  # noqa: PLR0913
             user_id=user_id,
             target_score=None,
             operation=lambda: _safe_find_rank(
-                "countermark", find_rank, game, user_id=user_id, title="刻印图鉴",
-                score_name="刻印", key=COUNTERMARK_RANK_KEY,
-                sub_key=COUNTERMARK_RANK_SUB_KEY, search_limit=book_breakdown_limit,
-                errors=errors, progress=progress, anchor_only=anchor_only,
+                "countermark",
+                find_rank,
+                game,
+                user_id=user_id,
+                title="刻印图鉴",
+                score_name="刻印",
+                key=COUNTERMARK_RANK_KEY,
+                sub_key=COUNTERMARK_RANK_SUB_KEY,
+                search_limit=book_breakdown_limit,
+                errors=errors,
+                progress=progress,
+                anchor_only=anchor_only,
             ),
         ),
         PlayerRankLookupJob(
@@ -488,10 +566,18 @@ async def fetch_player_rank_summary(  # noqa: PLR0913
             user_id=user_id,
             target_score=None,
             operation=lambda: _safe_find_rank(
-                "outfit_suit", find_rank, game, user_id=user_id, title="套装图鉴",
-                score_name="套装", key=OUTFIT_RANK_KEY,
-                sub_key=OUTFIT_SUIT_RANK_SUB_KEY, search_limit=book_breakdown_limit,
-                errors=errors, progress=progress, anchor_only=anchor_only,
+                "outfit_suit",
+                find_rank,
+                game,
+                user_id=user_id,
+                title="套装图鉴",
+                score_name="套装",
+                key=OUTFIT_RANK_KEY,
+                sub_key=OUTFIT_SUIT_RANK_SUB_KEY,
+                search_limit=book_breakdown_limit,
+                errors=errors,
+                progress=progress,
+                anchor_only=anchor_only,
             ),
         ),
         PlayerRankLookupJob(
@@ -502,10 +588,18 @@ async def fetch_player_rank_summary(  # noqa: PLR0913
             user_id=user_id,
             target_score=None,
             operation=lambda: _safe_find_rank(
-                "outfit_part", find_rank, game, user_id=user_id, title="部件图鉴",
-                score_name="部件", key=OUTFIT_RANK_KEY,
-                sub_key=OUTFIT_PART_RANK_SUB_KEY, search_limit=book_breakdown_limit,
-                errors=errors, progress=progress, anchor_only=anchor_only,
+                "outfit_part",
+                find_rank,
+                game,
+                user_id=user_id,
+                title="部件图鉴",
+                score_name="部件",
+                key=OUTFIT_RANK_KEY,
+                sub_key=OUTFIT_PART_RANK_SUB_KEY,
+                search_limit=book_breakdown_limit,
+                errors=errors,
+                progress=progress,
+                anchor_only=anchor_only,
             ),
         ),
         PlayerRankLookupJob(
@@ -516,27 +610,25 @@ async def fetch_player_rank_summary(  # noqa: PLR0913
             user_id=user_id,
             target_score=None,
             operation=lambda: _safe_find_rank(
-                "mount", find_rank, game, user_id=user_id, title="座驾图鉴",
-                score_name="座驾", key=OUTFIT_RANK_KEY,
-                sub_key=MOUNT_RANK_SUB_KEY, search_limit=book_breakdown_limit,
-                errors=errors, progress=progress, anchor_only=anchor_only,
+                "mount",
+                find_rank,
+                game,
+                user_id=user_id,
+                title="座驾图鉴",
+                score_name="座驾",
+                key=OUTFIT_RANK_KEY,
+                sub_key=MOUNT_RANK_SUB_KEY,
+                search_limit=book_breakdown_limit,
+                errors=errors,
+                progress=progress,
+                anchor_only=anchor_only,
             ),
         ),
     )
-    results = await _run_lookup_jobs(jobs, run_lookup_jobs)
-    breakdown = BookBreakdownSummary(
+    results = await _run_lookup_jobs(jobs, run_lookup_jobs, progress)
+    return PlayerRankSummary.from_results(
+        results,
         pet_kind_count=pet_kind_count,
-        pet_kind=results["pet_kind"],
-        skin=results["skin"],
-        countermark=results["countermark"],
-        outfit_suit=results["outfit_suit"],
-        outfit_part=results["outfit_part"],
-        mount=results["mount"],
-    )
-    return PlayerRankSummary(
-        book=results["book"],
-        achieve=results["achieve"],
-        breakdown=breakdown,
         errors=tuple(errors),
     )
 
@@ -544,7 +636,24 @@ async def fetch_player_rank_summary(  # noqa: PLR0913
 async def _run_lookup_jobs(
     jobs: Sequence[PlayerRankLookupJob],
     runner: RunLookupJobs | None,
+    progress: RankSummaryProgress | None,
 ) -> dict[str, RankLookupResult]:
+    async def record(job: PlayerRankLookupJob) -> RankLookupResult:
+        try:
+            result = await job.operation()
+        except Exception as error:  # noqa: BLE001
+            _LOGGER.warning("player rank item failed: %s", job.id, exc_info=True)
+            result = RankLookupResult(
+                title=job.title,
+                score_name="",
+                score=job.target_score,
+                failure=_format_rank_failure(error),
+            )
+        if progress is not None:
+            progress.completed[job.id] = result
+        return result
+
+    tracked_jobs = tuple(replace(job, operation=partial(record, job)) for job in jobs)
     if runner is not None:
-        return await runner(jobs)
-    return {job.id: await job.operation() for job in jobs}
+        return await runner(tracked_jobs)
+    return {job.id: await job.operation() for job in tracked_jobs}

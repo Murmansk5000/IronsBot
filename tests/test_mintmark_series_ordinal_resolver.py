@@ -4,9 +4,11 @@ from sqlmodel import Session, SQLModel, create_engine
 
 from ironsbot.integrations.seer_data import getters, mintmark_series_resolvers
 from ironsbot.integrations.seer_data.orm import (
+    MintmarkAliasORM,
     MintmarkClassAliasORM,
     MintmarkSeriesMemberORM,
 )
+from ironsbot.integrations.seer_data.resolvers import AliasResolver
 
 
 def _make_session() -> Session:
@@ -45,6 +47,34 @@ def _add_mintmark(  # noqa: PLR0913
     session.add(universal_part)
 
 
+def test_database_alias_lookup_deduplicates_aliases_for_the_same_entity() -> None:
+    data_session = _make_session()
+    alias_session = _make_session()
+    mintmark_id = 45001
+    _add_mintmark(data_session, mintmark_id, "星光刻印", 75)
+    data_session.commit()
+    alias_session.add_all(
+        [
+            MintmarkAliasORM(name="星光", target_id=mintmark_id),
+            MintmarkAliasORM(name="星光刻印", target_id=mintmark_id),
+        ]
+    )
+    alias_session.commit()
+
+    resolution = (
+        AliasResolver(
+            MintmarkORM,
+            MintmarkAliasORM,
+        )
+        .alias_lookup({"seerapi": data_session, "aliases": alias_session})
+        .resolve_alias("星光")
+    )
+
+    assert resolution.is_unique
+    assert resolution.unique_value is not None
+    assert resolution.unique_value.id == mintmark_id
+
+
 def test_mintmark_series_ordinal_resolves_class_alias() -> None:
     data_session = _make_session()
     alias_session = _make_session()
@@ -62,9 +92,7 @@ def test_mintmark_series_ordinal_resolves_class_alias() -> None:
     data_session.commit()
     alias_session.commit()
 
-    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(
-        merge_connected=True
-    )
+    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(merge_connected=True)
     result = resolver({"seerapi": data_session, "aliases": alias_session}, "九霄05")
 
     assert [item.id for item in result] == [41290]
@@ -89,9 +117,7 @@ def test_custom_mintmark_series_resolves_exact_ordinal_and_type() -> None:
             100,
             attrs=attrs,
         )
-        alias_session.add(
-            MintmarkSeriesMemberORM(name="十年", target_id=mintmark_id)
-        )
+        alias_session.add(MintmarkSeriesMemberORM(name="十年", target_id=mintmark_id))
     data_session.commit()
     alias_session.commit()
     sessions = {"seerapi": data_session, "aliases": alias_session}
@@ -146,9 +172,7 @@ def test_mintmark_series_ordinal_uses_merged_connected_order() -> None:
     data_session.commit()
     alias_session.commit()
 
-    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(
-        merge_connected=True
-    )
+    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(merge_connected=True)
     result = resolver({"seerapi": data_session, "aliases": alias_session}, "k1405")
 
     assert [item.id for item in result] == [45043]
@@ -178,12 +202,8 @@ def test_mintmark_series_resolver_injects_connected_merge_policy() -> None:
     alias_session.commit()
     sessions = {"seerapi": data_session, "aliases": alias_session}
 
-    merged = mintmark_series_resolvers.MintmarkSeriesResolver(
-        merge_connected=True
-    )
-    unmerged = mintmark_series_resolvers.MintmarkSeriesResolver(
-        merge_connected=False
-    )
+    merged = mintmark_series_resolvers.MintmarkSeriesResolver(merge_connected=True)
+    unmerged = mintmark_series_resolvers.MintmarkSeriesResolver(merge_connected=False)
 
     assert [item.id for item in merged(sessions, "k14物速")] == [45039]
     assert [item.id for item in unmerged(sessions, "k14物速")] == [42368, 45039]
@@ -211,9 +231,7 @@ def test_mintmark_series_ordinal_uses_stat_based_slots() -> None:
     data_session.commit()
     alias_session.commit()
 
-    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(
-        merge_connected=True
-    )
+    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(merge_connected=True)
     sessions = {"seerapi": data_session, "aliases": alias_session}
 
     assert [item.id for item in resolver(sessions, "九霄01")] == [41286]
@@ -242,9 +260,7 @@ def test_mintmark_series_ordinal_returns_ties() -> None:
     data_session.commit()
     alias_session.commit()
 
-    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(
-        merge_connected=True
-    )
+    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(merge_connected=True)
     sessions = {"seerapi": data_session, "aliases": alias_session}
 
     assert [item.id for item in resolver(sessions, "星璨灵籁01")] == [45026, 45027]
@@ -266,9 +282,7 @@ def test_mintmark_series_resolver_uses_unique_partial_class_name() -> None:
 
     sessions = {"seerapi": data_session, "aliases": alias_session}
 
-    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(
-        merge_connected=True
-    )
+    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(merge_connected=True)
     assert [item.id for item in resolver(sessions, "君子01")] == [43001]
 
     assert [item.id for item in resolver(sessions, "君子速")] == [43001, 43002]
@@ -284,9 +298,7 @@ def test_mintmark_series_resolver_ignores_ambiguous_partial_class_name() -> None
     data_session.commit()
     alias_session.commit()
 
-    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(
-        merge_connected=True
-    )
+    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(merge_connected=True)
     result = resolver({"seerapi": data_session, "aliases": alias_session}, "君子01")
 
     assert list(result) == []
@@ -345,9 +357,7 @@ def test_mintmark_series_type_resolves_class_alias() -> None:
     data_session.commit()
     alias_session.commit()
 
-    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(
-        merge_connected=True
-    )
+    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(merge_connected=True)
     result = resolver({"seerapi": data_session, "aliases": alias_session}, "九霄盾")
 
     assert [item.id for item in result] == [41292, 41293]
@@ -369,9 +379,7 @@ def test_mintmark_series_type_resolves_speed_hp_suffix() -> None:
     data_session.commit()
     alias_session.commit()
 
-    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(
-        merge_connected=True
-    )
+    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(merge_connected=True)
     sessions = {"seerapi": data_session, "aliases": alias_session}
 
     assert [item.id for item in resolver(sessions, "泳池物速体")] == [
@@ -411,9 +419,7 @@ def test_mintmark_series_type_allows_attack_speed_composite() -> None:
     data_session.commit()
     alias_session.commit()
 
-    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(
-        merge_connected=True
-    )
+    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(merge_connected=True)
     sessions = {"seerapi": data_session, "aliases": alias_session}
 
     assert [item.id for item in resolver(sessions, "复合物攻速体")] == [46010]
@@ -428,9 +434,7 @@ def test_mintmark_series_type_tries_next_split_when_series_contains_type_word() 
     data_session.commit()
     alias_session.commit()
 
-    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(
-        merge_connected=True
-    )
+    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(merge_connected=True)
     sessions = {"seerapi": data_session, "aliases": alias_session}
 
     assert [item.id for item in resolver(sessions, "攻坚物速")] == [46001]
@@ -463,9 +467,7 @@ def test_mintmark_series_type_resolves_short_alias_with_connected_merge() -> Non
     data_session.commit()
     alias_session.commit()
 
-    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(
-        merge_connected=True
-    )
+    resolver = mintmark_series_resolvers.MintmarkSeriesResolver(merge_connected=True)
     result = resolver({"seerapi": data_session, "aliases": alias_session}, "k14特攻")
 
     assert [item.id for item in result] == [45042]

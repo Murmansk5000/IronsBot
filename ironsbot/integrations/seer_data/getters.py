@@ -44,6 +44,7 @@ PetDataGetter = Getter(
     AliasResolver(PetORM, PetAliasORM),
 )
 
+
 def build_mintmark_data_getter(
     *,
     merge_connected: bool,
@@ -56,9 +57,10 @@ def build_mintmark_data_getter(
         MintmarkSeriesResolver(merge_connected=merge_connected),
     )
 
+
 MintmarkClassDataGetter = Getter(
     MintmarkClassCategoryORM,
-    # IdResolver(MintmarkClassCategoryORM),
+    IdResolver(MintmarkClassCategoryORM),
     NameResolver(MintmarkClassCategoryORM),
     AliasResolver(MintmarkClassCategoryORM, MintmarkClassAliasORM),
 )
@@ -71,7 +73,7 @@ PetSkinDataGetter = Getter(
 
 GemCategoryDataGetter = Getter(
     GemCategoryORM,
-    # IdResolver(GemCategoryORM),
+    IdResolver(GemCategoryORM),
     NameResolver(GemCategoryORM),
 )
 
@@ -92,6 +94,7 @@ TitleDataGetter = Getter(
     IdResolver(TitlePartORM),
     NameResolver(TitlePartORM),
 )
+
 
 class TypeCombinationResolver:
     """将用户输入拆分为单属性名，再按 ID 组合查询 TypeCombinationORM。

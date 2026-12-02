@@ -1,15 +1,23 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
 
-from ironsbot.core.features import FeatureConfig, FeatureService
+from ironsbot.config.models.features import (
+    FeatureConfig,
+    build_feature_service,
+)
 from ironsbot.core.outbound import OutboundMessage, TextPart
 from ironsbot.core.platform import ActorRef, ConversationRef, Platform
 from ironsbot.services.messaging.admin_notice import (
     AdminNoticeSendSummary,
     AdminNoticeService,
 )
+
+if TYPE_CHECKING:
+    from ironsbot.services.messaging.delivery_tasks import DeliveryIntent
 
 
 class FakeAdminNoticeSender:
@@ -25,7 +33,9 @@ class FakeAdminNoticeSender:
         subscription_key: str,
         action_name: str,
         interval_seconds: float,
+        intent: DeliveryIntent | None = None,
     ) -> AdminNoticeSendSummary:
+        del intent
         self.calls.append(
             {
                 "message": message,
@@ -45,11 +55,14 @@ def _service(
 ) -> tuple[AdminNoticeService, FakeAdminNoticeSender]:
     feature_config = FeatureConfig(
         group_policy={"3003": ["admin_notice"]} if with_targets else {},
+        user_policy={"1001": ["admin_notice"], "2002": ["admin_notice"]}
+        if with_targets
+        else {},
     )
     sender = FakeAdminNoticeSender()
     return (
         AdminNoticeService(
-            FeatureService(
+            build_feature_service(
                 feature_config,
                 frozenset((2002, 1001) if with_targets else ()),
             ),
@@ -96,7 +109,7 @@ async def test_send_admin_notice_uses_platform_neutral_targets() -> None:
             "group_conversations": (ConversationRef(Platform.ONEBOT, "group", "3003"),),
             "action_name": "AI chat error notice",
             "subscription_key": "ai_chat_error_notice",
-            "interval_seconds": 1.5,
+            "interval_seconds": 0,
         }
     ]
 
@@ -134,6 +147,6 @@ async def test_private_superuser_notice_never_uses_admin_notice_groups() -> None
             "group_conversations": (),
             "action_name": "daily private notice",
             "subscription_key": "daily_private_notice",
-            "interval_seconds": 1.5,
+            "interval_seconds": 0,
         }
     ]

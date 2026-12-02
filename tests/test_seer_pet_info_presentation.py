@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from jinja2 import Environment, FileSystemLoader
 
-from ironsbot.services.seer.rendering.pet_info_models import (
+from ironsbot.services.seer.pet_info_views import (
     PetCoreSnapshot,
     PetDerivedDisplayData,
     PetInfoAssets,
@@ -15,13 +17,105 @@ from ironsbot.services.seer.rendering.pet_info_models import (
     PetPartnerSnapshot,
     PetSkillEffectSnapshot,
     PetSkillSnapshot,
+    PetSoulmarkDisplayAddition,
     PetSoulmarkSnapshot,
+    PetSpecialEffectView,
     PetStatsSnapshot,
+)
+from ironsbot.services.seer.render_paths import (
+    CUSTOM_PET_INFO_TEMPLATE_PATH,
+    SHARED_TEMPLATE_PATH,
 )
 from ironsbot.services.seer.rendering.pet_info_presentation import present_pet_info
 from ironsbot.services.seer.rendering.pet_info_renderer import render_pet_info_document
 
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from ironsbot.services.seer.rendering import TemplatePath
+
 EXPECTED_RENDER_WIDTH = 1200
+
+
+@pytest.mark.parametrize("height,weight", [(None, None), (0.0, 0.0), (12.5, 20.0)])
+def test_encyclopedia_metadata_follows_introduction(
+    height: float | None, weight: float | None
+) -> None:
+    snapshot = _snapshot()
+    name = "很长的精灵名称" * 12
+    snapshot = replace(
+        snapshot,
+        pet=replace(
+            snapshot.pet, name=name, height=height, weight=weight, food="  能量果  "
+        ),
+    )
+    document = present_pet_info(snapshot, _assets())
+    assert document.templates["pet_height"] == (
+        "未知" if height is None else f"{height:g} cm"
+    )
+    assert document.templates["pet_weight"] == (
+        "未知" if weight is None else f"{weight:g} kg"
+    )
+    environment = Environment(
+        loader=FileSystemLoader([CUSTOM_PET_INFO_TEMPLATE_PATH, SHARED_TEMPLATE_PATH])
+    )
+    rendered = environment.get_template(document.template_name).render(
+        document.templates
+    )
+    assert name in rendered
+    assert "喜爱食物：能量果" in rendered
+    header = rendered.split('<table class="pet-info-header">', 1)[1].split(
+        "</table>", 1
+    )[0]
+    assert "身高：" not in header and "体重：" not in header
+    assert "喜爱食物" not in header
+    intro = rendered.split('<div class="intro-meta">', 1)[1].split("</div>", 1)[0]
+    assert "身高：" in intro and "体重：" in intro
+    assert "喜爱食物：能量果" in intro
+    assert "letter-spacing: 0" in rendered
+    assert "overflow-wrap: anywhere" in rendered
+    assert "scaleX" not in rendered
+    assert document.templates["pet_body_img"] == "data:image/png;base64,Ym9keQ=="
+
+
+@pytest.mark.parametrize("food", [None, "", "  "])
+def test_empty_food_does_not_create_introduction(food: str | None) -> None:
+    snapshot = _snapshot()
+    document = present_pet_info(
+        replace(snapshot, pet=replace(snapshot.pet, introduction="", food=food)),
+        _assets(),
+    )
+    environment = Environment(
+        loader=FileSystemLoader([CUSTOM_PET_INFO_TEMPLATE_PATH, SHARED_TEMPLATE_PATH])
+    )
+    rendered = environment.get_template(document.template_name).render(
+        document.templates
+    )
+    assert "喜爱食物" not in rendered
+    assert '<div class="sec-title">介绍</div>' not in rendered
+
+
+@pytest.mark.parametrize("source", ["analyze_desc", "desc", "formatting_adjustment"])
+def test_soulmark_boss_validity_is_per_line(source: str) -> None:
+    snapshot = _snapshot()
+    description = (
+        "[sprite name=dot1][color=#f35555]有效段[/color]|"
+        "[sprite name=dot4]无效段|[sprite name=dot1]已写（boss无效）|"
+        "普通段|[sprite name=dot2]其他标记|[sprite name=dot1]"
+    )
+    soulmark = replace(snapshot.soulmarks[0], desc="", pve_effective=True)
+    soulmark = replace(soulmark, **{source: description})
+    document = present_pet_info(replace(snapshot, soulmarks=(soulmark,)), _assets())
+    soulmarks = cast("tuple[dict[str, Any], ...]", document.templates["soulmarks"])
+    lines = soulmarks[0]["desc"].split("<br>")
+    assert lines == [
+        '<b style="color:#f35555">有效段</b>（BOSS有效）',
+        "无效段（BOSS无效）",
+        "已写（boss无效）",
+        "普通段",
+        "其他标记",
+        "",
+    ]
 
 
 def _snapshot(*, partner: PetPartnerSnapshot | None = None) -> PetInfoSnapshot:
@@ -29,9 +123,7 @@ def _snapshot(*, partner: PetPartnerSnapshot | None = None) -> PetInfoSnapshot:
         id=100,
         name="激活道具",
         quantity=1,
-        prices=(
-            PetItemPriceSnapshot("商店", "激活道具", 1, 200, "赛尔豆", 20, None),
-        ),
+        prices=(PetItemPriceSnapshot("商店", "激活道具", 1, 200, "赛尔豆", 20, None),),
     )
     skill = PetSkillSnapshot(
         id=1,
@@ -88,7 +180,8 @@ def _snapshot(*, partner: PetPartnerSnapshot | None = None) -> PetInfoSnapshot:
         activation_items=(item,),
         partner=partner,
         skill_mintmarks=(),
-        display=PetDerivedDisplayData(((10, 1), (20, 2)), ()),
+        display=PetDerivedDisplayData((), ((10, 1), (20, 2)), ()),
+        rich_texts=(skill.info or "",),
     )
 
 
@@ -100,13 +193,55 @@ def _assets() -> PetInfoAssets:
         type_icons=((1, b"type"), ("prop", b"prop")),
         mintmark_icons=(),
         item_icons=((100, b"item"), (200, b"currency")),
+        special_effect_icons=(),
     )
+
+
+def test_flat_effect_list_keeps_shared_children_and_cycles_once() -> None:
+    snapshot = _snapshot()
+    facts = (
+        PetSpecialEffectView("Parent", "P", 1, None, (), effect_key="p"),
+        PetSpecialEffectView(
+            "Child",
+            "C",
+            2,
+            None,
+            ("官方关联词条",),
+            effect_key="c",
+            parent_effect_keys=("p", "loop"),
+        ),
+        PetSpecialEffectView(
+            "Loop",
+            "L",
+            3,
+            None,
+            (),
+            effect_key="loop",
+            parent_effect_keys=("c",),
+        ),
+    )
+    snapshot = replace(
+        snapshot, display=replace(snapshot.display, special_effects=facts)
+    )
+    environment = Environment(
+        loader=FileSystemLoader([CUSTOM_PET_INFO_TEMPLATE_PATH, SHARED_TEMPLATE_PATH])
+    )
+    html = environment.get_template("template.html.j2").render(
+        **present_pet_info(snapshot, _assets()).templates
+    )
+    assert "直接效果" not in html
+    assert "关联说明" not in html
+    assert "关联：" not in html
+    effect_section = html.split('<div class="sec-title">专属效果</div>', 1)[1]
+    for name in ("Parent", "Child", "Loop"):
+        assert html.count(f">{name}</span>") == 1
+        assert f">{name}</span>" in effect_section
 
 
 def test_presenter_builds_template_document_from_detached_values() -> None:
     document = present_pet_info(_snapshot(), _assets())
 
-    templates = document.templates
+    templates = cast("Mapping[str, Any]", document.templates)
     assert templates["pet_name"] == "测试精灵"
     assert templates["stats"] == {
         "atk": 1,
@@ -125,7 +260,7 @@ def test_presenter_builds_template_document_from_detached_values() -> None:
     assert skill["activation_item"]["icon"].startswith("data:image/png;base64,")
 
 
-def test_presenter_uses_partner_descriptions_only_for_upgrade_partitioning() -> None:
+def test_presenter_uses_published_partner_upgrade_kind_for_partitioning() -> None:
     partner = PetPartnerSnapshot(
         group_id=1,
         name="测试羁绊",
@@ -135,11 +270,95 @@ def test_presenter_uses_partner_descriptions_only_for_upgrade_partitioning() -> 
         skill=None,
     )
 
-    document = present_pet_info(_snapshot(partner=partner), _assets())
+    snapshot = _snapshot(partner=partner)
+    soulmarks = (
+        replace(snapshot.soulmarks[0], intensified=False),
+        replace(snapshot.soulmarks[1], intensified=False),
+    )
+    document = present_pet_info(
+        replace(
+            snapshot,
+            soulmarks=soulmarks,
+            display=PetDerivedDisplayData(
+                snapshot.display.special_effects,
+                snapshot.display.soulmark_display_order,
+                snapshot.display.soulmark_icons,
+                snapshot.display.soulmark_display_additions,
+                ((20, "partner_upgrade"),),
+            ),
+        ),
+        _assets(),
+    )
+    templates = cast("Mapping[str, Any]", document.templates)
 
-    assert document.templates["pet_partner"]["name"] == "测试羁绊"
-    assert [value["id"] for value in document.templates["base_soulmarks"]] == [10]
-    assert [value["id"] for value in document.templates["upgraded_soulmarks"]] == [20]
+    assert templates["pet_partner"]["name"] == "测试羁绊"
+    assert [value["id"] for value in templates["base_soulmarks"]] == [10]
+    assert [value["id"] for value in templates["upgraded_soulmarks"]] == [20]
+
+
+def test_presenter_does_not_infer_partner_upgrade_from_descriptions() -> None:
+    partner = PetPartnerSnapshot(
+        group_id=1,
+        name="测试羁绊",
+        cost_item=PetItemSnapshot(300, "契约徽章", 8),
+        before_description="基础魂印",
+        after_description="强化魂印",
+        skill=None,
+    )
+    snapshot = _snapshot(partner=partner)
+    document = present_pet_info(
+        replace(
+            snapshot,
+            soulmarks=tuple(
+                replace(soulmark, intensified=False) for soulmark in snapshot.soulmarks
+            ),
+        ),
+        _assets(),
+    )
+    templates = cast("Mapping[str, Any]", document.templates)
+
+    assert [value["id"] for value in templates["base_soulmarks"]] == [10, 20]
+    assert templates["upgraded_soulmarks"] == ()
+
+
+def test_presenter_uses_published_soulmark_display_additions() -> None:
+    snapshot = _snapshot()
+    snapshot = PetInfoSnapshot(
+        pet=snapshot.pet,
+        base_stats=snapshot.base_stats,
+        advance_stats=snapshot.advance_stats,
+        skills=snapshot.skills,
+        soulmarks=snapshot.soulmarks,
+        activation_items=snapshot.activation_items,
+        partner=snapshot.partner,
+        skill_mintmarks=snapshot.skill_mintmarks,
+        display=PetDerivedDisplayData(
+            snapshot.display.special_effects,
+            snapshot.display.soulmark_display_order,
+            snapshot.display.soulmark_icons,
+            (
+                PetSoulmarkDisplayAddition(
+                    id=0,
+                    desc="构建期补充魂印",
+                    analyze_desc=None,
+                    formatting_adjustment=None,
+                    intensified=True,
+                    intensified_to_id=None,
+                    is_adv=False,
+                    pve_effective=None,
+                    tags=(),
+                ),
+            ),
+        ),
+        rich_texts=snapshot.rich_texts,
+    )
+
+    document = present_pet_info(snapshot, _assets())
+    templates = cast("Mapping[str, Any]", document.templates)
+
+    assert [value["id"] for value in templates["soulmarks"]] == [10, 20, 0]
+    assert [value["id"] for value in templates["upgraded_soulmarks"]] == [20, 0]
+    assert templates["upgraded_soulmarks"][1]["desc"] == "构建期补充魂印"
 
 
 @pytest.mark.asyncio
@@ -147,8 +366,21 @@ async def test_renderer_only_passes_prepared_document_to_html_port() -> None:
     document = present_pet_info(_snapshot(), _assets())
     captured: dict[str, Any] = {}
 
-    async def render_html(**kwargs: Any) -> bytes:
-        captured.update(kwargs)
+    async def render_html(
+        template_path: TemplatePath,
+        template_name: str,
+        templates: Mapping[Any, Any],
+        *,
+        max_width: int = 500,
+        allow_refit: bool = True,
+    ) -> bytes:
+        captured.update(
+            template_path=template_path,
+            template_name=template_name,
+            templates=templates,
+            max_width=max_width,
+            allow_refit=allow_refit,
+        )
         return b"rendered"
 
     result = await render_pet_info_document(render_html, ["pet", "shared"], document)

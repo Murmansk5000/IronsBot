@@ -4,6 +4,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
+import pytest
+from sqlmodel import Session, create_engine
+
+from ironsbot.integrations.seer_data.countermark_stat_rank_repository import (
+    load_mintmark_quality_session,
+)
 from ironsbot.services.seer import countermark_stat_rank as countermark_module
 from ironsbot.services.seer.countermark_stat_rank import CountermarkStatRankService
 from ironsbot.services.seer.countermark_stat_rank_messages import (
@@ -17,6 +23,7 @@ from ironsbot.services.seer.countermark_stat_rank_models import (
 from ironsbot.services.seer.countermark_stat_rank_parsing import (
     parse_countermark_stat_rank_command,
 )
+from ironsbot.services.seer.data import PublishedDataIncompleteError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -48,6 +55,13 @@ class FakeRankData:
             yield ({}, [])
         finally:
             self.session_active = False
+
+
+class BrokenRankData:
+    @contextmanager
+    def query(self, _operation: object) -> Iterator[object]:
+        raise PublishedDataIncompleteError("mintmark_quality")
+        yield  # pragma: no cover
 
 
 def _rank_item(
@@ -144,9 +158,7 @@ def test_parse_countermark_stat_rank_command_reads_composite_stats() -> None:
 def test_parse_countermark_stat_rank_command_reads_stat_combinations() -> None:
     shield_hp_command = parse_countermark_stat_rank_command("刻印盾体榜")
     attack_hp_command = parse_countermark_stat_rank_command("物攻体刻印榜")
-    special_attack_shield_command = parse_countermark_stat_rank_command(
-        "特攻盾刻印榜"
-    )
+    special_attack_shield_command = parse_countermark_stat_rank_command("特攻盾刻印榜")
 
     assert shield_hp_command is not None
     assert shield_hp_command.stat == StatSpec(
@@ -187,8 +199,7 @@ def test_build_countermark_message_prompts_when_stat_is_missing() -> None:
     assert "刻印数值榜需要指定属性" in message
     assert (
         "可用属性：攻击 / 防御 / 特攻 / 特防 / 速度 / 体力 / "
-        "双防 / 双攻 / 盾 / 双刀 / 总和"
-        in message
+        "双防 / 双攻 / 盾 / 双刀 / 总和" in message
     )
 
 
@@ -274,13 +285,33 @@ def test_build_countermark_message_renders_stat_combinations() -> None:
 
 
 def test_countermark_service_owns_query_and_formatting() -> None:
-    service = CountermarkStatRankService(
-        cast("SeerDataAccess", FakeRankData())
+    service = CountermarkStatRankService(cast("SeerDataAccess", FakeRankData()))
+
+    message = service.query(CountermarkStatRankCommand(stat=None, scope="all"))
+    assert isinstance(message, str)
+    assert "刻印数值榜需要指定属性" in message
+
+
+def test_countermark_service_reports_missing_published_quality_table() -> None:
+    service = CountermarkStatRankService(cast("SeerDataAccess", BrokenRankData()))
+
+    message = service.query(
+        CountermarkStatRankCommand(stat=StatSpec("atk", "物攻"), scope="all")
     )
 
-    assert "刻印数值榜需要指定属性" in service.query(
-        CountermarkStatRankCommand(stat=None, scope="all")
+    from ironsbot.core.outbound import OutboundMessage
+
+    assert message == OutboundMessage.from_text(
+        "❌ 刻印角数数据不完整，暂时无法查询刻印数值榜。", request_succeeded=False
     )
+
+
+def test_countermark_repository_rejects_missing_published_quality_table() -> None:
+    with (
+        Session(create_engine("sqlite://")) as session,
+        pytest.raises(PublishedDataIncompleteError),
+    ):
+        load_mintmark_quality_session(session)
 
 
 def test_countermark_service_formats_snapshots_after_session_closes(
@@ -309,4 +340,5 @@ def test_countermark_service_formats_snapshots_after_session_closes(
     )
 
     assert data.session_active is False
+    assert isinstance(message, str)
     assert "怒火刻印（1001）" in message

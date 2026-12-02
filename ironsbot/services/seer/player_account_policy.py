@@ -2,17 +2,20 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
-from ironsbot.core.time import TZ_CN
+from ironsbot.core.platform import reference_digest
 from ironsbot.services.seer.player_binding import (
-    player_binding_offer_message,
-    player_binding_replacement_offer_message,
+    BindingResult,
+    PlayerBindingError,
+    binding_available_date,
+    binding_change_error,
+    binding_cooldown_hint,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from datetime import datetime
 
     from ironsbot.config.models.seer import SeerConfig
     from ironsbot.core.platform import ActorRef
@@ -38,27 +41,51 @@ class PlayerAccountPolicyMixin:
         self,
         actor: ActorRef,
         pending: PendingPlayerQuery,
-    ) -> str:
+        *,
+        bypass_cooldown: bool = False,
+        only_if_unbound: bool = False,
+        expected_binding: PlayerBindingState | None = None,
+    ) -> BindingResult:
         current = self._bindings.get(actor)
-        if current.player_id == pending.player_id:
-            return f"当前已绑定该米米号：{pending.player_id}。"
-        change_error = self._binding_change_error(
-            actor,
-            target_player_id=pending.player_id,
+        if current.player_id == pending.player_id and not bypass_cooldown:
+            return BindingResult(succeeded=True)
+        change_error = (
+            ""
+            if bypass_cooldown
+            else self._binding_change_error(
+                actor,
+                target_player_id=pending.player_id,
+            )
         )
         if change_error:
-            return change_error
+            return BindingResult(succeeded=False, message=change_error)
         try:
             self._bindings.bind(
                 actor=actor,
                 player_id=pending.player_id,
                 player_nick=str(pending.user_info.nick),
                 changed_at=self._now(),
+                cooldown_days=(
+                    0
+                    if bypass_cooldown
+                    else self._config.player.binding.change_cooldown_days
+                ),
+                only_if_unbound=only_if_unbound,
+                reset_cooldown=bypass_cooldown,
+                expected_binding=expected_binding,
             )
-        except Exception as error:
+        except PlayerBindingError as error:
+            return BindingResult(succeeded=False, message=str(error))
+        except Exception:
             logger.exception("保存米米号绑定失败")
-            return f"⚠️ 默认米米号设置保存失败：{error}"
-        return f"已设置默认米米号：{pending.player_id}。"
+            return BindingResult(
+                succeeded=False, message="⚠️ 默认米米号设置保存失败，请稍后重试。"
+            )
+        return BindingResult(
+            succeeded=True,
+            message=f"已设置默认米米号：{pending.player_id}。",
+            changed=True,
+        )
 
     def save_binding_choice(
         self,
@@ -67,45 +94,124 @@ class PlayerAccountPolicyMixin:
         *,
         accepted: bool,
         replacing_existing: bool = False,
-    ) -> str:
+        expected_binding: PlayerBindingState | None = None,
+    ) -> BindingResult:
         if accepted:
-            status = self._save_binding(actor, pending)
-        elif replacing_existing:
-            status = "已保留当前默认米米号。"
-        else:
-            try:
-                self._bindings.decline(actor=actor)
-                status = "已跳过默认米米号设置。"
-            except Exception as error:
-                logger.exception("保存米米号绑定选择失败")
-                status = f"⚠️ 默认米米号设置保存失败：{error}"
-        pending.player_message = f"{status}\n\n{pending.player_message}"
-        return status
+            current = self._bindings.get(actor)
+            if (
+                not replacing_existing
+                and current.player_id is not None
+                and current.player_id != pending.player_id
+            ):
+                return BindingResult(
+                    succeeded=False,
+                    message="当前绑定已变化，已保留现有绑定；如需换绑，请重新发送绑定指令。",
+                )
+            return self._save_binding(
+                actor,
+                pending,
+                only_if_unbound=not replacing_existing,
+                expected_binding=expected_binding,
+            )
+        if replacing_existing:
+            return BindingResult(succeeded=True, message="已保留当前默认米米号。")
+        try:
+            self._bindings.decline(actor=actor)
+            return BindingResult(succeeded=True)
+        except Exception:
+            logger.exception("保存米米号绑定选择失败")
+            return BindingResult(
+                succeeded=False, message="⚠️ 默认米米号设置保存失败，请稍后重试。"
+            )
+
+    def binding_state(self, actor: ActorRef) -> PlayerBindingState:
+        return self._bindings.get(actor)
+
+    def binding_success_notice(self, actor: ActorRef) -> str:
+        binding = self._bindings.get(actor)
+        days = self._config.player.binding.change_cooldown_days
+        text = f"已设置默认米米号：{binding.player_id}。\n"
+        if days <= 0:
+            return text + "解除绑定：解绑米米号。"
+        unbind = "解除绑定：解绑米米号（解绑不重置冷却）。"
+        if binding.last_changed_at is None:
+            return text + unbind
+        available = binding_available_date(
+            binding.last_changed_at, days, date_format="%Y-%m-%d"
+        )
+        return f"{text}可再次换绑时间：{available}。\n{unbind}"
 
     def binding_offer(
         self,
         pending: PendingPlayerQuery,
         *,
-        replacement: PlayerBindingState | None = None,
+        actor: ActorRef,
     ) -> str:
-        if replacement is not None and replacement.player_id is not None:
-            return player_binding_replacement_offer_message(
-                replacement.player_id,
-                replacement.player_nick,
-                pending.player_id,
-                str(pending.user_info.nick),
-            )
-        limits = self._config.player.query_limits
-        return player_binding_offer_message(
-            pending.player_id,
-            str(pending.user_info.nick),
-            unbound_daily_limit=(
-                limits.unbound_daily_limit if limits.enabled else None
-            ),
-            bound_default_daily_limit=(
-                limits.bound_default_daily_limit if limits.enabled else None
-            ),
+        return self._binding_confirmation(pending.player_id, actor=actor)
+
+    def _binding_confirmation(self, player_id: int, *, actor: ActorRef) -> str:
+        hint = binding_cooldown_hint(
+            self._bindings.get(actor),
+            player_id,
+            now=self._now(),
+            cooldown_days=self._config.player.binding.change_cooldown_days,
         )
+        limits = self._config.player.query_limits
+        lines = [f"是否绑定米米号：{player_id}？", "建议绑定本人使用的米米号。"]
+        if (
+            limits.enabled
+            and limits.bound_default_daily_limit > limits.unbound_daily_limit
+        ):
+            lines.append(
+                f"绑定后每日额度：{limits.unbound_daily_limit} → "
+                f"{limits.bound_default_daily_limit} 项。"
+            )
+        lines.extend(
+            ("绑定后可直接发送：米米号 / 收集 / 巅峰 / 群星牌等快捷口令。", "")
+        )
+        if hint:
+            lines.append(hint)
+        lines.append("回复 是/y 绑定，否/n 不绑定，0 退出。")
+        return "\n".join(lines)
+
+    def bind_shortcut_target(
+        self,
+        actor: ActorRef,
+        player_id: int,
+        *,
+        expected_binding: PlayerBindingState | None = None,
+    ) -> BindingResult:
+        """Confirm a resolved numeric target without fetching profile for its name."""
+        current = self._bindings.get(actor)
+        if current.player_id is not None:
+            return BindingResult(
+                succeeded=current.player_id == player_id,
+                message="当前绑定状态已变化，请重新发送查询指令。",
+            )
+        error = self._binding_change_error(actor, target_player_id=player_id)
+        if error:
+            return BindingResult(succeeded=False, message=error)
+        try:
+            self._bindings.bind(
+                actor=actor,
+                player_id=player_id,
+                player_nick="",
+                changed_at=self._now(),
+                cooldown_days=self._config.player.binding.change_cooldown_days,
+                only_if_unbound=True,
+                expected_binding=expected_binding,
+            )
+        except PlayerBindingError as error:
+            return BindingResult(succeeded=False, message=str(error))
+        except Exception:
+            logger.exception("保存快捷查询绑定失败")
+            return BindingResult(
+                succeeded=False, message="⚠️ 默认米米号设置保存失败，请稍后重试。"
+            )
+        return BindingResult(succeeded=True, changed=True)
+
+    def shortcut_binding_offer(self, player_id: int, *, actor: ActorRef) -> str:
+        return self._binding_confirmation(player_id, actor=actor)
 
     def _check_quota(
         self,
@@ -155,7 +261,7 @@ class PlayerAccountPolicyMixin:
             logger.warning(
                 "player query quota changed before successful record: "
                 "user=%s player=%s action=%s",
-                actor.id,
+                reference_digest(actor.id),
                 player_id,
                 action_key,
             )
@@ -169,20 +275,9 @@ class PlayerAccountPolicyMixin:
         binding = self._bindings.get(actor)
         if target_player_id is not None and binding.player_id == target_player_id:
             return ""
-        changed_at = binding.last_changed_at
-        cooldown_days = self._config.player.binding.change_cooldown_days
-        if changed_at is None or cooldown_days <= 0:
-            return ""
-        available_date = _china_time(changed_at).date() + timedelta(days=cooldown_days)
-        if _china_time(self._now()).date() >= available_date:
-            return ""
-        return (
-            "默认米米号最近刚更改，"
-            f"请于 {available_date.strftime('%Y年%m月%d日')} 00:00 起再试。"
+        return binding_change_error(
+            binding,
+            target_player_id=target_player_id if target_player_id is not None else -1,
+            now=self._now(),
+            cooldown_days=self._config.player.binding.change_cooldown_days,
         )
-
-
-def _china_time(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(TZ_CN)

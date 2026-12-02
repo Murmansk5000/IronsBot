@@ -5,6 +5,8 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import nonebot
+import pytest
+from pydantic import ValidationError
 
 from ironsbot.config.models.settings import Settings
 from ironsbot.integrations.headless_seer.client import ClientManager
@@ -58,6 +60,8 @@ class FakeScheduler:
 
 
 class FakeHeadless:
+    healthy_worker_count = 3
+
     def get_game(self) -> object:
         return object()
 
@@ -67,9 +71,17 @@ class FakeRefreshService:
         self.config = config
         self._result = result
         self.background_calls: list[bool] = []
+        self.parallelism_calls: list[int] = []
 
-    async def refresh(self, _game: object, *, background: bool = False) -> object:
+    async def refresh(
+        self,
+        _game: object,
+        *,
+        background: bool = False,
+        max_parallelism: int = 1,
+    ) -> object:
         self.background_calls.append(background)
+        self.parallelism_calls.append(max_parallelism)
         return self._result
 
 
@@ -79,7 +91,7 @@ def test_register_local_rank_refresh_job_uses_standard_scheduler_fields(
     scheduler = FakeScheduler()
     config = LocalRankConfig(
         path=tmp_path / "local-rank.sqlite",
-        time="03:30",
+        time="03:30:12",
     )
     service = LocalRankService(
         SqliteLocalRankRepository(config.path, config.max_players),
@@ -99,31 +111,30 @@ def test_register_local_rank_refresh_job_uses_standard_scheduler_fields(
             "args": [HEADLESS, service],
             "hour": 3,
             "minute": 30,
+            "second": 12,
         }
     ]
 
 
-def test_local_rank_refresh_migrates_legacy_hour_and_minute(tmp_path: Path) -> None:
-    config = LocalRankConfig.model_validate(
-        {
-            "path": tmp_path / "local-rank.sqlite",
-            "refresh_hour": 3,
-            "refresh_minute": 30,
-        }
-    )
+def test_local_rank_refresh_rejects_legacy_hour_and_minute(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match="refresh_hour"):
+        LocalRankConfig.model_validate(
+            {
+                "path": tmp_path / "local-rank.sqlite",
+                "refresh_hour": 3,
+                "refresh_minute": 30,
+            }
+        )
 
-    assert config.time == "03:30"
 
-
-def test_register_rank_page_refresh_jobs_uses_standard_scheduler_fields(
-) -> None:
+def test_register_rank_page_refresh_jobs_uses_standard_scheduler_fields() -> None:
     scheduler = FakeScheduler()
     config = RankPageRefreshConfig(
         enabled=True,
         interval_minutes=15,
         interval_offset_minutes=4,
         schedule_jitter_seconds=240,
-        times=["01:15"],
+        times=["01:15:20"],
     )
     service = RankPageRefreshService(config, RANK)
 
@@ -142,14 +153,30 @@ def test_register_rank_page_refresh_jobs_uses_standard_scheduler_fields(
         {
             "func": seer_runtime._scheduled_rank_page_refresh,
             "trigger": "cron",
-            "id": "seer_rank_page_refresh_0115",
+            "id": "seer_rank_page_refresh_011520",
             "replace_existing": True,
             "args": [HEADLESS, service],
             "hour": 1,
             "minute": 15,
+            "second": 20,
             "jitter": 240,
         },
     ]
+
+
+def test_default_rank_page_refresh_times_register_with_seconds() -> None:
+    scheduler = FakeScheduler()
+    config = RankPageRefreshConfig()
+    service = RankPageRefreshService(config, RANK)
+
+    seer_runtime.register_rank_page_refresh_jobs(scheduler, HEADLESS, service)
+
+    assert scheduler.jobs[0]["id"] == "seer_rank_page_refresh_011500"
+    assert (
+        scheduler.jobs[0]["hour"],
+        scheduler.jobs[0]["minute"],
+        scheduler.jobs[0]["second"],
+    ) == (1, 15, 0)
 
 
 def test_scheduled_refreshes_use_background_priority() -> None:
@@ -161,7 +188,13 @@ def test_scheduled_refreshes_use_background_priority() -> None:
         )
         pages = FakeRefreshService(
             SimpleNamespace(enabled=True, active_start="", active_end=""),
-            SimpleNamespace(total=1, success=1, failed=0),
+            SimpleNamespace(
+                total=1,
+                success=1,
+                failed=0,
+                parallelism=3,
+                worker_page_counts={},
+            ),
         )
 
         await seer_runtime._scheduled_local_rank_refresh(
@@ -175,5 +208,7 @@ def test_scheduled_refreshes_use_background_priority() -> None:
 
         assert local.background_calls == [True]
         assert pages.background_calls == [True]
+        assert local.parallelism_calls == [1]
+        assert pages.parallelism_calls == [3]
 
     asyncio.run(run())

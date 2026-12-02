@@ -3,12 +3,14 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any, cast
 
-from ironsbot.plugins.onebot.help.menu import HelpMenuEntry, format_plugin_detail
-from ironsbot.runtime.commands import CommandDescriptor
+from ironsbot.core.command_catalog import CommandContract
+from ironsbot.services.help_menu import HelpMenuEntry, format_plugin_detail
+from tests.helpers.onebot_events import private_message_event
+from tests.helpers.onebot_inputs import command_context
 
 
 def test_detail_labels_automatic_behaviour_without_claiming_no_commands() -> None:
-    automatic = CommandDescriptor(
+    automatic = CommandContract(
         id="example.automatic",
         plugin_id="example",
         section="Intent",
@@ -18,11 +20,6 @@ def test_detail_labels_automatic_behaviour_without_claiming_no_commands() -> Non
     )
     commands = SimpleNamespace(
         available_for_context=lambda *_args, **_kwargs: (automatic,)
-    )
-    event = SimpleNamespace(
-        user_id=1,
-        group_id=None,
-        sender=SimpleNamespace(role=None),
     )
     entry = HelpMenuEntry(
         key="example",
@@ -35,7 +32,7 @@ def test_detail_labels_automatic_behaviour_without_claiming_no_commands() -> Non
 
     detail = format_plugin_detail(
         entry,
-        cast("Any", event),
+        command_context(private_message_event(user_id=1)),
         cast("Any", object()),
         cast("Any", commands),
         ignored_plugins=(),
@@ -44,3 +41,27 @@ def test_detail_labels_automatic_behaviour_without_claiming_no_commands() -> Non
     assert "自动响应" in detail
     assert "暂无可直接输入的命令" not in detail
     assert "keyword" in detail
+    assert detail.endswith("0. 【退出】")
+
+
+def test_detail_without_available_commands_keeps_exit_as_final_item() -> None:
+    commands = SimpleNamespace(available_for_context=lambda *_args, **_kwargs: ())
+    entry = HelpMenuEntry(
+        key="example",
+        name="Example",
+        description="Example plugin",
+        group="other",
+        order=1,
+        notes=(),
+    )
+
+    detail = format_plugin_detail(
+        entry,
+        command_context(private_message_event(user_id=1)),
+        cast("Any", object()),
+        cast("Any", commands),
+        ignored_plugins=(),
+    )
+
+    assert "暂无可直接输入的命令" in detail
+    assert detail.endswith("0. 【退出】")

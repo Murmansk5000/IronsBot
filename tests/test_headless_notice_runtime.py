@@ -6,8 +6,8 @@ from zoneinfo import ZoneInfo
 from pytest import MonkeyPatch
 
 from ironsbot.config.models.operations import HeadlessConfig, HeadlessNoticeConfig
-from ironsbot.config.player_accounts import PlayerAccount
 from ironsbot.integrations.headless_seer.client import ClientManager
+from ironsbot.services.identity.player_accounts import PlayerAccount
 from ironsbot.services.messaging.admin_notice import AdminNoticeService
 from ironsbot.services.operations.headless import HeadlessService
 from tests.helpers.runtime import build_test_runtime
@@ -59,19 +59,21 @@ def build_service(
 
 def test_register_reconnect_checks_uses_standard_scheduler_fields() -> None:
     scheduler = FakeScheduler()
-    service = build_service(notices=HeadlessNoticeConfig(reconnect_check_times="00:05"))
+    service = build_service(
+        notices=HeadlessNoticeConfig(reconnect_check_times="00:05:11")
+    )
     service.register_reconnect_jobs(scheduler)
 
     assert scheduler.jobs == [
         {
             "func": service.reconnect,
             "trigger": "cron",
-            "id": "headless_reconnect_check:00:05",
+            "id": "headless_reconnect_check:00:05:11",
             "replace_existing": True,
-            "args": ["00:05"],
+            "args": ["00:05:11"],
             "hour": 0,
             "minute": 5,
-            "second": 0,
+            "second": 11,
             "timezone": "Asia/Shanghai",
         },
     ]

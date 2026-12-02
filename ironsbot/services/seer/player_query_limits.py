@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from ironsbot.core.platform import ActorRef
     from ironsbot.services.seer.player_binding import PlayerBindingStore
 
-PlayerQueryQuotaScope = Literal["bound_default", "other_target_action", "unbound"]
+PlayerQueryQuotaScope = Literal["bound_default", "bound_other", "unbound"]
 
 
 class PlayerQueryQuotaExceededError(RuntimeError):
@@ -60,7 +60,7 @@ class SuperuserLookup(Protocol):
 class PlayerQueryLimitsConfig(Protocol):
     enabled: bool
     bound_default_daily_limit: int
-    other_target_action_daily_limit: int
+    bound_other_daily_limit: int
     unbound_daily_limit: int
     superuser_bypass: bool
 
@@ -98,10 +98,7 @@ class PlayerQueryQuotaService:
     ) -> PlayerQueryQuotaDecision:
         if not self._config.enabled:
             return PlayerQueryQuotaDecision(allowed=True)
-        if (
-            self._config.superuser_bypass
-            and self._features.is_actor_superuser(actor)
-        ):
+        if self._config.superuser_bypass and self._features.is_actor_superuser(actor):
             return PlayerQueryQuotaDecision(allowed=True)
 
         scope, storage_player_id, storage_action_key, limit = self._quota_key(
@@ -125,9 +122,7 @@ class PlayerQueryQuotaService:
                 scope=scope,
                 player_id=player_id,
                 limit=usage.limit,
-                bound_default_daily_limit=(
-                    self._config.bound_default_daily_limit
-                ),
+                bound_default_daily_limit=(self._config.bound_default_daily_limit),
             ),
         )
 
@@ -140,10 +135,7 @@ class PlayerQueryQuotaService:
     ) -> PlayerQueryQuotaDecision:
         if not self._config.enabled:
             return PlayerQueryQuotaDecision(allowed=True)
-        if (
-            self._config.superuser_bypass
-            and self._features.is_actor_superuser(actor)
-        ):
+        if self._config.superuser_bypass and self._features.is_actor_superuser(actor):
             return PlayerQueryQuotaDecision(allowed=True)
 
         scope, storage_player_id, storage_action_key, limit = self._quota_key(
@@ -167,9 +159,7 @@ class PlayerQueryQuotaService:
                 scope=scope,
                 player_id=player_id,
                 limit=usage.limit,
-                bound_default_daily_limit=(
-                    self._config.bound_default_daily_limit
-                ),
+                bound_default_daily_limit=(self._config.bound_default_daily_limit),
             ),
         )
 
@@ -196,10 +186,10 @@ class PlayerQueryQuotaService:
                 self._config.bound_default_daily_limit,
             )
         return (
-            "other_target_action",
+            "bound_other",
             player_id,
             action_key,
-            self._config.other_target_action_daily_limit,
+            self._config.bound_other_daily_limit,
         )
 
 
@@ -219,7 +209,7 @@ def _quota_exhausted_message(
             f"今日默认米米号实时数据查询额度已用完（{limit} 次）。"
             "仍可查看已有缓存；没有缓存的数据请明天再试。"
         )
-    if scope == "other_target_action":
+    if scope == "bound_other":
         return (
             f"今日已实时查询过米米号 {player_id} 的这项数据。"
             "仍可查看已有缓存；没有缓存的数据请明天再试。"
@@ -234,5 +224,5 @@ def _quota_exhausted_message(
         f"{message}\n"
         "绑定默认米米号后，查询该米米号实时数据的每日额度可从 "
         f"{limit} 次提升至 {bound_default_daily_limit} 次。\n"
-        "首次成功查询时可按提示设为默认米米号。"
+        "成功查询时可按提示设为默认米米号。"
     )

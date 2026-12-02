@@ -5,8 +5,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ironsbot.services.seer.rendering.cache_key import render_request_cache_key
 from ironsbot.services.seer.rendering.peak_pet_rank import (
-    peak_pet_rank_cache_key,
     present_peak_pet_rank,
     render_peak_pet_rank_document,
 )
@@ -29,8 +29,9 @@ async def render_peak_pet_rank(
     input_: PeakPetRankRenderInput,
 ) -> bytes:
     """Render one pet rank after cache lookup and shared asset retrieval."""
-    content_key = peak_pet_rank_cache_key(input_)
-    if cached := cache.get(_CACHE_CATEGORY, content_key):
+    request_key = render_request_cache_key(_CACHE_CATEGORY, input_)
+    cache_entry = cache.entry(_CACHE_CATEGORY, request_key)
+    if cached := cache_entry.get():
         return cached
     assets = await load_pet_image_assets(
         images,
@@ -39,5 +40,5 @@ async def render_peak_pet_rank(
     )
     document = present_peak_pet_rank(input_, assets)
     rendered = await render_peak_pet_rank_document(render_html, document)
-    cache.put(_CACHE_CATEGORY, content_key, rendered)
+    cache_entry.put(rendered)
     return rendered

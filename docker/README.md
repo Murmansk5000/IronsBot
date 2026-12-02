@@ -4,9 +4,15 @@
 
 # IronsBot Docker Image
 
-Docker image for [IronsBot](https://github.com/Murmansk5000/IronsBot), a NoneBot2 / OneBot v11 QQ bot focused on Seer queries and Unraid deployment.
+Docker image for [IronsBot](https://github.com/Murmansk5000/IronsBot), supporting OneBot v11 and QQ Official bots for Seer queries and Unraid deployment.
 
-The single `PluginDefinition` registry installs user features and lifecycle hooks. Upstream-derived code is retained only where it is still required for data, rendering, or protocol support.
+The application owns FastAPI/Uvicorn and both transport lifecycles. Built-in
+factories contribute command contracts and lifecycle work through
+`PluginContribution`; `CommandCatalog` is the only authority for command
+semantics. Private extensions use explicit factory entry points rather than
+NoneBot manifests or import-time registration. The old `bot.driver` setting is
+removed; listening host/port, OneBot endpoints and deployment variables are
+unchanged. See the [host migration notes](../docs/operations-guide.md#运行宿主).
 
 ## Images
 
@@ -34,6 +40,21 @@ ghcr.io/murmansk5000/ironsbot:sha-xxxxxxx
 私有主镜像。当前扩展包方案不要求把 Unraid Repository 改成私有镜像。
 
 `latest` tracks the `main` branch of this repository.
+
+## Build From Source
+
+Build the Linux image using BuildKit, for example:
+
+```bash
+docker buildx build --load -t ironsbot:local .
+```
+
+The runtime installation temporarily mounts wheels from the build stage. The
+wheel archives are not copied into a runtime layer. Dependencies come from the
+frozen production lockfile; developer tools are excluded. The release workflow
+measures its published digest and retains image inspection and layer history in
+an `image-size-<commit>` artifact. These records distinguish the actual image
+size from the size of files visible inside a container.
 
 ## Version Tags And Changelog
 
@@ -80,6 +101,14 @@ services:
     environment:
       APP_CONFIG_PATH: "/config/ironsbot.toml"
       ONEBOT_ACCESS_TOKEN: "change-me"
+      # Optional Unraid/deployment overrides for [bot.onebot].
+      ONEBOT_ENABLED: "true"
+      ONEBOT_SEND_MESSAGES: "true"
+      ONEBOT_IDENTITY_VERIFICATION: "false"
+      # ONEBOT_TRUSTED_OFFICIAL_BOT_EXAMPLE_BOT: "123456789"
+      # Optional QQ Official AppSecret. The numeric suffix is the public app_id
+      # declared under [bot.qq_official.accounts.<alias>].
+      # APP_SECRET_10001: "change-me"
     restart: always
 
   napcat:
@@ -126,13 +155,14 @@ docker run --name ironsbot `
 In this example, `/config/ironsbot.toml` inside the container is
 `D:\DockerData\ironsbot\config\ironsbot.toml` on Windows.
 
-Optional Docker image check/update: superusers can send `/重启机器人`;
-`/更新镜像` and `/更新Docker` are equivalent commands for the same restart flow.
-By default `config.example.toml` checks the target image on startup and before
-manual restart/update commands. When a new image exists, IronsBot starts a
-one-shot Watchtower updater and keeps the old container from starting the bot.
+Optional Docker image check/update: superusers can send `/重启机器人` for the
+restart flow. `/更新镜像` and `/更新Docker` are read-only checks first; a new
+image requires an explicit yes/y confirmation before IronsBot starts a one-shot
+Watchtower updater and keeps the old container from starting the bot. By default
+`config.example.toml` checks the target image on startup and before a manual
+restart.
 The recreated container verifies that it is running the expected image before
-it starts NoneBot, data sync, or startup notifications. If Watchtower fails,
+it starts the application host, data sync, or startup notifications. If Watchtower fails,
 the old container stays in the handoff state and its Watchtower container is
 kept for log inspection. When the image is already current and Docker socket is
 mounted, `/重启机器人` restarts the current Docker container through the Docker
@@ -152,7 +182,6 @@ other startup tasks such as data sync and before manual restart commands:
 ```toml
 [operations.docker_update]
 check_on_startup = true
-check_on_restart = true
 watchtower_docker_api_version = "1.40"
 ```
 
@@ -196,29 +225,29 @@ ws://UNRAID_SERVER_IP:8085/onebot/v11/ws
 The reverse WebSocket token must match `ONEBOT_ACCESS_TOKEN`.
 
 Multiple NapCat / OneBot v11 clients may connect to the same IronsBot WebSocket
-endpoint. Configure `[messaging.bot_routing]` in `ironsbot.toml` when proactive
+endpoint. Configure `[bot.onebot.routing]` in `ironsbot.toml` when proactive
 messages should use different bot accounts for different groups or users:
 
 ```toml
-[messaging.bot_routing]
+[bot.onebot.routing]
 enabled = true
 default_bot = "main_bot"
 
-[messaging.bot_routing.bot_aliases]
+[bot.onebot.routing.bot_aliases]
 main_bot = 111111111
 backup_bot = 222222222
 
-[messaging.bot_routing.groups]
+[bot.onebot.routing.groups]
 group_a = "main_bot"
 group_b = "backup_bot"
 
-[messaging.bot_routing.users]
+[bot.onebot.routing.users]
 owner = "main_bot"
 user_a = "backup_bot"
 ```
 
-Group and user aliases come from `[features.group_aliases]` and
-`[features.user_aliases]`; numeric IDs are also accepted. Replies to incoming
+Group and user aliases come from `[identities.groups]` and
+`[identities.users]`; numeric IDs are also accepted. Replies to incoming
 commands keep using the bot that received the event. Bilibili, activity,
 scheduled-message, server-status, startup, and other proactive deliveries use
 the configured route. Routing does not filter incoming events, so avoid placing
@@ -242,23 +271,76 @@ and `logs/` paths live under the current working directory.
 ```env
 APP_CONFIG_PATH=/config/ironsbot.toml
 ONEBOT_ACCESS_TOKEN=change-me
-AI_KEY=
+ONEBOT_ENABLED=true
+ONEBOT_SEND_MESSAGES=true
+ONEBOT_IDENTITY_VERIFICATION=false
+ONEBOT_TRUSTED_OFFICIAL_BOT_EXAMPLE_BOT=
+APP_SECRET_10001=
+AI_KEY_DEEPSEEK=
+# Add one variable for each additional [ai.providers.<alias>].
+# AI_KEY_FUMIN=
+# AI_KEY_NOMISS=
 # Add the plain password for each [[seer.player_accounts]] player ID that logs in.
 # IronsBot converts it to MD5 in memory.
 SEER_PASSWORD_123456789=
 SEER_PASSWORD_987654321=
 SENDPIC_CNB_TOKEN=
 GITHUB_WORKFLOW_TOKEN=
+DOCKER_REGISTRY_USERNAME=
+DOCKER_REGISTRY_TOKEN=
 ```
 
 | Variable | Description |
 | --- | --- |
 | `APP_CONFIG_PATH` | Path to the mounted behavior config file, usually `/config/ironsbot.toml`. |
 | `ONEBOT_ACCESS_TOKEN` | Token used by NapCat / OneBot client to connect to IronsBot. |
-| `AI_KEY` | AI chat API key. |
+| `ONEBOT_SECRET` | Optional masked HTTP event signature secret; never store it in TOML. |
+| `ONEBOT_WS_URLS` | Optional JSON array overriding `bot.onebot.ws_urls` (forward WS). |
+| `ONEBOT_API_ROOTS` | Optional JSON object overriding `bot.onebot.api_roots`, keyed by numeric bot account. |
+| `API_TIMEOUT` | Optional positive finite action timeout overriding `bot.onebot.api_timeout`; default 30 seconds. |
+| `NICKNAME` | Optional JSON array overriding `bot.onebot.nicknames`; no additional permissions are granted. |
+| `ONEBOT_ENABLED` | Optional deployment override for `bot.onebot.enabled`. |
+| `ONEBOT_SEND_MESSAGES` | Optional deployment override for OneBot outbound. It is ignored when official credentials are active because NapCat is then forced silent. |
+| `ONEBOT_IDENTITY_VERIFICATION` | Optional deployment override for silent group identity observation through official source-message references seen by NapCat. |
+| `ONEBOT_TRUSTED_OFFICIAL_BOT_<ACCOUNT_ALIAS>` | Numeric QQ of the declared official account as seen by NapCat. Required for each active account when identity observation is enabled. |
+| `APP_SECRET_<AppID>` | AppSecret for the public `app_id` declared in one `[bot.qq_official.accounts.<alias>]`; its presence activates that account and makes QQ Official the only outbound platform. Each account obtains and refreshes its own AccessToken. |
+| `AI_KEY_<PROVIDER_ALIAS>` | API key for one declared `[ai.providers.<alias>]`. Providers and their models are tried in TOML order. |
 | `SEER_PASSWORD_<player_id>` | Plain password for a configured Seer account. IronsBot converts it to the login MD5 in memory. Query workers and isolated lucky-window sessions both use this name. |
 | `SENDPIC_CNB_TOKEN` | Optional CNB backend token for configured sendpic repositories. |
 | `GITHUB_WORKFLOW_TOKEN` | Optional GitHub token used to trigger configured data-build workflows. |
+| `DOCKER_REGISTRY_USERNAME` | Optional registry username used to pull a configured private extension package or private update image. |
+| `DOCKER_REGISTRY_TOKEN` | Optional pull-only registry token paired with `DOCKER_REGISTRY_USERNAME`; never store it in TOML. |
+
+QQ Official custom command keyboards are a TOML capability, not an environment
+variable. Keep `bot.qq_official.accounts.<alias>.custom_keyboards = false` unless
+Tencent has enabled the invite-only custom-button permission for that AppID.
+Account startup policy is also TOML: use `required = true` only when that account
+must become `READY`/`RESUMED` for the container to be considered started, and
+adjust `bot.qq_official.startup_timeout_seconds` when the default 15 seconds is
+not suitable. Neither setting contains a secret or belongs in Unraid variables.
+
+Published Docker images include the QQ Official runtime together with the
+OneBot/NapCat runtime. Complete official credentials select QQ Official as the
+only outbound transport and force NapCat silent; failures never fall back to
+NapCat. Without official credentials, `bot.onebot.send_messages` controls
+OneBot outbound. A source checkout uses `uv sync --extra qq-official` followed by
+`uv run --no-sync python -m ironsbot`. A custom OneBot-only image may explicitly
+set `--build-arg IRONSBOT_RUNTIME_EXTRA=` to omit the optional SDK dependency.
+
+Validate a mounted configuration without starting adapters, schedulers,
+databases, or network clients:
+
+```bash
+docker run --rm --entrypoint python \
+  -v /mnt/user/appdata/ironsbot/config:/config:ro \
+  --env-file /path/to/a/temporary-validation.env \
+  murmansk5000/ironsbot:<exact-tag> \
+  -m ironsbot.config_check --no-dotenv --config /config/ironsbot.toml
+```
+
+Use a copied TOML and a temporary env file for migration checks. The command
+prints only transport selection, configured account aliases, and AI provider
+aliases/model counts; it never prints credential values or transport IDs.
 
 Set superusers, listen address, port, command prefixes, and logging under
 `[bot]` in TOML.
@@ -314,15 +396,15 @@ Message actions may also use feature names such as `web_activity_link`,
 `web_activity_push`, or `seerinfo`.
 
 ```toml
-[features]
-superuser_bypass = true
-
-[features.group_aliases]
+[identities.groups]
 admin = 123456789
 main = 987654321
 
-[features.user_aliases]
+[identities.users]
 owner = 1234567890
+
+[features]
+superuser_bypass = true
 
 [features.group_policy]
 admin = ["admin_notice"]
@@ -375,13 +457,13 @@ This is the same kind of output as the built-in `战队<team_id>` query, but the
 Enable the feature and default reminder settings in `ironsbot.toml`:
 
 ```toml
-[features]
-
-[features.group_aliases]
+[identities.groups]
 example = 987654321
 
-[features.user_aliases]
+[identities.users]
 owner = 1234567890
+
+[features]
 
 [features.group_policy]
 example = ["team_resource_subscription"]
@@ -407,6 +489,26 @@ Then group owners/admins manage subscriptions in QQ:
 
 Keep real QQ group IDs in a mounted config file outside the repository, such as an Unraid appdata directory. Runtime team subscriptions are stored in the shared `[paths].qq_state` database; do not commit that database to GitHub.
 
+## OneBot 自发指令（Docker / Unraid）
+
+在容器挂载的 TOML 配置中按需添加，不新增 Unraid 环境变量：
+
+```toml
+[bot.onebot.self_commands]
+enabled = false
+prefixes = ["演示 ", "示范 "]
+```
+
+默认关闭，未使用者无需迁移。开启时同时在 NapCat 打开 `reportSelfMessage`，
+使用机器人 QQ 本人在群内发送 `演示 帮助`；数字选择和退出也写成
+`演示 1`、`演示 0`。前缀末尾空格有意义，多个前缀按最长匹配。
+该 QQ 只使用已有 TOML 权限，不自动变为超级管理员或管理通知收件人。
+官方凭据接管或 OneBot 发送关闭时始终静默，不回退到 NapCat。
+
+从原版迁移：`[runtime.self_commands]` 改成 `[bot.onebot.self_commands]`，
+`prefix` 改成 `prefixes`，删除旧 `superuser`；不保留旧字段兼容入口。
+当前消息含 `@全体成员` 时不响应，引用正文中的提及除外。
+
 ## Unraid
 
 This repository includes a Community Applications-ready Unraid template:
@@ -423,6 +525,19 @@ https://raw.githubusercontent.com/Murmansk5000/IronsBot/main/templates/ironsbot.
 The Unraid template exposes a minimal variable set and mounts a config
 directory. Put behavior and runtime settings in `/config/ironsbot.toml`; keep
 only `APP_CONFIG_PATH` and secret values as environment variables.
+
+## Topic Push and Pet Flip
+
+Docker and Unraid deployments enable `push_topics` and `pet_flip` through the
+mounted TOML feature policies. Both belong to `all`; enabling topic push does
+not subscribe any group or user. No new container variables, secret fields or
+port mappings are required. Keep the existing `/app/data` mount for persistent
+topic subscriptions and delivery records. See the main README for commands,
+administrative permissions and programmatic scheduling.
+
+Unraid 中文说明：在 TOML 的群或用户功能配置中加入 `push_topics`、`pet_flip`，
+已有 `all` 会包含它们；不需要修改 XML 模板、增加环境变量或修改端口。
+主题需要显式订阅，已有 TD 订阅与机器人路由继续生效。
 
 ## Privacy Notes
 

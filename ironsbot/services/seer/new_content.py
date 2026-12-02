@@ -3,23 +3,22 @@
 
 from __future__ import annotations
 
-import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from zoneinfo import ZoneInfo
 
-from sqlalchemy.exc import SQLAlchemyError
+from ironsbot.core.value_coercion import require_int
 
 if TYPE_CHECKING:
-    from sqlmodel import Session
-
-    from ironsbot.services.seer.data import SeerDataAccess
-
+    from collections.abc import Callable
 
 NewContentCategory = Literal[
     "achievement",
     "pet",
+    "peak_pool",
+    "peak_expert_pool",
+    "peak_master_pool",
     "pet_skin",
     "skill",
     "mintmark",
@@ -28,11 +27,15 @@ NewContentCategory = Literal[
     "mount",
     "autocard_card",
     "autocard_role",
+    "autocard_chip",
     "autocard_sanctuary_effect",
 ]
 
 NEW_CONTENT_CATEGORIES: tuple[NewContentCategory, ...] = (
     "pet",
+    "peak_pool",
+    "peak_expert_pool",
+    "peak_master_pool",
     "pet_skin",
     "skill",
     "mintmark",
@@ -42,6 +45,7 @@ NEW_CONTENT_CATEGORIES: tuple[NewContentCategory, ...] = (
     "achievement",
     "autocard_card",
     "autocard_role",
+    "autocard_chip",
     "autocard_sanctuary_effect",
 )
 
@@ -51,28 +55,84 @@ NEW_CONTENT_CATEGORIES: tuple[NewContentCategory, ...] = (
 AUTOCARD_NEW_CONTENT_CATEGORIES: tuple[NewContentCategory, ...] = (
     "autocard_card",
     "autocard_role",
+    "autocard_chip",
     "autocard_sanctuary_effect",
+)
+
+PEAK_POOL_NEW_CONTENT_CATEGORIES: tuple[NewContentCategory, ...] = (
+    "peak_pool",
+    "peak_expert_pool",
+    "peak_master_pool",
 )
 
 CATEGORY_NAMES: dict[NewContentCategory, str] = {
     "achievement": "新增成就",
     "pet": "新增精灵",
+    "peak_pool": "竞技池变化",
+    "peak_expert_pool": "专家池变化",
+    "peak_master_pool": "大师池变化",
     "pet_skin": "新增皮肤",
     "skill": "新增技能",
     "mintmark": "新增刻印",
     "suit": "新增套装",
     "equip": "新增部件",
     "mount": "新增座驾",
-    "autocard_card": "新增群星",
+    "autocard_card": "新增群星卡牌",
     "autocard_role": "新增群星角色",
+    "autocard_chip": "新增群星芯片",
     "autocard_sanctuary_effect": "新增群星场地",
 }
-_CONFIG_VERSION_DATE_LENGTH = 8
-_CONFIG_VERSION_TIMESTAMP_LENGTH = 14
+DEFAULT_NEW_CONTENT_AUTO_EXPAND_MAX_ITEMS = 5
+
+
+class NewContentIndexRepositoryError(RuntimeError):
+    """The published database does not expose a complete new-content index."""
+
+
+@dataclass(frozen=True, slots=True)
+class NewContentIndexItem:
+    category: str
+    entity_id: int
+    name: str
+    sort_value: int
+    payload: dict[str, Any]
+    change_kind: str
+
+
+@dataclass(frozen=True, slots=True)
+class NewContentIndexCategoryState:
+    category: str
+    comparison_ready: bool
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class NewContentIndex:
+    config_version: str
+    weekly_cycle: str
+    baseline_established: bool
+    items: tuple[NewContentIndexItem, ...]
+    category_states: tuple[NewContentIndexCategoryState, ...]
+    cycle_start: str = ""
+    cycle_end: str = ""
+    cycle_status: str = ""
+    cycle_kind: str = "preview"
+
+
+class NewContentRepository(Protocol):
+    def load(self) -> NewContentIndex: ...
 
 
 class NewContentIndexUnavailableError(RuntimeError):
     """The downloaded SeerAPI release predates the embedded index."""
+
+
+class NewContentSnapshotChangedError(RuntimeError):
+    """A retained menu does not describe the selected publication's index."""
+
+
+class NewContentWeekExpiredError(NewContentSnapshotChangedError):
+    """A retained menu belongs to an earlier content week."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +161,21 @@ class NewContentSnapshot:
     weekly_cycle: str
     items: tuple[NewContentItem, ...]
     category_states: tuple[NewContentCategoryState, ...] = ()
+    source_weekly_cycle: str = ""
+    is_current_week: bool = True
+    cycle_start: str = ""
+    cycle_end: str = ""
+    cycle_status: str = ""
+    cycle_kind: str = "preview"
+
+    @property
+    def update_label(self) -> str:
+        if self.cycle_kind != "maintenance" or not self.cycle_start:
+            return ""
+        stamp = datetime.fromisoformat(self.cycle_start).astimezone(
+            ZoneInfo("Asia/Shanghai")
+        )
+        return f"{stamp.month}月{stamp.day}日更新"
 
     def items_for(self, category: NewContentCategory) -> tuple[NewContentItem, ...]:
         return tuple(item for item in self.items if item.category == category)
@@ -109,45 +184,235 @@ class NewContentSnapshot:
         for state in self.category_states:
             if state.category == category:
                 return state
-        # Older releases do not carry per-category state. Their index is still
-        # trustworthy when its legacy global baseline was completed.
         return NewContentCategoryState(
             category=category,
-            comparison_ready=self.baseline_established,
-            reason=(
-                "legacy_index"
-                if self.baseline_established
-                else "history_unavailable"
-            ),
+            comparison_ready=False,
+            reason="source_unavailable",
         )
 
     def is_category_comparable(self, category: NewContentCategory) -> bool:
         return self.category_state(category).comparison_ready
 
 
+def is_new_content_category_auto_expanded(
+    snapshot: NewContentSnapshot,
+    category: NewContentCategory,
+    max_items: int,
+) -> bool:
+    """Expand root previews with a bounded number of relevant additions."""
+
+    additions = _new_content_category_preview_additions(snapshot, category)
+    return bool(additions) and (
+        category == "autocard_chip" or len(additions) <= max_items
+    )
+
+
+def new_content_category_preview_items(
+    snapshot: NewContentSnapshot,
+    category: NewContentCategory,
+    max_items: int,
+) -> tuple[NewContentItem, ...]:
+    """Return bounded additions suitable for the root menu."""
+
+    if max_items <= 0:
+        return ()
+    return _new_content_category_preview_additions(snapshot, category)[
+        : min(max_items, 5)
+    ]
+
+
+def _new_content_category_preview_additions(
+    snapshot: NewContentSnapshot,
+    category: NewContentCategory,
+) -> tuple[NewContentItem, ...]:
+    if category != "skill":
+        return snapshot.items_for(category)
+    additions = tuple(
+        item for item in snapshot.items_for(category) if item.change_kind == "added"
+    )
+    if category != "skill":
+        return additions
+    return _existing_pet_skill_additions(snapshot, additions)
+
+
+def _existing_pet_skill_additions(
+    snapshot: NewContentSnapshot,
+    skills: tuple[NewContentItem, ...],
+) -> tuple[NewContentItem, ...]:
+    new_pets = tuple(
+        item for item in snapshot.items_for("pet") if item.change_kind == "added"
+    )
+    new_pet_ids = {item.entity_id for item in new_pets}
+    new_pet_names = {item.name.strip() for item in new_pets if item.name.strip()}
+    return tuple(
+        skill
+        for skill in skills
+        if _skill_belongs_to_existing_pet(skill, new_pet_ids, new_pet_names)
+    )
+
+
+def _skill_belongs_to_existing_pet(
+    skill: NewContentItem,
+    new_pet_ids: set[int],
+    new_pet_names: set[str],
+) -> bool:
+    pets = skill.payload.get("pets")
+    if not isinstance(pets, list) or not pets:
+        return False
+    for pet in pets:
+        if not isinstance(pet, dict):
+            continue
+        raw_id = pet.get("id")
+        pet_id = (
+            raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else 0
+        )
+        pet_name = str(pet.get("name", "")).strip()
+        if pet_id:
+            if pet_id not in new_pet_ids:
+                return True
+            continue
+        if pet_name and pet_name not in new_pet_names:
+            return True
+    return False
+
+
+def format_new_content_category_count(
+    items: tuple[NewContentItem, ...],
+) -> str:
+    """Show additions and corrections separately in weekly category menus."""
+
+    added = sum(item.change_kind == "added" for item in items)
+    modified = sum(item.change_kind == "modified" for item in items)
+    parts = []
+    if added:
+        parts.append(f"{added} 项新增")
+    if modified:
+        parts.append(f"{modified} 项修改")
+    return "｜".join(parts) or "0 项"
+
+
 class NewContentService:
     """Read-only access to the publication index; no local baseline is kept."""
 
-    def __init__(self, data: SeerDataAccess) -> None:
-        self._data = data
+    def __init__(
+        self,
+        repository: NewContentRepository,
+        *,
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._repository = repository
+        self._now = now or (lambda: datetime.now(timezone.utc))
 
     def snapshot(self) -> NewContentSnapshot:
-        with self._data.query(_load_snapshot) as snapshot:
-            return snapshot
+        try:
+            index = self._repository.load()
+            snapshot = _snapshot_from_index(index)
+            if index.cycle_kind == "maintenance":
+                return self._maintenance_snapshot(index, snapshot)
+            if index.cycle_start and index.cycle_end:
+                start, end = _official_cycle_bounds(index)
+                now = self._now()
+                if now.tzinfo is None:
+                    now = now.replace(tzinfo=timezone.utc)
+                if now < start or now >= end:
+                    return replace(
+                        snapshot,
+                        is_current_week=False,
+                        cycle_status="scheduled" if now < start else "expired",
+                        items=(),
+                        category_states=(),
+                    )
+                if index.cycle_status in {"scheduled", "expired"}:
+                    return replace(snapshot, cycle_status="syncing", items=())
+                return snapshot
+            return replace(
+                snapshot,
+                is_current_week=False,
+                cycle_status="cycle_unavailable",
+                items=(),
+                category_states=(),
+            )
+        except (NewContentIndexRepositoryError, TypeError, ValueError) as error:
+            raise NewContentIndexUnavailableError from error
+
+    def _maintenance_snapshot(
+        self, index: NewContentIndex, snapshot: NewContentSnapshot
+    ) -> NewContentSnapshot:
+        if not index.cycle_start:
+            return replace(
+                snapshot,
+                is_current_week=False,
+                cycle_status="cycle_unavailable",
+                items=(),
+                category_states=(),
+            )
+        start = datetime.fromisoformat(index.cycle_start)
+        if start.tzinfo is None:
+            message = "maintenance batch requires a timezone"
+            raise ValueError(message)
+        now = self._now()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        if now < start:
+            return replace(
+                snapshot,
+                is_current_week=False,
+                cycle_status="scheduled",
+                items=(),
+                category_states=(),
+            )
+        if index.cycle_status != "ready":
+            status = (
+                "syncing" if index.cycle_status == "scheduled" else index.cycle_status
+            )
+            return replace(
+                snapshot,
+                is_current_week=status != "cycle_unavailable",
+                cycle_status=status,
+                items=(),
+                category_states=(),
+            )
+        return snapshot
+
+    def require_snapshot(self, expected: NewContentSnapshot) -> None:
+        """Validate retained menu facts against an already-bound data reader."""
+
+        current = self.snapshot()
+        if not current.is_current_week:
+            raise NewContentWeekExpiredError
+        if current != expected:
+            raise NewContentSnapshotChangedError
 
 
-def format_new_content_item_description(item: NewContentItem) -> str:
+def _official_cycle_bounds(index: NewContentIndex) -> tuple[datetime, datetime]:
+    start = datetime.fromisoformat(index.cycle_start)
+    end = datetime.fromisoformat(index.cycle_end)
+    if start.tzinfo is None or end.tzinfo is None or start >= end:
+        raise NewContentIndexUnavailableError
+    return start, end
+
+
+def format_new_content_item_description(item: NewContentItem) -> str:  # noqa: PLR0911
     """Keep text and rendered new-content menus on the same item wording."""
 
     change = "修改" if item.change_kind == "modified" else "新增"
     if item.category == "achievement":
-        point = int(item.payload.get("point", 0))
+        point = require_int(item.payload.get("point", 0), field="achievement.point")
         titles = item.payload.get("titles", [])
         title_text = f"｜称号：{titles[0].get('name', '')}" if titles else ""
         return f"{change}｜{item.entity_id}｜{point} 点{title_text}"
     if item.category == "pet_skin":
         pet_name = str(item.payload.get("pet_name", ""))
         return f"{change}｜{item.entity_id}｜{pet_name or '未关联精灵'}"
+    if item.category in PEAK_POOL_NEW_CONTENT_CATEGORIES:
+        formatter = (
+            _format_peak_master_cost
+            if item.category == "peak_master_pool"
+            else _format_peak_pool_limit
+        )
+        previous_limit = formatter(item.payload.get("previous_limit"))
+        current_limit = formatter(item.payload.get("current_limit"))
+        return f"修改｜{item.entity_id}｜{previous_limit} → {current_limit}"
     if item.category == "skill":
         pets = item.payload.get("pets", [])
         names = (
@@ -163,147 +428,109 @@ def format_new_content_item_description(item: NewContentItem) -> str:
     if item.category in {"autocard_card", "autocard_role"}:
         kind = "角色" if item.category == "autocard_role" else "卡牌"
         return f"{change}｜{item.entity_id}｜{kind}"
+    if item.category == "autocard_chip":
+        rarity = {1: "普通", 2: "稀有", 3: "传说"}.get(
+            require_int(item.payload.get("rarity", 0), field="chip.rarity"), "其他"
+        )
+        return f"{change}｜{item.entity_id}｜{rarity}"
     if item.category == "autocard_sanctuary_effect":
         sanctuary = str(item.payload.get("sanctuary_name", "")).strip()
-        sanctuary = sanctuary or f"圣域 {int(item.payload.get('sanctuary_id', 0))}"
+        sanctuary_id = require_int(
+            item.payload.get("sanctuary_id", 0), field="sanctuary.id"
+        )
+        sanctuary = sanctuary or f"圣域 {sanctuary_id}"
         pet_name = str(item.payload.get("sanctuary_pet_name", "")).strip()
         pet = f"｜精灵王：{pet_name}" if pet_name else ""
-        unlock_round = int(item.payload.get("unlock_round", 0))
+        unlock_round = require_int(
+            item.payload.get("unlock_round", 0), field="sanctuary.unlock_round"
+        )
         phase = "基础圣域" if unlock_round == 0 else f"第 {unlock_round} 回合祝印"
         return f"{change}｜{sanctuary}{pet}｜{phase}"
     return f"{change}｜{item.entity_id}"
 
 
-def _load_snapshot(session: Session) -> NewContentSnapshot:
-    try:
-        connection = session.connection()
-        release = (
-            connection
-            .exec_driver_sql(
-                """
-            SELECT current_config_version, weekly_cycle, baseline_established
-            FROM new_content_release
-            WHERE id = 1
-            """
-            )
-            .mappings()
-            .first()
-        )
-        if release is None:
-            raise NewContentIndexUnavailableError
-        rows = (
-            connection
-            .exec_driver_sql(
-                """
-            SELECT category, entity_id, name, sort_value, payload_json, change_kind
-            FROM new_content_item
-            ORDER BY category, sort_value, entity_id
-            """
-            )
-            .mappings()
-            .all()
-        )
-        state_rows = ()
-        has_category_state = connection.exec_driver_sql(
-            """
-            SELECT 1
-            FROM sqlite_master
-            WHERE type = 'table' AND name = 'new_content_category_state'
-            """
-        ).first()
-        if has_category_state:
-            state_rows = (
-                connection
-                .exec_driver_sql(
-                    """
-                    SELECT category, comparison_ready, reason
-                    FROM new_content_category_state
-                    ORDER BY category
-                    """
-                )
-                .mappings()
-                .all()
-            )
-    except SQLAlchemyError as error:
-        raise NewContentIndexUnavailableError from error
+def _format_peak_pool_limit(value: object) -> str:
+    if value is None:
+        return "不限"
+    return f"限{require_int(value, field='peak_pool.limit')}"
 
+
+def _format_peak_master_cost(value: object) -> str:
+    if value is None:
+        return "未列入"
+    return f"{require_int(value, field='peak_master_pool.cost')} 点"
+
+
+def _snapshot_from_index(index: NewContentIndex) -> NewContentSnapshot:
     items: list[NewContentItem] = []
-    for row in rows:
-        category = str(row["category"])
+    for row in index.items:
+        category = row.category
         if category not in NEW_CONTENT_CATEGORIES:
-            continue
-        try:
-            payload = json.loads(str(row["payload_json"]))
-        except json.JSONDecodeError:
-            payload = {}
+            raise ValueError(category)
+        if row.change_kind not in {"added", "modified"}:
+            raise ValueError(row.change_kind)
         items.append(
             NewContentItem(
                 category=category,  # type: ignore[arg-type]
-                entity_id=int(row["entity_id"]),
-                name=str(row["name"]),
-                sort_value=int(row["sort_value"]),
-                payload=payload if isinstance(payload, dict) else {},
-                change_kind=(
-                    "modified" if str(row["change_kind"]) == "modified" else "added"
-                ),
+                entity_id=row.entity_id,
+                name=row.name,
+                sort_value=row.sort_value,
+                payload=row.payload,
+                change_kind=row.change_kind,  # type: ignore[arg-type]
             )
         )
     category_states: list[NewContentCategoryState] = []
-    for row in state_rows:
-        category = str(row["category"])
+    for row in index.category_states:
+        category = row.category
         if category not in NEW_CONTENT_CATEGORIES:
-            continue
+            raise ValueError(category)
         category_states.append(
             NewContentCategoryState(
                 category=category,  # type: ignore[arg-type]
-                comparison_ready=bool(row["comparison_ready"]),
-                reason=str(row["reason"]),
+                comparison_ready=row.comparison_ready,
+                reason=row.reason,
             )
         )
     return NewContentSnapshot(
-        baseline_established=bool(release["baseline_established"]),
-        config_version=str(release["current_config_version"]),
-        weekly_cycle=_current_content_date(
-            str(release["current_config_version"]),
-            str(release["weekly_cycle"]),
+        baseline_established=index.baseline_established,
+        config_version=index.config_version,
+        weekly_cycle=(
+            datetime.fromisoformat(index.cycle_start)
+            .astimezone(ZoneInfo("Asia/Shanghai"))
+            .date()
+            .isoformat()
+            if index.cycle_kind == "maintenance" and index.cycle_start
+            else index.cycle_start[:10]
+            if index.cycle_start
+            else index.weekly_cycle
         ),
         items=tuple(items),
         category_states=tuple(category_states),
+        source_weekly_cycle=index.weekly_cycle,
+        cycle_start=index.cycle_start,
+        cycle_end=index.cycle_end,
+        cycle_status=index.cycle_status,
+        cycle_kind=index.cycle_kind,
     )
-
-
-def _current_content_date(config_version: str, fallback: str) -> str:
-    """Show the current release date, not the older comparison baseline date."""
-
-    try:
-        if (
-            len(config_version) == _CONFIG_VERSION_TIMESTAMP_LENGTH
-            and config_version.isdigit()
-        ):
-            return (
-                datetime.strptime(config_version, "%Y%m%d%H%M%S")
-                .replace(tzinfo=timezone.utc)
-                .astimezone(ZoneInfo("Asia/Shanghai"))
-                .date()
-                .isoformat()
-            )
-        if (
-            len(config_version) == _CONFIG_VERSION_DATE_LENGTH
-            and config_version.isdigit()
-        ):
-            return (
-                datetime.strptime(config_version, "%Y%m%d")
-                .replace(tzinfo=timezone.utc)
-                .date()
-                .isoformat()
-            )
-    except ValueError:
-        pass
-    return fallback
 
 
 def new_content_unavailable_message() -> str:
     return "当前数据版本尚未提供新增内容记录。"
+
+
+def new_content_stale_week_message(snapshot: NewContentSnapshot) -> str:
+    if snapshot.cycle_status == "cycle_unavailable":
+        if snapshot.cycle_kind == "maintenance":
+            return "尚未取得可信的官方维护更新批次，暂无法生成新增内容。"
+        return "当前数据版本尚未提供官方预告档期，请更新 SeerAPI 数据。"
+    if snapshot.cycle_status == "expired":
+        return "本档新增内容展示已结束，等待下一档预告。"
+    if snapshot.cycle_status == "scheduled":
+        return "下一档预告尚未开始，新增内容将在档期开始后更新。"
+    return (
+        f"当前数据版本仍为 {snapshot.source_weekly_cycle} 周期，"
+        "本周暂未获得可验证的新增或修改内容。"
+    )
 
 
 def new_content_category_unavailable_message(

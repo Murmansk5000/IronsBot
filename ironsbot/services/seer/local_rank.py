@@ -6,6 +6,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
+from ironsbot.core.value_coercion import coerce_positive_int
 from ironsbot.services.seer import local_rank_formatting
 from ironsbot.services.seer.local_rank_metrics import (
     LOCAL_METRICS,
@@ -17,6 +18,7 @@ from ironsbot.services.seer.local_rank_models import (
     LocalRankEntry,
     LocalRankSummary,
 )
+from ironsbot.services.seer.peak_modes import PEAK_MODE_NAMES
 from ironsbot.services.seer.player_request_protection import (
     PlayerRequestPausedError,
 )
@@ -30,12 +32,12 @@ from ironsbot.services.seer.sequ_extra import (
     fetch_unity_part_one,
     fetch_unity_peak,
 )
-from ironsbot.services.seer.value_coercion import coerce_positive_int
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from ironsbot.config.models.seer import LocalRankConfig, PlayerQueryConfig
+    from ironsbot.core.platform import ActorRef
     from ironsbot.services.operations.headless import HeadlessGame
     from ironsbot.services.seer.local_rank_metrics import MetricSpec
     from ironsbot.services.seer.player_request_protection import (
@@ -50,6 +52,10 @@ logger = logging.getLogger(__name__)
 
 class LocalRankRepository(Protocol):
     max_players: int
+
+    def metric_standings(
+        self, player_id: int, inputs: Mapping[str, tuple[int, int | None]]
+    ) -> dict[str, tuple[int, int, int]]: ...
 
     def entries(
         self,
@@ -160,11 +166,33 @@ class LocalRankService:
     def stats(self) -> LocalRankCacheStats:
         return self.repository.stats(LOCAL_METRICS)
 
-    def can_cache(self, player_id: int) -> bool:
-        return (
-            not self.exclusion_policy.excludes_from_sample(player_id)
-            and self.repository.can_cache(player_id)
+    def current_summary(
+        self,
+        player_id: int,
+        metrics: Mapping[str, MetricValue],
+        *,
+        peak_sub_key: int | None,
+    ) -> LocalRankSummary:
+        if not self.config.enabled or self.exclusion_policy.excludes_from_sample(
+            player_id
+        ):
+            return LocalRankSummary()
+        inputs = {
+            spec.key: (value, peak_sub_key if spec.season_limited else None)
+            for spec in LOCAL_METRICS
+            if (metric := metrics.get(spec.key)) is not None
+            and (value := coerce_positive_int(metric.get("value"))) is not None
+        }
+        return self._format_summary(
+            metrics,
+            self.repository.metric_standings(player_id, inputs),
+            peak_sub_key=peak_sub_key,
         )
+
+    def can_cache(self, player_id: int) -> bool:
+        return not self.exclusion_policy.excludes_from_sample(
+            player_id
+        ) and self.repository.can_cache(player_id)
 
     async def upsert_metrics(
         self,
@@ -216,6 +244,8 @@ class LocalRankService:
         peak_standard_score: int | None,
         peak_wild_score: int | None,
         peak_expert_score: int | None,
+        peak_master_score: int | None = None,
+        available_modes: frozenset[str] | None = None,
         clear_metric_keys: frozenset[str] = frozenset(),
     ) -> LocalRankSummary:
         current_metrics = collect_metrics(
@@ -228,6 +258,8 @@ class LocalRankService:
             peak_standard_score=peak_standard_score,
             peak_wild_score=peak_wild_score,
             peak_expert_score=peak_expert_score,
+            peak_master_score=peak_master_score,
+            available_modes=available_modes,
         )
         for metric_key in clear_metric_keys:
             current_metrics.pop(metric_key, None)
@@ -245,7 +277,7 @@ class LocalRankService:
         player_ids: Sequence[int] | None = None,
         *,
         background: bool = False,
-        user_id: int | None = None,
+        actor: ActorRef | None = None,
     ) -> LocalRankRefreshResult:
         if player_ids is None:
             player_ids = self.repository.refresh_candidate_ids(
@@ -269,24 +301,18 @@ class LocalRankService:
                     peak_sub_key=peak_sub_key,
                     player_id=player_id,
                     background=background,
-                    user_id=user_id,
+                    actor=actor,
                 )
             except asyncio.TimeoutError:
-                result.failures.append(
-                    LocalRankRefreshFailure(player_id, "查询超时")
-                )
+                result.failures.append(LocalRankRefreshFailure(player_id, "查询超时"))
             except PlayerRequestPausedError as error:
-                result.failures.append(
-                    LocalRankRefreshFailure(player_id, str(error))
-                )
+                result.failures.append(LocalRankRefreshFailure(player_id, str(error)))
                 logger.info(
                     "local rank cache auto refresh stopped: player requests paused"
                 )
                 break
             except Exception as error:  # noqa: BLE001
-                result.failures.append(
-                    LocalRankRefreshFailure(player_id, str(error))
-                )
+                result.failures.append(LocalRankRefreshFailure(player_id, str(error)))
             else:
                 result.success += 1
             await asyncio.sleep(self.config.refresh_interval_seconds)
@@ -299,7 +325,7 @@ class LocalRankService:
         peak_sub_key: int | None,
         player_id: int,
         background: bool,
-        user_id: int | None,
+        actor: ActorRef | None,
     ) -> None:
         async def refresh_one() -> None:
             active_game = game() if callable(game) else game
@@ -324,7 +350,7 @@ class LocalRankService:
             return
         await self.requests.run(
             refresh_one,
-            user_id=user_id,
+            actor=actor,
             label="本地样本刷新" if background else "手动样本刷新",
             background=background,
         )
@@ -381,6 +407,10 @@ class LocalRankService:
             peak_standard_score=peak_standard_score,
             peak_wild_score=peak_wild_score,
             peak_expert_score=peak_expert_score,
+            peak_master_score=build_peak_rating_score(
+                unity_peak.current_m_rank, unity_peak.current_m_star
+            ),
+            available_modes=PEAK_MODE_NAMES,
         )
 
     @staticmethod

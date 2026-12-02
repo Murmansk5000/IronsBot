@@ -1,15 +1,24 @@
+import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from ironsbot.core.time import TZ_CN
 from ironsbot.services.bilibili.auth import is_bili_auth_invalid
+from ironsbot.services.bilibili.categories import classify_dynamic
 from ironsbot.services.bilibili.checkpoints import (
     DynamicItem,
     initialize_missing_checkpoints,
     mark_checkpoint,
 )
-from ironsbot.services.bilibili.parser import target_dynamics_from_response
+from ironsbot.services.bilibili.parser import (
+    dynamic_id,
+    item_author_mid,
+    target_dynamics_from_response,
+)
 from ironsbot.services.bilibili.push import (
     DynamicHistorySnapshot,
     build_dynamic_history_snapshot_for_item,
@@ -19,21 +28,97 @@ from ironsbot.services.bilibili.push import (
 )
 from ironsbot.services.bilibili.schedule import (
     auto_check_due,
+    boost_slots_at,
+    boost_slots_due,
     mark_auto_check,
+    mark_boost_slots_completed,
 )
 from ironsbot.services.bilibili.service import (
     BilibiliService,
     BiliFeedResponse,
 )
-from ironsbot.services.bilibili.targets import BiliPushTargets
+from ironsbot.services.bilibili.target_models import BiliPushTargets
 
 logger = logging.getLogger(__name__)
 HTTP_OK = 200
+SEER_OFFICIAL_UID = 1310714247
 AuthInvalidHandler = Callable[[str], Awaitable[None]]
 DynamicPushSender = Callable[
-    [dict[str, Any], int, int, BiliPushTargets],
+    [dict[str, Any], int, int, BiliPushTargets, tuple[str, ...]],
     Awaitable[None],
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class DynamicPushBatch:
+    checkpoint_changed: bool
+    discovered_new: bool = False
+    delivery_tasks: tuple[asyncio.Task[None], ...] = ()
+    discovered_uids: frozenset[int] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimedDynamicDelivery:
+    item: dict[str, Any]
+    pub_ts: int
+    author_mid: int
+    targets: BiliPushTargets
+    categories: tuple[str, ...]
+    snapshot: DynamicHistorySnapshot
+    history_id: str
+
+
+def _start_claimed_dynamic(
+    service: BilibiliService,
+    send_push: DynamicPushSender,
+    delivery: ClaimedDynamicDelivery,
+) -> asyncio.Task[None]:
+    if service.register_delivery is not None:
+        try:
+            service.register_delivery(
+                delivery.item,
+                delivery.pub_ts,
+                delivery.author_mid,
+                delivery.targets,
+                delivery.categories,
+            )
+        except BaseException:
+            service.history.release_delivery_claim(delivery.history_id)
+            raise
+    return service.spawn_delivery(
+        delivery.history_id, _deliver_claimed_dynamic(service, send_push, delivery)
+    )
+
+
+async def _deliver_claimed_dynamic(
+    service: BilibiliService,
+    send_push: DynamicPushSender,
+    delivery: ClaimedDynamicDelivery,
+) -> None:
+    try:
+        await send_push(
+            delivery.item,
+            delivery.pub_ts,
+            delivery.author_mid,
+            delivery.targets,
+            delivery.categories,
+        )
+    except BaseException:
+        service.history.release_delivery_claim(delivery.history_id)
+        raise
+    service.history.save_snapshot(mark_history_snapshot_pushed(delivery.snapshot))
+    service.history.advance_checkpoint(delivery.author_mid, delivery.pub_ts)
+
+
+@dataclass(frozen=True, slots=True)
+class MonitorCheckResult:
+    executed: bool = False
+    valid_response: bool = False
+    discovered_new: bool = False
+    discovered_uids: frozenset[int] = frozenset()
+
+    def __bool__(self) -> bool:
+        return self.executed
 
 
 async def _is_valid_dynamic_response(
@@ -81,20 +166,39 @@ async def _push_new_dynamics(
     valid_dynamics: list[DynamicItem],
     checkpoints: dict[int, int],
     send_push: DynamicPushSender,
-) -> bool:
+    *,
+    cookie: str = "",
+) -> DynamicPushBatch:
     checkpoint_changed = False
-    for pub_ts, item in valid_dynamics:
+    discovered_new = False
+    discovered_uids: set[int] = set()
+    delivery_tasks: list[asyncio.Task[None]] = []
+    cookie = cookie or service.cookie_store.load()
+    for pub_ts, feed_item in valid_dynamics:
+        item = await service.resolve_dynamic_item(feed_item, cookie=cookie)
+        service.observe_live_preview(item)
+        author_mid = item_author_mid(item)
+        category_config = service.targets.category_config_for_uid(author_mid)
+        categories = classify_dynamic(item, category_config)
         snapshot = build_dynamic_history_snapshot_for_item(
             item,
             pub_ts=pub_ts,
-            suppress_patterns=service.config.filters.suppress_push_patterns,
+            suppress_patterns=service.targets.suppress_patterns_for_uid(author_mid),
         )
         if snapshot is None:
             continue
 
         author_mid = snapshot.author_mid
+        service.observe_edit(item, pub_ts, author_mid)
         last_saved_time = checkpoints.get(author_mid, 0)
         service.history.save_snapshot(snapshot)
+        history_id = dynamic_id(item) or f"{author_mid}:{pub_ts}"
+        previous = service.history.get(history_id)
+        if previous is not None and previous.pushed:
+            checkpoint_changed = (
+                mark_checkpoint(checkpoints, author_mid, pub_ts) or checkpoint_changed
+            )
+            continue
         targets: BiliPushTargets | None = None
         decision = decide_dynamic_push_before_targets(
             pub_ts=pub_ts,
@@ -102,7 +206,10 @@ async def _push_new_dynamics(
             suppression_reason=snapshot.suppression_reason,
         )
         if decision is None:
-            targets = service.targets.push_targets_for_uid(author_mid)
+            targets = service.targets.push_targets_for_dynamic(
+                author_mid,
+                categories=categories,
+            )
             decision = decide_dynamic_push_after_targets(
                 has_targets=targets.has_targets
             )
@@ -110,51 +217,71 @@ async def _push_new_dynamics(
         if decision.status == "skip_existing":
             continue
 
+        discovered_new = True
+        discovered_uids.add(author_mid)
+
         if decision.status in {"suppressed", "no_targets"}:
             _log_non_delivery_decision(decision.status, snapshot)
+            service.history.save_snapshot(mark_history_snapshot_pushed(snapshot))
             checkpoint_changed = (
-                mark_checkpoint(checkpoints, author_mid, pub_ts)
-                or checkpoint_changed
+                mark_checkpoint(checkpoints, author_mid, pub_ts) or checkpoint_changed
             )
             continue
 
         if targets is None:
-            targets = service.targets.push_targets_for_uid(author_mid)
+            targets = service.targets.push_targets_for_dynamic(
+                author_mid,
+                categories=categories,
+            )
 
-        await send_push(
-            item,
-            pub_ts,
-            author_mid,
-            targets,
-        )
-        service.history.save_snapshot(mark_history_snapshot_pushed(snapshot))
-        checkpoint_changed = (
-            mark_checkpoint(checkpoints, author_mid, pub_ts)
-            or checkpoint_changed
+        if service.delivery_in_progress(history_id):
+            continue
+        if not service.history.try_claim_delivery(history_id):
+            continue
+        delivery_tasks.append(
+            _start_claimed_dynamic(
+                service,
+                send_push,
+                ClaimedDynamicDelivery(
+                    item, pub_ts, author_mid, targets, categories, snapshot, history_id
+                ),
+            )
         )
 
-    return checkpoint_changed
+    return DynamicPushBatch(
+        checkpoint_changed,
+        discovered_new,
+        tuple(delivery_tasks),
+        frozenset(discovered_uids),
+    )
 
 
 async def _do_check_logic(
     service: BilibiliService,
     on_auth_invalid: AuthInvalidHandler,
     send_push: DynamicPushSender,
-) -> None:
+    *,
+    review_edits: bool = False,
+) -> MonitorCheckResult:
+    result = MonitorCheckResult(executed=True)
     try:
         feed = await service.fetch_feed(service.cookie_store.load())
         if not await _is_valid_dynamic_response(
             feed,
             on_auth_invalid,
         ):
-            return
+            return result
+
+        result = MonitorCheckResult(executed=True, valid_response=True)
 
         valid_dynamics = target_dynamics_from_response(
             feed.data,
             service.targets.monitored_uids(),
         )
         if not valid_dynamics:
-            return
+            if service.edits is not None:
+                await service.edits.tick(set(), review=review_edits)
+            return result
 
         checkpoints = service.history.get_checkpoints()
         initialized_checkpoints = initialize_missing_checkpoints(
@@ -169,48 +296,143 @@ async def _do_check_logic(
                 f"({checkpoint.author_mid}): {checkpoint.pub_ts}"
             )
 
-        if await _push_new_dynamics(
+        push_batch = await _push_new_dynamics(
             service,
             valid_dynamics,
             checkpoints,
             send_push,
-        ):
+        )
+        if push_batch.checkpoint_changed:
             checkpoint_changed = True
 
         if checkpoint_changed:
             service.history.save_checkpoints(checkpoints)
             logger.info("Bilibili dynamic checkpoints updated")
 
+        if service.edits is not None:
+            await service.edits.tick(
+                {dynamic_id(item) for _published, item in valid_dynamics},
+                review=review_edits,
+            )
+
+        return MonitorCheckResult(
+            executed=True,
+            valid_response=True,
+            discovered_new=push_batch.discovered_new,
+            discovered_uids=push_batch.discovered_uids,
+        )
+
     except Exception:
         logger.exception("Bilibili monitor check failed")
+        return result
 
 
-async def run_monitor_check(
+async def run_monitor_check(  # noqa: PLR0913 - monitor coordination boundary
     service: BilibiliService,
     *,
     on_auth_invalid: AuthInvalidHandler,
     send_push: DynamicPushSender,
     is_startup_check: bool = False,
     force: bool = False,
-) -> bool:
+    now: datetime | None = None,
+) -> MonitorCheckResult:
+    current_now = (now or datetime.now(timezone.utc)).astimezone(TZ_CN)
+    active_boost_slots = boost_slots_at(service.config.polling, current_now)
+    due_boost_slots = boost_slots_due(service.auto_check_state, active_boost_slots)
     if service.check_lock.locked():
-        logger.info("Bilibili dynamic check is already running")
-        return False
+        completed_active_boost = bool(active_boost_slots) and not due_boost_slots
+        regular_due = (
+            is_startup_check
+            or force
+            or (
+                not active_boost_slots
+                and not completed_active_boost
+                and auto_check_due(
+                    service.auto_check_state, service.config.polling, current_now
+                )
+            )
+        )
+        service.pending_regular_check = service.pending_regular_check or regular_due
+        service.pending_boost_slots.update({slot.key: slot for slot in due_boost_slots})
+        service.pending_check = service.pending_regular_check or bool(
+            service.pending_boost_slots
+        )
+        logger.info(
+            "Bilibili dynamic check is already running; regular=%s boost_slots=%s",
+            regular_due,
+            len(due_boost_slots),
+        )
+        return MonitorCheckResult()
 
     async with service.check_lock:
-        now = datetime.now(timezone.utc).astimezone()
-        if (
-            not is_startup_check
-            and not force
-            and not auto_check_due(
+        result = MonitorCheckResult()
+        catch_up = force
+        while True:
+            current_now = (now or datetime.now(timezone.utc)).astimezone(TZ_CN)
+            active_boost_slots = boost_slots_at(service.config.polling, current_now)
+            merged_slots = {
+                slot.key: slot
+                for slot in (*active_boost_slots, *service.pending_boost_slots.values())
+            }
+            due_boost_slots = boost_slots_due(
                 service.auto_check_state,
-                service.config.polling,
-                now,
+                tuple(merged_slots.values()),
             )
-        ):
-            return False
+            completed_active_boost = bool(active_boost_slots) and not due_boost_slots
+            if not is_startup_check and not catch_up and completed_active_boost:
+                return result
+            if (
+                not is_startup_check
+                and not catch_up
+                and not due_boost_slots
+                and not auto_check_due(
+                    service.auto_check_state,
+                    service.config.polling,
+                    current_now,
+                )
+            ):
+                return result
 
-        await _do_check_logic(service, on_auth_invalid, send_push)
-        mark_auto_check(service.auto_check_state, now)
+            service.pending_check = False
+            service.pending_regular_check = False
+            service.pending_boost_slots.clear()
+            started = time.monotonic()
+            logger.info(
+                "Bilibili dynamic check started: boost_offsets=%s catch_up=%s",
+                [slot.starts_at.isoformat() for slot in due_boost_slots],
+                catch_up,
+            )
+            result = await _do_check_logic(
+                service,
+                on_auth_invalid,
+                send_push,
+                review_edits=not due_boost_slots and not is_startup_check,
+            )
+            logger.info(
+                "Bilibili dynamic check finished: valid=%s discovered_uids=%s "
+                "elapsed=%.3fs",
+                result.valid_response,
+                sorted(result.discovered_uids),
+                time.monotonic() - started,
+            )
+            if SEER_OFFICIAL_UID in result.discovered_uids and due_boost_slots:
+                mark_boost_slots_completed(
+                    service.auto_check_state,
+                    due_boost_slots,
+                    current_now,
+                )
+            mark_auto_check(service.auto_check_state, current_now)
+            is_startup_check = False
+            if not service.pending_check:
+                break
+            pending_slots = boost_slots_due(
+                service.auto_check_state,
+                tuple(service.pending_boost_slots.values()),
+            )
+            if not service.pending_regular_check and not pending_slots:
+                service.pending_check = False
+                service.pending_boost_slots.clear()
+                break
+            catch_up = True
 
-    return True
+    return result

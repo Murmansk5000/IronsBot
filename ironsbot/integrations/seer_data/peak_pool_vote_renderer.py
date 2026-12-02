@@ -5,8 +5,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ironsbot.services.seer.rendering.cache_key import render_request_cache_key
 from ironsbot.services.seer.rendering.peak_pool_vote import (
-    peak_pool_vote_cache_key,
     present_peak_pool_vote,
     render_peak_pool_vote_document,
 )
@@ -32,8 +32,13 @@ async def render_peak_pool_vote(
     generated_at: str,
 ) -> bytes:
     """Render one vote result after cache lookup and shared asset retrieval."""
-    content_key = peak_pool_vote_cache_key(pools, generated_at)
-    if cached := cache.get(_CACHE_CATEGORY, content_key):
+    pools = tuple(pools)
+    request_key = render_request_cache_key(
+        _CACHE_CATEGORY,
+        (generated_at, pools),
+    )
+    cache_entry = cache.entry(_CACHE_CATEGORY, request_key)
+    if cached := cache_entry.get():
         return cached
     assets = await load_pet_image_assets(
         images,
@@ -42,5 +47,5 @@ async def render_peak_pool_vote(
     )
     document = present_peak_pool_vote(pools, generated_at, assets)
     rendered = await render_peak_pool_vote_document(render_html, document)
-    cache.put(_CACHE_CATEGORY, content_key, rendered)
+    cache_entry.put(rendered)
     return rendered

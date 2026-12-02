@@ -2,34 +2,35 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass, field
 from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from nonebot.adapters.onebot.v11 import (
-    Bot,  # noqa: TC002 - NoneBot resolves it at runtime
-)
-from nonebot.log import logger
+from ironsbot.core.platform import BotAccountRef, Platform
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
 
-    from nonebot.internal.driver import Driver
-
-    from ironsbot.runtime.plugins import (
+    from ironsbot.core.plugin_install import (
         BotLifecycleHook,
         LifecycleHook,
         NamedBotLifecycleHook,
         NamedLifecycleHook,
         PluginContribution,
     )
+    from ironsbot.services.operations.scheduler import SchedulerLifecycle
 
 T = TypeVar("T")
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
 class TaskOwner:
     tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    _draining: set[asyncio.Task[Any]] = field(
+        default_factory=set, init=False, repr=False
+    )
 
     def create(
         self,
@@ -42,49 +43,71 @@ class TaskOwner:
         task.add_done_callback(self._finished)
         return task
 
+    def create_draining(
+        self, coroutine: Coroutine[Any, Any, T], *, name: str
+    ) -> asyncio.Task[T]:
+        task = self.create(coroutine, name=name)
+        self._draining.add(task)
+        return task
+
     def _finished(self, task: asyncio.Task[Any]) -> None:
         self.tasks.discard(task)
+        self._draining.discard(task)
         if task.cancelled():
             return
         error = task.exception()
         if error is not None:
-            logger.error("background task {} failed: {}", task.get_name(), error)
+            logger.error(
+                "owned task %s failed: error_type=%s",
+                task.get_name(),
+                type(error).__name__,
+            )
 
     async def cancel_all(self) -> None:
         tasks = tuple(self.tasks)
         for task in tasks:
-            task.cancel()
+            if task not in self._draining:
+                task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self.tasks.clear()
+        self._draining.clear()
 
 
 @dataclass(slots=True)
 class ApplicationLifecycle:
-    driver: Driver
     task_owner: TaskOwner = field(default_factory=TaskOwner)
+    scheduler: SchedulerLifecycle | None = None
+    resource_startup_hooks: tuple[NamedLifecycleHook, ...] = ()
     startup_hooks: tuple[NamedLifecycleHook, ...] = ()
     shutdown_hooks: tuple[NamedLifecycleHook, ...] = ()
     resource_shutdown_hooks: tuple[NamedLifecycleHook, ...] = ()
     first_bot_connect_hooks: tuple[NamedBotLifecycleHook, ...] = ()
     bot_connect_hooks: tuple[NamedBotLifecycleHook, ...] = ()
     bot_disconnect_hooks: tuple[NamedBotLifecycleHook, ...] = ()
-    connected_bot_ids: set[int] = field(default_factory=set, init=False)
+    first_connection_platforms: frozenset[Platform] = frozenset(Platform)
+    connected_accounts: set[BotAccountRef] = field(default_factory=set, init=False)
     _first_bot_connected: bool = field(default=False, init=False)
-    _installed: bool = field(default=False, init=False)
+    _started: bool = field(default=False, init=False)
+    _stopping: bool = field(default=False, init=False)
+    _pending_connections: dict[BotAccountRef, bool] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     @classmethod
     def from_contributions(
         cls,
-        driver: Driver,
         contributions: tuple[PluginContribution, ...],
         *,
         task_owner: TaskOwner,
+        scheduler: SchedulerLifecycle | None = None,
+        resource_startup_hooks: tuple[NamedLifecycleHook, ...] = (),
         resource_shutdown_hooks: tuple[NamedLifecycleHook, ...] = (),
     ) -> ApplicationLifecycle:
         return cls(
-            driver=driver,
             task_owner=task_owner,
+            scheduler=scheduler,
+            resource_startup_hooks=resource_startup_hooks,
             startup_hooks=tuple(
                 hook
                 for contribution in contributions
@@ -113,99 +136,139 @@ class ApplicationLifecycle:
             ),
         )
 
-    def install(self) -> None:
-        if self._installed:
-            return
-
-        self.driver.on_startup(self.startup)
-        self.driver.on_shutdown(self.shutdown)
-        self.driver.on_bot_connect(self.bot_connect)
-        self.driver.on_bot_disconnect(self.bot_disconnect)
-        self._installed = True
-
     async def startup(self) -> None:
-        await self._run_lifecycle_hooks("startup", self.startup_hooks)
+        try:
+            await self._run_lifecycle_hooks(
+                "resource_startup",
+                self.resource_startup_hooks,
+                propagate_errors=True,
+            )
+            await self._run_lifecycle_hooks("startup", self.startup_hooks)
+            if self.scheduler is not None:
+                self.scheduler.start()
+        except BaseException:
+            self._pending_connections.clear()
+            self._stopping = True
+            raise
+        self._started = True
+        pending, self._pending_connections = self._pending_connections, {}
+        for account, connected in pending.items():
+            if connected:
+                self.task_owner.create(
+                    self.bot_connect(account), name="account.connected"
+                )
 
     async def shutdown(self) -> None:
+        self._stopping = True
+        self._pending_connections.clear()
+        if self.scheduler is not None:
+            await self.scheduler.shutdown()
         await self._run_lifecycle_hooks(
             "shutdown",
             tuple(reversed(self.shutdown_hooks)),
         )
         await self.task_owner.cancel_all()
+        self.connected_accounts.clear()
         await self._run_lifecycle_hooks(
             "resource_shutdown",
             tuple(reversed(self.resource_shutdown_hooks)),
         )
 
-    async def bot_connect(self, bot: Bot) -> None:
-        self.connected_bot_ids.add(int(bot.self_id))
-        if not self._first_bot_connected:
+    async def bot_connect(self, account: BotAccountRef) -> None:
+        if self._stopping:
+            return
+        if not self._started:
+            self._pending_connections[account] = True
+            return
+        self.connected_accounts.add(account)
+        if (
+            not self._first_bot_connected
+            and account.platform in self.first_connection_platforms
+        ):
             self._first_bot_connected = True
             await self._run_bot_hooks(
                 "first_bot_connect",
                 self.first_bot_connect_hooks,
-                bot,
+                account,
             )
-        await self._run_bot_hooks("bot_connect", self.bot_connect_hooks, bot)
+        await self._run_bot_hooks("bot_connect", self.bot_connect_hooks, account)
 
-    async def bot_disconnect(self, bot: Bot) -> None:
+    async def bot_disconnect(self, account: BotAccountRef) -> None:
+        if self._stopping:
+            return
+        if not self._started:
+            self._pending_connections[account] = False
+            return
+        if account not in self.connected_accounts:
+            return
         try:
             await self._run_bot_hooks(
                 "bot_disconnect",
                 self.bot_disconnect_hooks,
-                bot,
+                account,
             )
         finally:
-            self.connected_bot_ids.discard(int(bot.self_id))
+            self.connected_accounts.discard(account)
 
     @staticmethod
     async def _run_lifecycle_hooks(
         phase: str,
         hooks: tuple[NamedLifecycleHook, ...],
+        *,
+        propagate_errors: bool = False,
     ) -> None:
         for name, hook in hooks:
-            await ApplicationLifecycle._run_lifecycle_hook(phase, name, hook)
+            await ApplicationLifecycle._run_lifecycle_hook(
+                phase,
+                name,
+                hook,
+                propagate_errors=propagate_errors,
+            )
 
     @staticmethod
     async def _run_bot_hooks(
         phase: str,
         hooks: tuple[NamedBotLifecycleHook, ...],
-        bot: Bot,
+        account: BotAccountRef,
     ) -> None:
         for name, hook in hooks:
-            await ApplicationLifecycle._run_bot_hook(phase, name, hook, bot)
+            await ApplicationLifecycle._run_bot_hook(phase, name, hook, account)
 
     @staticmethod
     async def _run_lifecycle_hook(
         phase: str,
         name: str,
         hook: LifecycleHook,
+        *,
+        propagate_errors: bool = False,
     ) -> None:
         try:
             result = hook()
             if isawaitable(result):
                 await result
-        except Exception:  # noqa: BLE001 - one owner must not block later owners
-            logger.opt(exception=True).error(
-                "lifecycle {} hook failed: {}",
+        except Exception:
+            logger.exception(
+                "lifecycle %s hook failed: %s",
                 phase,
                 name,
             )
+            if propagate_errors:
+                raise
 
     @staticmethod
     async def _run_bot_hook(
         phase: str,
         name: str,
         hook: BotLifecycleHook,
-        bot: Bot,
+        account: BotAccountRef,
     ) -> None:
         try:
-            result = hook(bot)
+            result = hook(account)
             if isawaitable(result):
                 await result
-        except Exception:  # noqa: BLE001 - one owner must not block later owners
-            logger.opt(exception=True).error(
-                "lifecycle {} hook failed: {}",
+        except Exception:
+            logger.exception(
+                "lifecycle %s hook failed: %s",
                 phase,
                 name,
             )

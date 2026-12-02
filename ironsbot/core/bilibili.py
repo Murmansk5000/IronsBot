@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Annotated, Literal, cast
 
@@ -18,13 +19,14 @@ from ironsbot.core.commands import (
     json_object,
     string_list,
 )
-from ironsbot.core.time import normalize_daily_time
+from ironsbot.core.time import (
+    normalize_daily_time,
+    normalize_daily_time_with_seconds,
+)
 
 INVALID_INTERVAL_TIME_ERROR = "bilibili.polling.windows time must use HH:MM"
 
 BiliPushMode = Literal["full", "link"]
-DEFAULT_BILI_ACCOUNT_ALIAS = "seer"
-DEFAULT_BILI_ACCOUNT_UID = 1310714247
 DEFAULT_BILI_PUSH_CONTENT_MAX_CHARS = 400
 DEFAULT_BILI_PUSH_SUMMARY_MAX_CHARS = 250
 DEFAULT_BILI_SUPPRESS_PATTERNS = [
@@ -35,6 +37,7 @@ DEFAULT_BILI_SUPPRESS_PATTERNS = [
     "抽奖结果",
 ]
 DEFAULT_BILI_LOGIN_NOTICE_COOLDOWN_SECONDS = 300.0
+MAX_CLOCK_SECOND = 59
 
 
 class BiliPushTargetConfigError(ValueError):
@@ -53,7 +56,9 @@ def _normalize_mode(value: object) -> BiliPushMode | None:
     return cast("BiliPushMode", mode)
 
 
-def _normalize_account_alias(value: object) -> str:
+def normalize_account_alias(value: object) -> str:
+    """Normalize one configured or user-supplied Bilibili account alias."""
+
     return str(value).strip().lower()
 
 
@@ -61,7 +66,7 @@ def _account_alias_list(value: object) -> list[str]:
     return [
         alias
         for raw_alias in string_list(value)
-        if (alias := _normalize_account_alias(raw_alias))
+        if (alias := normalize_account_alias(raw_alias))
     ]
 
 
@@ -69,7 +74,7 @@ def _mode_mapping(value: object) -> dict[str, BiliPushMode]:
     parsed = json_object(value, name="bilibili.push.modes")
     result: dict[str, BiliPushMode] = {}
     for raw_alias, raw_mode in parsed.items():
-        alias = _normalize_account_alias(raw_alias)
+        alias = normalize_account_alias(raw_alias)
         mode = _normalize_mode(raw_mode)
         if alias and mode is not None:
             result[alias] = mode
@@ -107,6 +112,41 @@ class BiliIntervalWindow(BaseModel):
         )
 
 
+class BiliBoostWindow(BaseModel):
+    """Extra short polling burst around a recurring wall-clock release slot."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start: str
+    end: str
+    interval_minutes: int = Field(gt=0)
+    offset_seconds: list[int] = Field(min_length=1)
+
+    @field_validator("start", "end")
+    @classmethod
+    def validate_hhmmss(cls, value: str) -> str:
+        return normalize_daily_time_with_seconds(
+            value,
+            error_message="bilibili.polling.boost_windows time must use HH:MM:SS",
+        )
+
+    @field_validator("offset_seconds")
+    @classmethod
+    def validate_offset_seconds(cls, value: list[int]) -> list[int]:
+        if any(not 0 <= second <= MAX_CLOCK_SECOND for second in value):
+            msg = (
+                "bilibili.polling.boost_windows offset_seconds must be between 0 and 59"
+            )
+            raise ValueError(msg)
+        if len(set(value)) != len(value):
+            msg = (
+                "bilibili.polling.boost_windows offset_seconds "
+                "must not contain duplicates"
+            )
+            raise ValueError(msg)
+        return sorted(value)
+
+
 class BiliStorageConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -118,9 +158,20 @@ class BiliPollingConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     default_minutes: int = Field(default=30, gt=0)
+    check_second: int = Field(default=5, ge=0, le=MAX_CLOCK_SECOND)
     windows: list[BiliIntervalWindow] = Field(
         default_factory=lambda: [
             BiliIntervalWindow(start="07:00", end="23:00", minutes=5)
+        ]
+    )
+    boost_windows: list[BiliBoostWindow] = Field(
+        default_factory=lambda: [
+            BiliBoostWindow(
+                start="10:00:00",
+                end="20:30:00",
+                interval_minutes=30,
+                offset_seconds=[2, 5, 10, 30],
+            )
         ]
     )
 
@@ -143,9 +194,7 @@ class BiliPushConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     mode: _RequiredBiliPushMode = "full"
-    accounts: _BiliAccountAliases = Field(
-        default_factory=lambda: [DEFAULT_BILI_ACCOUNT_ALIAS]
-    )
+    accounts: _BiliAccountAliases = Field(default_factory=list)
     # Per-account modes are opt-in TOML overrides. Targets otherwise inherit mode.
     modes: _BiliPushModes = Field(default_factory=dict)
     content_max_chars: int = Field(
@@ -157,6 +206,7 @@ class BiliPushConfig(BaseModel):
         ge=1,
     )
     summary_use_ai: bool = True
+    combine_images: bool = True
     groups: dict[str, BiliPushTargetConfig] = Field(default_factory=dict)
     users: dict[str, BiliPushTargetConfig] = Field(default_factory=dict)
 
@@ -185,18 +235,80 @@ class BiliFilterConfig(BaseModel):
     )
 
 
+class BiliDynamicCategoryConfig(BaseModel):
+    """A configurable content category for one monitored Bilibili account."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(min_length=1)
+    patterns: NormalizedStringList = Field(min_length=1)
+
+    @field_validator("patterns")
+    @classmethod
+    def validate_patterns(cls, values: list[str]) -> list[str]:
+        invalid = next(
+            (pattern for pattern in values if not _is_valid_regex(pattern)),
+            None,
+        )
+        if invalid is not None:
+            msg = f"bilibili.category_subscriptions has invalid regex {invalid!r}"
+            raise ValueError(msg)
+        return values
+
+
+class BiliAccountCategorySubscriptionConfig(BaseModel):
+    """Category controls for a configured account, without account-specific code."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(min_length=1)
+    categories: dict[str, BiliDynamicCategoryConfig] = Field(default_factory=dict)
+    default_muted_categories: NormalizedStringList = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_muted_categories(self) -> BiliAccountCategorySubscriptionConfig:
+        unknown = sorted(set(self.default_muted_categories) - set(self.categories))
+        if unknown:
+            msg = (
+                "bilibili.category_subscriptions has unknown muted categories: "
+                + ", ".join(unknown)
+            )
+            raise ValueError(msg)
+        return self
+
+
+class BiliCategorySubscriptionsConfig(BaseModel):
+    """Optional, reusable category subscription rules keyed by account alias."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    accounts: dict[str, BiliAccountCategorySubscriptionConfig] = Field(
+        default_factory=dict
+    )
+
+    @field_validator("accounts", mode="before")
+    @classmethod
+    def normalize_accounts(cls, value: object) -> object:
+        parsed = json_object(value, name="bilibili.category_subscriptions.accounts")
+        return {
+            alias: account
+            for raw_alias, account in parsed.items()
+            if (alias := normalize_account_alias(raw_alias))
+        }
+
+
 class BiliConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    accounts: dict[str, BiliAccountConfig] = Field(
-        default_factory=lambda: {
-            DEFAULT_BILI_ACCOUNT_ALIAS: BiliAccountConfig(uid=DEFAULT_BILI_ACCOUNT_UID)
-        }
-    )
+    accounts: dict[str, BiliAccountConfig] = Field(default_factory=dict)
     storage: BiliStorageConfig = Field(default_factory=BiliStorageConfig)
     polling: BiliPollingConfig = Field(default_factory=BiliPollingConfig)
     push: BiliPushConfig = Field(default_factory=BiliPushConfig)
     filters: BiliFilterConfig = Field(default_factory=BiliFilterConfig)
+    category_subscriptions: BiliCategorySubscriptionsConfig = Field(
+        default_factory=BiliCategorySubscriptionsConfig
+    )
     login_notice_cooldown_seconds: float = Field(
         default=DEFAULT_BILI_LOGIN_NOTICE_COOLDOWN_SECONDS,
         ge=0,
@@ -206,13 +318,9 @@ class BiliConfig(BaseModel):
     @classmethod
     def normalize_accounts(cls, value: object) -> object:
         parsed = json_object(value, name="bilibili.accounts")
-        result: dict[str, object] = {
-            DEFAULT_BILI_ACCOUNT_ALIAS: {
-                "uid": DEFAULT_BILI_ACCOUNT_UID,
-            }
-        }
+        result: dict[str, object] = {}
         for raw_alias, raw_config in parsed.items():
-            alias = _normalize_account_alias(raw_alias)
+            alias = normalize_account_alias(raw_alias)
             if alias:
                 result[alias] = raw_config
         return result
@@ -242,6 +350,12 @@ class BiliConfig(BaseModel):
             self.push.users,
             accounts,
         )
+        for alias in self.category_subscriptions.accounts:
+            _validate_account_ref(
+                f"bilibili.category_subscriptions.accounts.{alias}",
+                alias,
+                accounts,
+            )
         return self
 
 
@@ -254,6 +368,14 @@ def _validate_account_ref(
         raise ValueError(  # noqa: TRY003
             f"unknown Bilibili account alias at {location}: {alias}"
         )
+
+
+def _is_valid_regex(pattern: str) -> bool:
+    try:
+        re.compile(pattern)
+    except re.error:
+        return False
+    return True
 
 
 def _validate_target_account_refs(

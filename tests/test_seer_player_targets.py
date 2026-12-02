@@ -2,15 +2,20 @@
 
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
 
-from ironsbot.config.player_accounts import PlayerAccount, PlayerAccountRegistry
-from ironsbot.core.platform import ActorRef, Platform
-from ironsbot.plugins.onebot.seer.query.commands.player_target import (
-    resolve_event_player_reference,
-    resolve_player_target,
+from ironsbot.core.platform import ActorRef, ConversationRef, Platform
+from ironsbot.services.identity.player_accounts import (
+    PlayerAccount,
+    PlayerAccountRegistry,
 )
+from ironsbot.services.seer.player_id_resolver import PlayerIdResolver
 from tests.helpers.onebot_events import group_message_event
+from tests.helpers.onebot_inputs import message_input_context
 
 PLAYER_ID = 105_023_264
+
+
+def _group_conversation(group_id: int) -> ConversationRef:
+    return ConversationRef(Platform.ONEBOT, "group", str(group_id))
 
 
 def _binding_for(actor: ActorRef) -> int | None:
@@ -18,16 +23,20 @@ def _binding_for(actor: ActorRef) -> int | None:
     return {"456": PLAYER_ID}.get(actor.id)
 
 
+def _reference_lookup(reference: str, _conversation: object) -> int | None:
+    return int(reference) if reference.isdecimal() else None
+
+
+def _resolver() -> PlayerIdResolver:
+    return PlayerIdResolver(_reference_lookup, _binding_for)
+
+
 def test_player_target_uses_one_current_message_member_mention() -> None:
     event = group_message_event(
         message=Message([MessageSegment.text("收集"), MessageSegment.at(456)])
     )
 
-    target = resolve_player_target(
-        event,
-        numeric_player_id=None,
-        binding_for_user=_binding_for,
-    )
+    target = _resolver().resolve(message_input_context(event), None)
 
     assert target.player_id == PLAYER_ID
     assert not target.offer_binding
@@ -40,11 +49,7 @@ def test_player_target_uses_member_mention_sent_after_a_quote() -> None:
         reply_sender_user_id=789,
     )
 
-    target = resolve_player_target(
-        event,
-        numeric_player_id=None,
-        binding_for_user=_binding_for,
-    )
+    target = _resolver().resolve(message_input_context(event), None)
 
     assert target.player_id == PLAYER_ID
     assert not target.offer_binding
@@ -56,11 +61,7 @@ def test_player_target_member_lookup_does_not_offer_to_bind_another_person() -> 
         message=Message([MessageSegment.text("群星牌"), MessageSegment.at(456)])
     )
 
-    target = resolve_player_target(
-        event,
-        numeric_player_id=None,
-        binding_for_user=_binding_for,
-    )
+    target = _resolver().resolve(message_input_context(event), None)
 
     assert not target.offer_binding
 
@@ -79,16 +80,8 @@ def test_player_target_rejects_ambiguous_member_target_forms() -> None:
         message=Message([MessageSegment.text("收集712345678"), MessageSegment.at(456)])
     )
 
-    multiple = resolve_player_target(
-        two_members,
-        numeric_player_id=None,
-        binding_for_user=_binding_for,
-    )
-    mixed = resolve_player_target(
-        member_and_number,
-        numeric_player_id=105_023_264,
-        binding_for_user=_binding_for,
-    )
+    multiple = _resolver().resolve(message_input_context(two_members), None)
+    mixed = _resolver().resolve(message_input_context(member_and_number), "105023264")
 
     assert multiple.error == "请一次只 @ 一名成员查询其已绑定的米米号。"
     assert mixed.error == "米米号或玩家别名和 @成员 不能同时使用，请保留其中一种。"
@@ -99,21 +92,16 @@ def test_player_target_reports_an_unbound_mentioned_member() -> None:
         message=Message([MessageSegment.text("米米号"), MessageSegment.at(789)])
     )
 
-    target = resolve_player_target(
-        event,
-        numeric_player_id=None,
-        binding_for_user=_binding_for,
-    )
+    target = _resolver().resolve(message_input_context(event), None)
 
     assert target.player_id is None
     assert target.error == "该成员尚未绑定米米号。"
 
 
 def test_player_target_can_require_an_explicit_reference() -> None:
-    target = resolve_player_target(
-        group_message_event("绑定米米号"),
-        numeric_player_id=None,
-        binding_for_user=_binding_for,
+    target = _resolver().resolve(
+        message_input_context(group_message_event("绑定米米号")),
+        None,
         allow_default_binding=False,
     )
 
@@ -121,7 +109,7 @@ def test_player_target_can_require_an_explicit_reference() -> None:
     assert target.error == "请填写米米号、已开放的玩家别名，或直接 @ 一名已绑定成员。"
 
 
-def test_event_player_reference_respects_public_and_group_scoped_aliases() -> None:
+def test_player_target_resolves_a_group_scoped_alias_once() -> None:
     private_group_id = 987654321
     accounts = PlayerAccountRegistry(
         (
@@ -133,30 +121,95 @@ def test_event_player_reference_respects_public_and_group_scoped_aliases() -> No
                 public=False,
             ),
         ),
-        private_alias_groups={private_group_id: ("sample_player",)},
+        private_alias_groups={
+            _group_conversation(private_group_id): ("sample_player",),
+        },
+    )
+    event = group_message_event("米米号示例玩家", group_id=private_group_id)
+
+    target = PlayerIdResolver(
+        lambda reference, conversation: accounts.resolve_player_id(
+            reference,
+            conversation=conversation,
+        ),
+        _binding_for,
+    ).resolve(message_input_context(event), "示例玩家")
+
+    assert target.player_id == PLAYER_ID
+    assert target.offer_binding
+    assert target.error is None
+
+
+def test_player_account_registry_respects_scoped_aliases() -> None:
+    private_group_id = 987654321
+    accounts = PlayerAccountRegistry(
+        (
+            PlayerAccount(
+                player_id=PLAYER_ID,
+                name="sample_player",
+                aliases=("示例玩家",),
+                password=None,
+                public=False,
+            ),
+        ),
+        private_alias_groups={
+            _group_conversation(private_group_id): ("sample_player",),
+        },
     )
 
     assert (
-        resolve_event_player_reference(
-            accounts,
-            group_message_event("", group_id=private_group_id),
+        accounts.resolve_player_id(
             "示例玩家",
+            conversation=ConversationRef(
+                Platform.ONEBOT,
+                "group",
+                str(private_group_id),
+            ),
         )
         == PLAYER_ID
     )
     assert (
-        resolve_event_player_reference(
-            accounts,
-            group_message_event("", group_id=123456789),
+        accounts.resolve_player_id(
             "示例玩家",
+            conversation=ConversationRef(Platform.ONEBOT, "group", "123456789"),
         )
         is None
     )
     assert (
-        resolve_event_player_reference(
-            accounts,
-            group_message_event(""),
+        accounts.resolve_player_id(
             str(PLAYER_ID),
+            conversation=ConversationRef(Platform.ONEBOT, "private", "123"),
         )
         == PLAYER_ID
+    )
+
+
+def test_scoped_player_alias_stays_on_its_platform() -> None:
+    conversation = _group_conversation(987654321)
+    accounts = PlayerAccountRegistry(
+        (
+            PlayerAccount(
+                player_id=PLAYER_ID,
+                name="sample_player",
+                aliases=("示例玩家",),
+                password=None,
+                public=False,
+            ),
+        ),
+        private_alias_groups={conversation: ("sample_player",)},
+    )
+
+    assert (
+        accounts.resolve_player_id("示例玩家", conversation=conversation) == PLAYER_ID
+    )
+    assert (
+        accounts.resolve_player_id(
+            "示例玩家",
+            conversation=ConversationRef(
+                Platform.QQ_OFFICIAL,
+                "group",
+                conversation.id,
+            ),
+        )
+        is None
     )

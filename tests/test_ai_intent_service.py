@@ -3,19 +3,29 @@ from collections.abc import Awaitable, Callable
 import pytest
 
 from ironsbot.config.models.ai import AiConfig
-from ironsbot.core.features import FeatureConfig
+from ironsbot.config.models.features import FeatureConfig
 from ironsbot.core.messaging import AiIntentAction
+from ironsbot.core.platform import ActorRef, ConversationRef, Platform
 from ironsbot.services.ai import intent
 from ironsbot.services.ai.history import HistoryMessage
 from ironsbot.services.ai.responses import AiResponseResult
 from ironsbot.services.ai.service import AiService
-from tests.helpers.ai import FakeAiCompletionClient
+from ironsbot.services.identity_principals import IdentityPrincipalService
+from tests.helpers.ai import FakeAiCompletionClient, configured_ai_config
 from tests.helpers.runtime import build_test_runtime
 
 CompletionRequester = Callable[
     [AiConfig, list[HistoryMessage]],
     Awaitable[AiResponseResult],
 ]
+
+
+def _actor(user_id: int) -> ActorRef:
+    return ActorRef(Platform.ONEBOT, str(user_id))
+
+
+def _group(group_id: int) -> ConversationRef:
+    return ConversationRef(Platform.ONEBOT, "group", str(group_id))
 
 
 def test_intent_reply_yes_parser_accepts_short_yes_forms() -> None:
@@ -45,7 +55,8 @@ def test_intent_template_preserves_unknown_fields() -> None:
 
 
 def test_intent_keyword_match_normalizes_text() -> None:
-    assert intent.contains_any_keyword("我要 加 战队", ["加战队"])
+    assert intent.contains_any_keyword("加 战队", ["加战队"])
+    assert not intent.contains_any_keyword("我要 加 战队", ["加战队"])
 
 
 def _manual_action() -> AiIntentAction:
@@ -57,63 +68,6 @@ def _manual_action() -> AiIntentAction:
         message="ok",
         intent="manual",
     )
-
-
-def test_fire_manual_announcement_or_share_is_not_request() -> None:
-    text = "火火手册正式版已发布：http删s:/掉/seerin这fo.几yuyuqaq.个cn/字firedict"
-    action = _manual_action()
-
-    assert intent.contains_any_keyword(text, action.keywords)
-    assert intent.excluded_by_context(text, action)
-
-
-def test_fire_manual_request_is_not_context_excluded() -> None:
-    action = _manual_action()
-
-    assert not intent.excluded_by_context("手册在哪", action)
-    assert not intent.excluded_by_context("求火火手册链接", action)
-
-
-def test_fire_manual_strong_request_prefilter_accepts_explicit_requests() -> None:
-    accepted = [
-        "火火手册链接",
-        "手册在哪",
-        "求火火手册",
-        "发我手册链接",
-        "火火手册怎么下载",
-        "我要这个地球上最牛逼的赛尔号手册-火火手册",
-    ]
-
-    for text in accepted:
-        assert intent.has_fire_manual_strong_request(text), text
-
-
-def test_fire_manual_strong_request_prefilter_rejects_weak_mentions() -> None:
-    rejected = [
-        "火火手册",
-        "手册",
-        "我是抄火火手册里面说的。",
-        "我这周火火手册怎么更新不了",
-        "火火手册正式版已发布：http删s:/掉/seerin这fo.几yuyuqaq.个cn/字firedict",
-    ]
-
-    for text in rejected:
-        assert not intent.has_fire_manual_strong_request(text), text
-
-
-def test_fire_manual_action_prefilter_is_feature_specific() -> None:
-    team_action = AiIntentAction(
-        id="team",
-        feature="ai_intent",
-        keywords=["战队"],
-        action="message",
-        message="ok",
-        intent="team",
-    )
-
-    assert not intent.passes_action_prefilter("火火手册", _manual_action())
-    assert intent.passes_action_prefilter("求火火手册", _manual_action())
-    assert intent.passes_action_prefilter("战队", team_action)
 
 
 def _runtime(
@@ -144,7 +98,7 @@ def _service(
     *allowed_features: str,
     request_completion: CompletionRequester = _yes_completion,
 ) -> AiService:
-    config = AiConfig(
+    config = configured_ai_config(
         api_key="key",
         memory=False,
         intent_actions={action.id: action},
@@ -155,6 +109,7 @@ def _service(
         runtime.features,
         runtime.admin_notices,
         ("战队",),
+        IdentityPrincipalService(),
         FakeAiCompletionClient(config, request_completion),
     )
 
@@ -163,7 +118,7 @@ def test_fire_manual_action_requires_group_feature() -> None:
     action = _manual_action()
     runtime = _runtime(action, "ai_intent")
 
-    assert not intent.is_action_allowed(runtime.features, 2, 4, action)
+    assert not intent.is_action_allowed(runtime.features, _actor(2), _group(4), action)
 
 
 def test_fire_manual_action_allows_superuser_bypass() -> None:
@@ -175,11 +130,11 @@ def test_fire_manual_action_allows_superuser_bypass() -> None:
         superuser_ids=(2,),
     )
 
-    assert intent.is_action_allowed(runtime.features, 2, 4, action)
+    assert intent.is_action_allowed(runtime.features, _actor(2), _group(4), action)
 
 
 @pytest.mark.asyncio
-async def test_fire_manual_weak_intent_does_not_call_ai() -> None:
+async def test_keyword_in_a_sentence_does_not_call_ai() -> None:
     called = False
 
     async def request_completion(
@@ -195,8 +150,8 @@ async def test_fire_manual_weak_intent_does_not_call_ai() -> None:
         request_completion=request_completion,
     ).classify_intent(
         "我是抄火火手册里面说的。",
-        user_id=2,
-        group_id=4,
+        actor=_actor(2),
+        conversation=_group(4),
     )
 
     assert matched is None
@@ -229,8 +184,8 @@ async def test_ai_intent_feature_gate_blocks_action_specific_feature() -> None:
         request_completion=request_completion,
     ).classify_intent(
         "战队",
-        user_id=2,
-        group_id=4,
+        actor=_actor(2),
+        conversation=_group(4),
     )
 
     assert matched is None
@@ -238,7 +193,7 @@ async def test_ai_intent_feature_gate_blocks_action_specific_feature() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fire_manual_strong_intent_calls_ai_and_matches() -> None:
+async def test_fire_manual_keyword_action_calls_ai_and_matches() -> None:
     prompts: list[str] = []
 
     async def request_completion(
@@ -253,9 +208,9 @@ async def test_fire_manual_strong_intent_calls_ai_and_matches() -> None:
         action,
         request_completion=request_completion,
     ).classify_intent(
-        "求火火手册链接",
-        user_id=2,
-        group_id=4,
+        "手 册",
+        actor=_actor(2),
+        conversation=_group(4),
     )
 
     assert matched == action
@@ -274,9 +229,9 @@ async def test_fire_manual_strong_intent_respects_ai_no() -> None:
         _manual_action(),
         request_completion=request_completion,
     ).classify_intent(
-        "求火火手册链接",
-        user_id=2,
-        group_id=4,
+        "手册",
+        actor=_actor(2),
+        conversation=_group(4),
     )
 
     assert matched is None

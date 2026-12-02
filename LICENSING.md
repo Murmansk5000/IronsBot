@@ -31,6 +31,19 @@ GPL-3.0 全文见 [LICENSE.GPL-3.0](LICENSE.GPL-3.0)。
 
 ## 第三方出处
 
+苏摩公共图片接口不包含第三方转换器或游戏素材。可选私有苏摩提供者使用的
+wang606/SpineSkeletonDataConverter按其固定版本的PolyForm Noncommercial 1.0.0
+单独交付，不受本仓库GPL/MIT声明重新许可，也不进入公共镜像。
+private及免费功能本身不构成许可豁免，实际用途和分发仍须满足上游条款。
+
+`ironsbot/integrations/litehtml` 保留从 `nonebot/plugin-htmlkit` 0.1.0rc5
+Python 适配层派生的最小封装（MIT，Copyright (c) 2025 NoneBot）。原版权声明、
+原生二进制来源和 C++ 部分 LGPL-3.0-or-later 标记见同目录 LICENSE 和 NOTICE.md。
+原生引擎仍来自锁定的上游构建，未在仓库提交二进制或复制一整套引擎镜像。
+`packages/litehtml_core` 是仓库内最小原生分发包，按固定 SHA256 提取未修改的核心；
+其中保留 LGPL-3.0、GPL-3.0、上游 wheel 版权与精确源码位置。打包脚本为 MIT，
+不分发原 NoneBot 插件 Python 外壳，也不修改原生引擎。替换兼容原生核心的方式见其 NOTICE.md。
+
 赛尔号查询、领域服务和渲染资源源自并持续改造自
 [Nattsu39/IronsBot](https://github.com/Nattsu39/IronsBot)（GPL-3.0-or-later）。
 正式使用的代码和资源均保留在上方列出的 GPL 目录中，不再保留无运行时用途的历史镜像。
@@ -38,3 +51,7 @@ GPL-3.0 全文见 [LICENSE.GPL-3.0](LICENSE.GPL-3.0)。
 `ironsbot/integrations/headless_seer` 中的 session 获取与登录数据包构建相关函数改写自
 [oldml/saixiaoxi](https://github.com/oldml/saixiaoxi)（MIT, Copyright (c) 2025 Adai）。
 详见 [ironsbot/integrations/headless_seer/NOTICE](ironsbot/integrations/headless_seer/NOTICE)。
+
+Docker 镜像包含 Adobe Source Han Sans CN 2.005R 字体，按 SIL Open Font License 1.1
+分发；构建时会从官方发布包提取其 `LICENSE.txt`，并保存在镜像内
+`/usr/share/doc/source-han-sans/LICENSE.txt`。

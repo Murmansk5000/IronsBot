@@ -3,22 +3,31 @@ from __future__ import annotations
 
 import re
 from string import Formatter
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 from typing_extensions import Self
 
+from ironsbot.config.message_variables import expand_message_variables
+from ironsbot.config.qq_references import (  # noqa: TC001 - Pydantic resolves aliases
+    QQReferenceList,
+)
 from ironsbot.core.commands import (  # noqa: TC001 - Pydantic resolves aliases
     NormalizedStringList,
 )
 from ironsbot.core.messaging import SendpicBehaviorConfig
-from ironsbot.core.onebot_references import (  # noqa: TC001 - Pydantic resolves aliases
-    OneBotReferenceList,
-)
-from ironsbot.core.time import normalize_daily_time
+from ironsbot.core.time import normalize_daily_time_with_seconds
 
-ENABLED_COMMANDS_REQUIRED_ERROR = "已启用的指令消息动作必须配置 commands"
-ENABLED_KEYWORDS_REQUIRED_ERROR = "已启用的关键词回复动作必须配置 keywords"
+ENABLED_MENTION_USERS_REQUIRED_ERROR = "已启用的提及回复必须配置 users"
 COMMAND_ID_REQUIRED_ERROR = "command message action requires a non-empty id"
+COMMAND_MESSAGES_EMPTY_ERROR = "messages 中的消息内容不能为空"
 COMMAND_ID_FORMAT_ERROR = (
     "command message action id may only contain letters, numbers, dots, "
     "underscores, and hyphens"
@@ -33,6 +42,7 @@ TEAM_AUDIT_FINAL_FOLLOWUP_AFTER_HOURS_ERROR = (
 OUTBOUND_RATE_LIMIT_MESSAGE_REQUIRED_ERROR = (
     "outbound_rate_limit.cooldown_message must not be empty"
 )
+PUSH_PARALLEL_TARGETS_ERROR = "max_parallel_targets must be -1 or positive"
 OUTBOUND_RATE_LIMIT_WINDOWS_REQUIRED_ERROR = (
     "outbound_rate_limit.windows must not be empty"
 )
@@ -42,12 +52,17 @@ OUTBOUND_RATE_LIMIT_WINDOWS_DUPLICATE_ERROR = (
 PUSH_UNSUBSCRIBE_REQUIRED_ERROR = (
     "push_unsubscribe requires non-empty commands and restore_commands"
 )
-SCHEDULE_ID_REQUIRED_ERROR = "定时推送必须配置非空 id"
-SCHEDULE_ID_FORMAT_ERROR = "定时推送 id 只能包含英文字母、数字、点、下划线和连字符"
-SCHEDULE_ID_DUPLICATE_ERROR = "定时推送 id 必须全局唯一"
-SCHEDULE_TIME_ERROR = "messaging.schedules.time must use HH:MM"
+MESSAGE_ID_DUPLICATE_ERROR = "消息 id 必须全局唯一"
+MESSAGE_TRIGGER_ERROR = "message requires commands, keywords or time"
+MESSAGE_SCHEDULE_FIELDS_ERROR = "schedule-only fields require time"
+MESSAGE_MATCH_MODE_ERROR = "match_mode requires keywords"
+MESSAGE_SUBSCRIPTION_ERROR = "subscription_id must be a stable message identifier"
+MESSAGE_SUBSCRIPTION_DUPLICATE_ERROR = (
+    "scheduled message subscription_id must be unique"
+)
+RETIRED_ACTIVITY_FEATURE_ERROR = "retired activity feature; use web_activity"
+SCHEDULE_TIME_ERROR = "messaging.messages.time must use HH:MM or HH:MM:SS"
 _SCHEDULE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-BotReference = str | int
 COMMAND_COOLDOWN_MESSAGE_REQUIRED_ERROR = (
     "messaging.command_cooldown.cooldown_message must not be empty"
 )
@@ -71,11 +86,11 @@ COMMAND_COOLDOWN_EMPTY_ID_ERROR = (
 )
 
 
-class DuplicateScheduleIdError(ValueError):
+class DuplicateMessageIdError(ValueError):
     @classmethod
-    def from_ids(cls, schedule_ids: set[str]) -> DuplicateScheduleIdError:
-        duplicate_text = ", ".join(sorted(schedule_ids))
-        return cls(f"{SCHEDULE_ID_DUPLICATE_ERROR}: {duplicate_text}")
+    def from_ids(cls, message_ids: set[str]) -> DuplicateMessageIdError:
+        duplicate_text = ", ".join(sorted(message_ids))
+        return cls(f"{MESSAGE_ID_DUPLICATE_ERROR}: {duplicate_text}")
 
 
 class CommandCooldownWindowConfig(BaseModel):
@@ -109,6 +124,14 @@ def _normalize_command_cooldown_windows(
     return sorted(windows, key=lambda item: item.window_seconds)
 
 
+class DuplicateWindowConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    taomee: float = Field(default=120.0, ge=0, allow_inf_nan=False, strict=True)
+    local: float = Field(default=0.0, ge=0, allow_inf_nan=False, strict=True)
+    other_network: float = Field(default=120.0, ge=0, allow_inf_nan=False, strict=True)
+
+
 class CommandCooldownConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -118,11 +141,18 @@ class CommandCooldownConfig(BaseModel):
     )
     cooldown_message: str = "操作过于频繁，请 {remaining_seconds} 秒后再试。"
     in_progress_message: str = "该命令正在处理中，请等待当前操作完成。"
-    duplicate_window_seconds: float = Field(default=60.0, gt=0)
+    duplicate_window_seconds: DuplicateWindowConfig = Field(
+        default_factory=DuplicateWindowConfig
+    )
     duplicate_message: str = "该指令重复发送；后续重复不再提醒。"
-    mention_initial_window_seconds: float = Field(default=600.0, gt=0)
-    mention_initial_max_responses: int = Field(default=3, ge=1)
     commands: dict[str, list[CommandCooldownWindowConfig]] = Field(default_factory=dict)
+
+    @field_validator("duplicate_window_seconds", mode="before")
+    @classmethod
+    def migrate_duplicate_window(cls, value: object) -> object:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return {"taomee": value, "other_network": value, "local": 0}
+        return value
 
     @field_validator("cooldown_message")
     @classmethod
@@ -196,64 +226,62 @@ class CommandCooldownConfig(BaseModel):
         return tuple(self.commands.get(command_id, self.windows))
 
 
-class BotRoutingConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    enabled: bool = False
-    default_bot: BotReference | None = None
-    bot_aliases: dict[str, int] = Field(default_factory=dict)
-    groups: dict[str, BotReference] = Field(default_factory=dict)
-    users: dict[str, BotReference] = Field(default_factory=dict)
-
-    @model_validator(mode="after")
-    def validate_references(self) -> Self:
-        invalid_aliases = [
-            alias
-            for alias, bot_id in self.bot_aliases.items()
-            if not alias.strip() or bot_id <= 0
-        ]
-        if invalid_aliases:
-            msg = "messaging.bot_routing.bot_aliases contains invalid entries"
-            raise ValueError(msg)
-
-        invalid_targets = [
-            f"messaging.bot_routing.{mapping_name}.{target}"
-            for mapping_name, mapping in (
-                ("groups", self.groups),
-                ("users", self.users),
-            )
-            for target, bot_ref in mapping.items()
-            if not target.strip() or self.resolve_bot_reference(bot_ref) is None
-        ]
-        if (
-            self.default_bot is not None
-            and self.resolve_bot_reference(self.default_bot) is None
-        ):
-            invalid_targets.append("messaging.bot_routing.default_bot")
-        if invalid_targets:
-            msg = "unknown or invalid bot reference(s): " + ", ".join(invalid_targets)
-            raise ValueError(msg)
-        return self
-
-    def resolve_bot_reference(self, reference: BotReference) -> int | None:
-        if isinstance(reference, int):
-            return reference if reference > 0 else None
-        normalized = reference.strip()
-        if normalized in self.bot_aliases:
-            return self.bot_aliases[normalized]
-        if normalized.isdigit() and int(normalized) > 0:
-            return int(normalized)
-        return None
-
-
-class BaseMessageAction(BaseModel):
+class MessageAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = ""
     name: str = ""
     enabled: bool = True
     feature: str = "text"
-    message: str
+    messages: list[str] = Field(min_length=1)
+    commands: NormalizedStringList = Field(default_factory=list)
+    keywords: NormalizedStringList = Field(default_factory=list)
+    match_mode: Literal["exact", "contains"] = "exact"
+    at_user_ids: QQReferenceList = Field(default_factory=list)
+    target_groups: QQReferenceList = Field(default_factory=list)
+    time: str = ""
+    day_of_week: str | None = None
+    subscription_id: str = ""
+    renderer: str = ""
+    renderer_parameters: dict[str, str] = Field(default_factory=dict)
+    unresolved_mentions: Literal["skip", "text"] = "skip"
+    mention_fallback_name: str = ""
+
+    @field_validator("time")
+    @classmethod
+    def normalize_time(cls, value: str) -> str:
+        return normalize_daily_time_with_seconds(
+            value, error_message=SCHEDULE_TIME_ERROR
+        )
+
+    @model_validator(mode="after")
+    def validate_triggers(self) -> Self:
+        if not self.id:
+            raise ValueError(COMMAND_ID_REQUIRED_ERROR)
+        if not _SCHEDULE_ID_PATTERN.fullmatch(self.id):
+            raise ValueError(COMMAND_ID_FORMAT_ERROR)
+        if not (self.commands or self.keywords or self.time):
+            raise ValueError(MESSAGE_TRIGGER_ERROR)
+        schedule_fields = {
+            "target_groups",
+            "day_of_week",
+            "subscription_id",
+            "renderer",
+            "renderer_parameters",
+            "unresolved_mentions",
+            "mention_fallback_name",
+        }
+        if not self.time and schedule_fields & self.model_fields_set:
+            raise ValueError(MESSAGE_SCHEDULE_FIELDS_ERROR)
+        if "match_mode" in self.model_fields_set and not self.keywords:
+            raise ValueError(MESSAGE_MATCH_MODE_ERROR)
+        if self.subscription_id:
+            self.subscription_id = self.subscription_id.strip()
+            if not _SCHEDULE_ID_PATTERN.fullmatch(self.subscription_id):
+                raise ValueError(MESSAGE_SUBSCRIPTION_ERROR)
+        if self.feature in {"web_activity_link", "web_activity_push"}:
+            raise ValueError(RETIRED_ACTIVITY_FEATURE_ERROR)
+        return self
 
     @field_validator("id", "name")
     @classmethod
@@ -266,85 +294,47 @@ class BaseMessageAction(BaseModel):
         feature = value.strip()
         return feature or "text"
 
-    @field_validator("message")
+    @field_validator("messages")
     @classmethod
-    def validate_message(cls, value: str) -> str:
-        message = value.strip()
-        if not message:
-            raise ValueError("消息内容不能为空")
-        return message
+    def validate_messages(cls, value: list[str]) -> list[str]:
+        messages = [message.strip() for message in value]
+        if any(not message for message in messages):
+            raise ValueError(COMMAND_MESSAGES_EMPTY_ERROR)
+        return messages
 
 
-class MessageReplyAction(BaseMessageAction):
-    at_user_ids: OneBotReferenceList = Field(default_factory=list)
+class MessageMentionReplyAction(BaseModel):
+    """Reply sequence triggered when one configured user mentions the bot."""
 
+    model_config = ConfigDict(extra="forbid")
 
-class MessageCommandAction(MessageReplyAction):
-    commands: NormalizedStringList = Field(default_factory=list)
+    id: str
+    name: str = ""
+    enabled: bool = True
+    users: NormalizedStringList = Field(default_factory=list)
+    messages: list[str] = Field(min_length=1)
+
+    @field_validator("id", "name")
+    @classmethod
+    def normalize_text(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("messages")
+    @classmethod
+    def validate_messages(cls, value: list[str]) -> list[str]:
+        messages = [message.strip() for message in value]
+        if any(not message for message in messages):
+            raise ValueError(COMMAND_MESSAGES_EMPTY_ERROR)
+        return messages
 
     @model_validator(mode="after")
-    def validate_enabled_command_action(self) -> Self:
+    def validate_action(self) -> Self:
         if not self.id:
             raise ValueError(COMMAND_ID_REQUIRED_ERROR)
         if not _SCHEDULE_ID_PATTERN.fullmatch(self.id):
             raise ValueError(COMMAND_ID_FORMAT_ERROR)
-        if self.enabled and not self.commands:
-            raise ValueError(ENABLED_COMMANDS_REQUIRED_ERROR)
-        return self
-
-
-class MessageKeywordReplyAction(MessageReplyAction):
-    keywords: NormalizedStringList = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def validate_enabled_keyword_reply_action(self) -> Self:
-        if not self.id:
-            raise ValueError(COMMAND_ID_REQUIRED_ERROR)
-        if not _SCHEDULE_ID_PATTERN.fullmatch(self.id):
-            raise ValueError(COMMAND_ID_FORMAT_ERROR)
-        if self.enabled and not self.keywords:
-            raise ValueError(ENABLED_KEYWORDS_REQUIRED_ERROR)
-        return self
-
-
-class MessageScheduledAction(BaseMessageAction):
-    feature: str = "text_push"
-    at_user_ids: OneBotReferenceList = Field(default_factory=list)
-    time: str
-    day_of_week: str | None = None
-
-    @model_validator(mode="before")
-    @classmethod
-    def migrate_legacy_time_fields(cls, value: object) -> object:
-        if not isinstance(value, dict):
-            return value
-
-        data = dict(value)
-        legacy_hour = data.pop("hour", None)
-        legacy_minute = data.pop("minute", None)
-        if data.get("time") is not None or legacy_hour is None:
-            return data
-
-        try:
-            hour = int(legacy_hour)
-            minute = int(legacy_minute) if legacy_minute is not None else 0
-        except (TypeError, ValueError) as exc:
-            raise ValueError(SCHEDULE_TIME_ERROR) from exc
-        data["time"] = f"{hour:02d}:{minute:02d}"
-        return data
-
-    @field_validator("time")
-    @classmethod
-    def normalize_time(cls, value: str) -> str:
-        return normalize_daily_time(value, error_message=SCHEDULE_TIME_ERROR)
-
-    @model_validator(mode="after")
-    def validate_schedule_id(self) -> Self:
-        schedule_id = self.id.strip()
-        if not schedule_id:
-            raise ValueError(SCHEDULE_ID_REQUIRED_ERROR)
-        if not _SCHEDULE_ID_PATTERN.fullmatch(schedule_id):
-            raise ValueError(SCHEDULE_ID_FORMAT_ERROR)
+        if self.enabled and not self.users:
+            raise ValueError(ENABLED_MENTION_USERS_REQUIRED_ERROR)
         return self
 
 
@@ -423,6 +413,25 @@ class PushUnsubscribeConfig(BaseModel):
         return self
 
 
+class ProactiveDeliveryConfig(BaseModel):
+    """Bounded retry policy shared by all proactive message producers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_attempts: int = Field(default=3, ge=1)
+    max_parallel_targets: int = -1
+    retry_batch_divisor: int = Field(default=2, ge=1)
+    retry_delay_seconds: float = Field(default=2.0, ge=0)
+    transport_failure_cooldown_seconds: float = Field(default=60.0, ge=0)
+
+    @field_validator("max_parallel_targets")
+    @classmethod
+    def validate_max_parallel_targets(cls, value: int) -> int:
+        if value != -1 and value < 1:
+            raise ValueError(PUSH_PARALLEL_TARGETS_ERROR)
+        return value
+
+
 class RedPacketNoticeConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -464,6 +473,7 @@ class TeamAuditWelcomeConfig(BaseModel):
         "你加入战队审核群已经 {hours:g} 小时了，仍然还在审核群。\n"
         "如果已经加入主群，或者不想加入战队，请退出本审核群。"
     )
+
     @field_validator(
         "message",
         "followup_message",
@@ -490,7 +500,6 @@ class TeamAuditWelcomeConfig(BaseModel):
 class MessageConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    bot_routing: BotRoutingConfig = Field(default_factory=BotRoutingConfig)
     command_cooldown: CommandCooldownConfig = Field(
         default_factory=CommandCooldownConfig
     )
@@ -500,12 +509,15 @@ class MessageConfig(BaseModel):
     push_unsubscribe: PushUnsubscribeConfig = Field(
         default_factory=PushUnsubscribeConfig
     )
+    proactive_delivery: ProactiveDeliveryConfig = Field(
+        default_factory=ProactiveDeliveryConfig
+    )
     red_packet_notice: RedPacketNoticeConfig = Field(
         default_factory=RedPacketNoticeConfig
     )
-    commands: list[MessageCommandAction] = Field(default_factory=list)
-    keyword_replies: list[MessageKeywordReplyAction] = Field(default_factory=list)
-    schedules: list[MessageScheduledAction] = Field(default_factory=list)
+    variables: dict[str, StrictStr] = Field(default_factory=dict)
+    messages: list[MessageAction] = Field(default_factory=list)
+    mention_replies: list[MessageMentionReplyAction] = Field(default_factory=list)
     meeting: MeetingConfig = Field(default_factory=MeetingConfig)
     team_audit_welcome: TeamAuditWelcomeConfig = Field(
         default_factory=TeamAuditWelcomeConfig
@@ -515,21 +527,46 @@ class MessageConfig(BaseModel):
     @property
     def command_feature_keys(self) -> frozenset[str]:
         return frozenset(
-            action.feature for action in (*self.commands, *self.keyword_replies)
+            action.feature
+            for action in self.messages
+            if action.commands or action.keywords
         )
 
     @property
     def schedule_feature_keys(self) -> frozenset[str]:
-        return frozenset(action.feature for action in self.schedules)
+        return frozenset(action.feature for action in self.scheduled_actions)
+
+    @property
+    def command_actions(self) -> tuple[MessageAction, ...]:
+        return tuple(action for action in self.messages if action.commands)
+
+    @property
+    def keyword_actions(self) -> tuple[MessageAction, ...]:
+        return tuple(action for action in self.messages if action.keywords)
+
+    @property
+    def scheduled_actions(self) -> tuple[MessageAction, ...]:
+        return tuple(action for action in self.messages if action.time)
 
     @model_validator(mode="after")
-    def validate_unique_schedule_ids(self) -> Self:
+    def validate_messages(self) -> Self:
         seen: set[str] = set()
         duplicates: set[str] = set()
-        for task in self.schedules:
+        for task in self.messages:
             if task.id in seen:
                 duplicates.add(task.id)
             seen.add(task.id)
         if duplicates:
-            raise DuplicateScheduleIdError.from_ids(duplicates)
+            raise DuplicateMessageIdError.from_ids(duplicates)
+        subscriptions = [
+            task.subscription_id or task.id for task in self.scheduled_actions
+        ]
+        if len(subscriptions) != len(set(subscriptions)):
+            raise ValueError(MESSAGE_SUBSCRIPTION_DUPLICATE_ERROR)
+
+        self.variables, expanded = expand_message_variables(
+            self.variables, [action.messages for action in self.messages]
+        )
+        for action, messages in zip(self.messages, expanded, strict=True):
+            action.messages = messages
         return self

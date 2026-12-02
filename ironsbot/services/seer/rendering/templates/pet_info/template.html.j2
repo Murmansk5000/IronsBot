@@ -20,6 +20,8 @@
 
         /* ========== 精灵名称与信息 ========== */
         .pet-info-header {
+            width: 100%;
+            table-layout: fixed;
             margin-bottom: 15px;
             border-spacing: 0;
         }
@@ -43,7 +45,8 @@
             font-size: 32px;
             font-weight: bold;
             color: #ffffff;
-            letter-spacing: 2px;
+            letter-spacing: 0;
+            overflow-wrap: anywhere;
             text-shadow: 1px 1px 2px rgba(0, 0, 0, 0.5);
         }
 
@@ -121,6 +124,22 @@
             color: #e0f0ff;
             font-size: 17px;
             line-height: 1.65;
+        }
+
+        .intro-meta {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            margin-top: 12px;
+            padding-top: 10px;
+            border-top: 1px solid rgba(255, 255, 255, 0.15);
+            font-size: 15px;
+            color: #e0f0ff;
+        }
+
+        .intro-meta-sep {
+            color: #4a8ada;
+            padding: 0 8px;
         }
 
         /* ========== 种族值面板 ========== */
@@ -212,11 +231,75 @@
             object-fit: contain;
         }
 
+        .special-effects {
+            display: grid;
+            gap: 8px;
+        }
+
+        .special-effect {
+            background-color: #2a5a9a;
+            padding: 15px;
+            border-left: 4px solid #ffffff;
+            border-radius: 0 4px 4px 0;
+            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
+            display: flex;
+            align-items: flex-start;
+        }
+
+        .special-effect-icons {
+            flex: 0 0 32px;
+            margin-right: 12px;
+        }
+
+        .special-effect-icon {
+            display: block;
+            width: 32px;
+            height: 32px;
+            object-fit: contain;
+        }
+
+        .special-effect-icon + .special-effect-icon {
+            margin-top: 4px;
+        }
+
+        .special-effect-body {
+            min-width: 0;
+            flex: 1;
+        }
+
         .sm-upgrade-title {
             color: #60e0ff;
             font-size: 20px;
             font-weight: bold;
             margin-bottom: 10px;
+        }
+
+        .special-effect-head {
+            display: flex;
+            align-items: baseline;
+            flex-wrap: wrap;
+        }
+
+        .special-effect-head .special-effect-sources {
+            margin-left: 8px;
+        }
+
+        .special-effect-name {
+            font-size: 18px;
+            font-weight: bold;
+        }
+
+        .special-effect-sources {
+            color: #a8c9ed;
+            font-size: 13px;
+        }
+
+        .special-effect-desc {
+            margin-top: 4px;
+            color: #e0f0ff;
+            font-size: 16px;
+            line-height: 1.55;
+            white-space: pre-line;
         }
 
         /* ========== 刻印卡片 ========== */
@@ -369,8 +452,19 @@
 
                     {% if pet_introduction %}
                     <div class="section">
-                        <div class="sec-title">简介</div>
-                        <div class="intro-box">{{ pet_introduction }}</div>
+                        <div class="sec-title">介绍</div>
+                        <div class="intro-box">
+                            {{ pet_introduction }}
+                            <div class="intro-meta">
+                                <span>身高：{{ pet_height }}</span>
+                                <span class="intro-meta-sep">|</span>
+                                <span>体重：{{ pet_weight }}</span>
+                                {% if pet_food %}
+                                <span class="intro-meta-sep">|</span>
+                                <span>喜爱食物：{{ pet_food }}</span>
+                                {% endif %}
+                            </div>
+                        </div>
                     </div>
                     {% endif %}
 
@@ -520,17 +614,31 @@
 
                     {% if special_effects %}
                     <div class="section">
-                        <div class="sec-title">&#19987;&#23646;&#25928;&#26524;</div>
-                        {% for effect in special_effects %}
-                        <div class="mm-item">
-                            <div class="mm-content">
-                                <div class="mm-name">{{ effect.name | e }}</div>
-                                {% if effect.description %}
-                                <div class="mm-desc">{{ effect.description | e }}</div>
+                        <div class="sec-title">专属效果</div>
+                        <div class="special-effects">
+                            {% for effect in special_effects %}
+                            <div class="special-effect">
+                                {% if effect.icons %}
+                                <div class="special-effect-icons">
+                                    {% for icon in effect.icons %}
+                                    <img class="special-effect-icon" src="{{ icon }}" />
+                                    {% endfor %}
+                                </div>
                                 {% endif %}
+                                <div class="special-effect-body">
+                                <div class="special-effect-head">
+                                    <span class="special-effect-name" style="color: {{ effect.color | default('#f35555') }}">{{ effect.name }}</span>
+                                    {% if effect.sources %}
+                                    <span class="special-effect-sources">{{ effect.sources | join("、") }}</span>
+                                    {% endif %}
+                                </div>
+                                {% if effect.desc %}
+                                <div class="special-effect-desc">{{ effect.desc }}</div>
+                                {% endif %}
+                                </div>
                             </div>
+                            {% endfor %}
                         </div>
-                        {% endfor %}
                     </div>
                     {% endif %}
 
@@ -589,7 +697,7 @@
             </tr>
         </table>
 
-        <div class="footer">IronsBot · 开源赛尔号信息查询机器人<br>项目链接：https://github.com/Nattsu39/IronsBot</div>
+        <div class="footer">IronsBot · 开源赛尔号信息查询机器人{% if project_url %}<br>项目链接：{{ project_url }}{% endif %}</div>
     </div>
 </body>
 

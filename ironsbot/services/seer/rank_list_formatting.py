@@ -20,7 +20,9 @@ def now_text() -> str:
     return now.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def timestamp_text(timestamp: float) -> str:
+def timestamp_text(timestamp: float | None) -> str:
+    if timestamp is None:
+        return "未知"
     value = datetime.fromtimestamp(timestamp, timezone(timedelta(hours=8)))
     return value.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -70,8 +72,7 @@ def format_rank_intervals(intervals: Sequence[tuple[int, int]]) -> str:
 
     shown = intervals[:MAX_CACHE_INTERVALS_SHOWN]
     text = "、".join(
-        str(start) if start == end else f"{start}-{end}"
-        for start, end in shown
+        str(start) if start == end else f"{start}-{end}" for start, end in shown
     )
     if len(intervals) > len(shown):
         text += f"、...另 {len(intervals) - len(shown)} 段"

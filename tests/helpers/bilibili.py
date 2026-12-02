@@ -1,8 +1,14 @@
+import asyncio
 from pathlib import Path
 
+from ironsbot.config.models.features import FeatureConfig
+from ironsbot.config.models.identities import IdentityConfig
 from ironsbot.config.models.messaging import PushUnsubscribeConfig
+from ironsbot.config.platform_references import build_platform_reference_resolver
 from ironsbot.core.bilibili import BiliConfig
-from ironsbot.core.features import FeatureConfig
+from ironsbot.integrations.configured_targets.bilibili import (
+    build_bili_configured_targets,
+)
 from ironsbot.integrations.storage.bilibili_cookie import FileBiliCookieStore
 from ironsbot.integrations.storage.bilibili_history import (
     SqliteBiliDynamicHistoryStore,
@@ -25,6 +31,27 @@ async def _unused_feed(_cookie: str) -> BiliFeedResponse:
     raise AssertionError
 
 
+class _UnusedDetailResponse:
+    status_code = 500
+    data: object = {}
+
+
+async def _unused_detail(
+    _cookie: str,
+    _dynamic_id: str,
+) -> _UnusedDetailResponse:
+    raise AssertionError
+
+
+def _test_bili_config() -> BiliConfig:
+    return BiliConfig.model_validate(
+        {
+            "accounts": {"example_account": {"uid": 912345678}},
+            "push": {"accounts": ["example_account"]},
+        }
+    )
+
+
 def build_test_bilibili_service(
     data_dir: Path,
     *,
@@ -32,13 +59,9 @@ def build_test_bilibili_service(
     feature_config: FeatureConfig | None = None,
     superuser_ids: tuple[int, ...] = (),
 ) -> BilibiliService:
-    resolved = config or BiliConfig()
+    resolved = config or _test_bili_config()
     resolved = resolved.model_copy(
-        update={
-            "storage": resolved.storage.model_copy(
-                update={"data_dir": data_dir}
-            )
-        }
+        update={"storage": resolved.storage.model_copy(update={"data_dir": data_dir})}
     )
     push_config = PushUnsubscribeConfig()
     state_path = data_dir / "qq_state.sqlite"
@@ -53,9 +76,15 @@ def build_test_bilibili_service(
         targets=BiliTargetService(
             resolved,
             runtime.features,
-            SqliteBiliPushPreferenceStore(
-                state_path
+            build_bili_configured_targets(
+                resolved,
+                build_platform_reference_resolver(
+                    runtime.qq_references,
+                    IdentityConfig(),
+                    {},
+                ),
             ),
+            SqliteBiliPushPreferenceStore(state_path),
             PushUnsubscribeStore(state_path),
         ),
         cookie_store=FileBiliCookieStore(data_dir / "bili_cookie_cache.txt"),
@@ -64,4 +93,6 @@ def build_test_bilibili_service(
             resolved.storage.history_max_items,
         ),
         fetch_feed=_unused_feed,
+        fetch_detail=_unused_detail,
+        spawn=lambda coroutine, *, name: asyncio.create_task(coroutine, name=name),
     )

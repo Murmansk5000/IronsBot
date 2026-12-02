@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 from ironsbot.core.selection import (
     EXIT_SELECTION_LINE,
 )
+from ironsbot.services.seer.peak_modes import PEAK_MODE_NAMES
+from ironsbot.services.seer.player_shortcut_contracts import PLAYER_SHORTCUT_SPECS
 from ironsbot.services.seer.rank_peak import build_peak_rating_score
 
 if TYPE_CHECKING:
@@ -17,13 +19,16 @@ if TYPE_CHECKING:
     from ironsbot.services.seer.player_detail_extensions import (
         PlayerDetailExtensionAction,
     )
+    from ironsbot.services.seer.player_shortcut_contracts import PlayerShortcutKind
     from ironsbot.services.seer.rank_models import PeakSeasonRankSummary
     from ironsbot.services.seer.sequ_extra import UnityPeakInfo
 
 PLAYER_QUERY_PREFIXES = ("查询玩家信息", "米米号")
+PLAYER_BINDING_PREFIX = "绑定米米号"
 PLAYER_COLLECTION_KEY = "_player_collection_message"
 PLAYER_PEAK_KEY = "_player_peak_message"
 PLAYER_AUTOCARD_KEY = "_player_autocard_message"
+PLAYER_SOMUA_KEY = "_player_somua_message"
 PLAYER_DETAIL_COMMANDS_KEY = "_player_detail_commands"
 PLAYER_DETAIL_BUILTIN_SELECTIONS_KEY = "_player_detail_builtin_selections"
 PLAYER_DETAIL_EXTENSION_SELECTIONS_KEY = "_player_detail_extension_selections"
@@ -37,31 +42,23 @@ class PlayerQuerySectionPlan:
     has_autocard_rank: bool
     needs_online_info: bool
     local_rank_enabled: bool
+    has_somua: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class PlayerDetailReplyRequest:
     key: str
+    kind: PlayerShortcutKind
     label: str
     menu_label: str
 
 
-_PLAYER_DETAIL_REQUESTS = (
+_PLAYER_DETAIL_REQUESTS = tuple(
     PlayerDetailReplyRequest(
-        key=PLAYER_COLLECTION_KEY,
-        label="收集与排行",
-        menu_label="收集",
-    ),
-    PlayerDetailReplyRequest(
-        key=PLAYER_PEAK_KEY,
-        label="巅峰之战",
-        menu_label="巅峰",
-    ),
-    PlayerDetailReplyRequest(
-        key=PLAYER_AUTOCARD_KEY,
-        label="群星牌排名",
-        menu_label="群星牌",
-    ),
+        key=spec.cache_key, kind=spec.kind, label=spec.label, menu_label=spec.name
+    )
+    for spec in PLAYER_SHORTCUT_SPECS
+    if spec.cache_key
 )
 _PLAYER_DETAIL_REQUEST_BY_KEY = {
     request.key: request for request in _PLAYER_DETAIL_REQUESTS
@@ -82,6 +79,7 @@ class PlayerPeakScores:
     standard: int | None = None
     wild: int | None = None
     expert: int | None = None
+    master: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,13 +98,25 @@ def extract_player_query_arg(text_value: str) -> str | None:
     return None
 
 
-def calculate_player_peak_scores(unity_peak: object) -> PlayerPeakScores:
+def extract_player_binding_arg(text_value: str) -> str | None:
+    stripped = text_value.strip()
+    if not stripped.casefold().startswith(PLAYER_BINDING_PREFIX.casefold()):
+        return None
+    return stripped[len(PLAYER_BINDING_PREFIX) :].strip()
+
+
+def calculate_player_peak_scores(
+    unity_peak: object,
+    *,
+    available_modes: frozenset[str] | None = None,
+) -> PlayerPeakScores:
+    modes = available_modes if available_modes is not None else PEAK_MODE_NAMES
     standard_score = (
         build_peak_rating_score(
             int(getattr(unity_peak, "current_j_rank", 0)),
             int(getattr(unity_peak, "current_j_star", 0)),
         )
-        if int(getattr(unity_peak, "current_j_all", 0)) > 0
+        if "standard" in modes and int(getattr(unity_peak, "current_j_all", 0)) > 0
         else None
     )
     wild_score = (
@@ -114,18 +124,26 @@ def calculate_player_peak_scores(unity_peak: object) -> PlayerPeakScores:
             int(getattr(unity_peak, "current_k_rank", 0)),
             int(getattr(unity_peak, "current_k_star", 0)),
         )
-        if int(getattr(unity_peak, "current_k_all", 0)) > 0
+        if "wild" in modes and int(getattr(unity_peak, "current_k_all", 0)) > 0
         else None
     )
     expert_score = (
         int(getattr(unity_peak, "current_z_score", 0))
-        if int(getattr(unity_peak, "current_z_all", 0)) > 0
+        if "expert" in modes and int(getattr(unity_peak, "current_z_all", 0)) > 0
         else None
     )
     return PlayerPeakScores(
         standard=standard_score,
         wild=wild_score,
         expert=expert_score,
+        master=(
+            build_peak_rating_score(
+                int(getattr(unity_peak, "current_m_rank", 0)),
+                int(getattr(unity_peak, "current_m_star", 0)),
+            )
+            if "master" in modes
+            else None
+        ),
     )
 
 
@@ -133,11 +151,14 @@ def validate_player_peak_season(
     unity_peak: UnityPeakInfo,
     candidate_scores: PlayerPeakScores,
     rank_summary: PeakSeasonRankSummary,
+    *,
+    available_modes: frozenset[str] | None = None,
 ) -> ValidatedPlayerPeak:
     scores: dict[str, int | None] = {}
     peak_updates: dict[str, int] = {}
     clear_metric_keys: set[str] = set()
     invalidates_total_matches = False
+    modes = available_modes if available_modes is not None else PEAK_MODE_NAMES
     mode_specs = (
         (
             "standard",
@@ -167,6 +188,14 @@ def validate_player_peak_season(
             "current_z_all",
             ("peak_expert", "peak_expert_win_rate", "peak_expert_matches"),
         ),
+        (
+            "master",
+            candidate_scores.master,
+            rank_summary.master,
+            "current_m_win",
+            "current_m_all",
+            ("peak_master", "peak_master_win_rate", "peak_master_matches"),
+        ),
     )
     for (
         mode,
@@ -176,9 +205,15 @@ def validate_player_peak_season(
         total_field,
         metric_keys,
     ) in mode_specs:
+        if mode not in modes:
+            scores[mode] = None
+            continue
         confirmed_score = (
             int(result.score)
-            if result.rank is not None and result.score is not None
+            if result.rank is not None
+            and result.score is not None
+            and result.failure is None
+            and result.fallback_cached_at is None
             else None
         )
         # A rank lookup that did not find the player (or timed out) does not
@@ -186,22 +221,21 @@ def validate_player_peak_season(
         # its match data unless the rank lookup positively returns a different
         # current score.
         scores[mode] = (
-            confirmed_score
-            if confirmed_score is not None
-            else candidate_score
+            confirmed_score if confirmed_score is not None else candidate_score
         )
         if confirmed_score is None or confirmed_score == candidate_score:
             continue
 
         peak_updates[win_field] = 0
-        peak_updates[total_field] = 0
+        if getattr(unity_peak, total_field) is not None:
+            peak_updates[total_field] = 0
         invalidates_total_matches = (
-            invalidates_total_matches or int(getattr(unity_peak, total_field)) > 0
+            invalidates_total_matches or int(getattr(unity_peak, total_field) or 0) > 0
         )
         clear_metric_keys.update(metric_keys[1:])
 
     if invalidates_total_matches:
-        clear_metric_keys.add("peak_total_matches")
+        clear_metric_keys.add("peak_total_matches_v4")
 
     return ValidatedPlayerPeak(
         unity_peak=replace(unity_peak, **peak_updates),
@@ -209,6 +243,7 @@ def validate_player_peak_season(
             standard=scores["standard"],
             wild=scores["wild"],
             expert=scores["expert"],
+            master=scores["master"],
         ),
         clear_metric_keys=frozenset(clear_metric_keys),
     )
@@ -312,14 +347,16 @@ def plan_player_query_sections(
         has_autocard_rank="autocard" in enabled_sections,
         needs_online_info="basic" in enabled_sections,
         local_rank_enabled=local_rank_enabled,
+        has_somua="somua" in enabled_sections,
     )
 
 
-def _available_builtin_detail_requests(
+def available_player_detail_requests(
     *,
     has_collection: bool,
     has_peak: bool,
     has_autocard: bool,
+    has_somua: bool = False,
 ) -> tuple[PlayerDetailReplyRequest, ...]:
     requests: list[PlayerDetailReplyRequest] = []
     if has_collection:
@@ -328,21 +365,25 @@ def _available_builtin_detail_requests(
         requests.append(_PLAYER_DETAIL_REQUESTS[1])
     if has_autocard:
         requests.append(_PLAYER_DETAIL_REQUESTS[2])
+    if has_somua:
+        requests.append(_PLAYER_DETAIL_REQUESTS[3])
     return tuple(requests)
 
 
-def plan_player_detail_prompt(
+def plan_player_detail_prompt(  # noqa: PLR0913 - explicit menu capability flags
     *,
     has_collection: bool,
     has_peak: bool,
     has_autocard: bool,
     supports_conversation: bool,
     extension_actions: Iterable[PlayerDetailExtensionAction] = (),
+    has_somua: bool = False,
 ) -> PlayerDetailPromptPlan:
-    builtin_requests = _available_builtin_detail_requests(
+    builtin_requests = available_player_detail_requests(
         has_collection=has_collection,
         has_peak=has_peak,
         has_autocard=has_autocard,
+        has_somua=has_somua,
     )
     extensions = tuple(extension_actions)
     builtin_selections = tuple(
@@ -400,7 +441,7 @@ def _format_player_detail_menu_item(
     selection: tuple[str, str],
     label: str,
 ) -> str:
-    return f"{selection[0]}.【{label}】"
+    return f"{selection[0]}. 【{label}】"
 
 
 def _unique_commands(commands: Iterable[str]) -> tuple[str, ...]:

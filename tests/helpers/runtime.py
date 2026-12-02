@@ -3,52 +3,47 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from ironsbot.app.lifecycle import TaskOwner
+from ironsbot.config.models.features import (
+    FeatureConfig,
+    build_feature_service,
+)
 from ironsbot.config.models.messaging import (
-    BotRoutingConfig,
     CommandCooldownConfig,
     OutboundRateLimitConfig,
     PushUnsubscribeConfig,
 )
-from ironsbot.config.models.settings import MatcherPriorityConfig
-from ironsbot.core.features import (
-    FeatureConfig,
-    FeatureService,
-)
-from ironsbot.core.onebot_references import OneBotReferenceResolver
-from ironsbot.integrations.onebot.admin_notice import OneBotAdminNoticeSender
-from ironsbot.integrations.onebot.delivery import OneBotDelivery
-from ironsbot.integrations.onebot.outbound import (
-    GroupOutboundRateLimitService,
-)
+from ironsbot.config.models.transport import OneBotRoutingConfig
+from ironsbot.config.qq_references import QQReferenceResolver
+from ironsbot.core.promotions import PromotionCatalog
+from ironsbot.integrations.onebot.outbound_messenger import OneBotOutboundMessenger
 from ironsbot.integrations.onebot.router import BotRouter
 from ironsbot.integrations.storage.push_subscriptions import PushUnsubscribeStore
 from ironsbot.runtime.in_flight_requests import InFlightRequestService
-from ironsbot.runtime.matchers import MatcherRegistry, PromptSessionManager
 from ironsbot.services.messaging.admin_notice import AdminNoticeService
+from ironsbot.services.messaging.admin_notice_delivery import OutboundAdminNoticeSender
 from ironsbot.services.messaging.command_cooldown import CommandCooldownService
+from ironsbot.services.messaging.outbound_limits import GroupOutboundRateLimitService
+from ironsbot.services.messaging.proactive_delivery import ProactiveMessageDelivery
+from ironsbot.services.onebot_routing import OneBotRoutingPolicy
+
+if TYPE_CHECKING:
+    from ironsbot.core.feature_policy import FeatureService
 
 
 @dataclass(frozen=True, slots=True)
 class TestRuntime:
     features: FeatureService
-    delivery: OneBotDelivery
+    qq_references: QQReferenceResolver
+    outbound: GroupOutboundRateLimitService
+    proactive_delivery: ProactiveMessageDelivery
     admin_notices: AdminNoticeService
     cooldown: CommandCooldownService
     in_flight_requests: InFlightRequestService
-    matcher_priorities: MatcherPriorityConfig
-    prompt_sessions: PromptSessionManager
     tasks: TaskOwner
-
-    def matcher_registry(self) -> MatcherRegistry:
-        return MatcherRegistry(
-            self.cooldown,
-            self.matcher_priorities,
-            prompt_session_manager=self.prompt_sessions,
-            in_flight_requests=self.in_flight_requests,
-        )
 
 
 def build_test_runtime(  # noqa: PLR0913
@@ -61,11 +56,10 @@ def build_test_runtime(  # noqa: PLR0913
     push_unsubscribe: PushUnsubscribeConfig | None = None,
     state_path: Path | None = None,
     cooldown_config: CommandCooldownConfig | None = None,
-    matcher_priority_config: MatcherPriorityConfig | None = None,
 ) -> TestRuntime:
     resolved_feature_config = feature_config or FeatureConfig()
     isolated_state_path = state_path or _isolated_state_path()
-    features = FeatureService(
+    features = build_feature_service(
         resolved_feature_config,
         frozenset(superuser_ids),
         command_features=command_features,
@@ -73,28 +67,37 @@ def build_test_runtime(  # noqa: PLR0913
     )
     push_config = push_unsubscribe or PushUnsubscribeConfig()
     tasks = TaskOwner()
-    delivery = OneBotDelivery(
-        GroupOutboundRateLimitService(
-            outbound_config or OutboundRateLimitConfig(),
-            features,
-            tasks.create,
-        ),
+    qq_references = QQReferenceResolver(
+        {},
+        {},
+    )
+    outbound = GroupOutboundRateLimitService(
+        outbound_config or OutboundRateLimitConfig(),
+        features,
+        tasks.create,
+    )
+    from ironsbot.integrations.onebot.connections import OneBotConnections
+
+    router = BotRouter(
+        OneBotRoutingPolicy(OneBotRoutingConfig(), qq_references),
+        OneBotConnections(),
+    )
+    subscriptions = PushUnsubscribeStore(isolated_state_path)
+    proactive_delivery = ProactiveMessageDelivery(
+        OneBotOutboundMessenger(router, outbound),
+        features,
+        PromotionCatalog({}),
+        subscriptions,
         push_config,
-        BotRouter(
-            BotRoutingConfig(),
-            OneBotReferenceResolver(
-                resolved_feature_config.group_aliases,
-                resolved_feature_config.user_aliases,
-            ),
-        ),
-        PushUnsubscribeStore(isolated_state_path),
     )
     return TestRuntime(
         features=features,
-        delivery=delivery,
+        qq_references=qq_references,
+        outbound=outbound,
+        proactive_delivery=proactive_delivery,
         admin_notices=AdminNoticeService(
             features,
-            OneBotAdminNoticeSender(delivery),
+            OutboundAdminNoticeSender(proactive_delivery),
         ),
         cooldown=CommandCooldownService(
             cooldown_config or CommandCooldownConfig(),
@@ -104,8 +107,6 @@ def build_test_runtime(  # noqa: PLR0913
             features,
             cooldown_config or CommandCooldownConfig(),
         ),
-        matcher_priorities=matcher_priority_config or MatcherPriorityConfig(),
-        prompt_sessions=PromptSessionManager(),
         tasks=tasks,
     )
 

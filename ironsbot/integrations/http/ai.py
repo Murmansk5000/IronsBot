@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
-from dataclasses import dataclass
+import logging
+from dataclasses import dataclass, replace
 from time import perf_counter
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 
@@ -15,10 +16,35 @@ if TYPE_CHECKING:
     from ironsbot.services.ai.history import HistoryMessage
 
 AI_TEST_PROMPT = "请只回复 OK"
+AI_MODELS_EMPTY_ERROR = "AI model list is empty"
+AUTH_FAILURE_STATUS_CODES = frozenset({401, 403})
+logger = logging.getLogger(__name__)
+
+
+class AiHttpResponse(Protocol):
+    @property
+    def status_code(self) -> int: ...
+
+    @property
+    def text(self) -> str: ...
+
+    def json(self) -> object: ...
+
+
+class AiHttpClient(Protocol):
+    async def post(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json: dict[str, Any],
+        timeout: float,
+        follow_redirects: bool,
+    ) -> AiHttpResponse: ...
 
 
 class HttpAiCompletionClient:
-    def __init__(self, client: httpx.AsyncClient, config: AiConfig) -> None:
+    def __init__(self, client: AiHttpClient, config: AiConfig) -> None:
         self._client = client
         self._config = config
 
@@ -26,17 +52,58 @@ class HttpAiCompletionClient:
         self,
         messages: list[HistoryMessage],
     ) -> AiResponseResult:
-        try:
-            response = await self._client.post(
-                f"{self._config.base_url}/chat/completions",
-                headers=_authorization_headers(self._config.api_key),
-                json=_completion_payload(self._config, messages),
-                timeout=self._config.timeout,
-                follow_redirects=True,
-            )
-        except httpx.TimeoutException as exc:
-            raise AiRequestTimeoutError from exc
-        return _parse_http_response(response)
+        last_failure: Exception | AiResponseResult | None = None
+        for provider_name, provider in self._config.configured_providers:
+            for model in provider.models:
+                try:
+                    response = await self._client.post(
+                        f"{provider.base_url}/chat/completions",
+                        headers=_authorization_headers(provider.api_key),
+                        json=_completion_payload(
+                            self._config,
+                            messages,
+                            model=model,
+                            thinking=provider.thinking,
+                        ),
+                        timeout=self._config.timeout,
+                        follow_redirects=True,
+                    )
+                except httpx.HTTPError as exc:
+                    logger.warning(
+                        "AI provider request failed: provider=%s model=%s error=%s",
+                        provider_name,
+                        model,
+                        exc,
+                    )
+                    last_failure = exc
+                    continue
+
+                result = replace(
+                    _parse_http_response(response),
+                    provider=provider_name,
+                    model=model,
+                )
+                if result.ok:
+                    return result
+                logger.warning(
+                    "AI provider returned an error: provider=%s model=%s "
+                    "HTTP=%s detail=%s",
+                    provider_name,
+                    model,
+                    result.status_code,
+                    result.error_detail,
+                )
+                last_failure = result
+                if result.status_code in AUTH_FAILURE_STATUS_CODES:
+                    break
+
+        if isinstance(last_failure, AiResponseResult):
+            return last_failure
+        if isinstance(last_failure, httpx.TimeoutException):
+            raise AiRequestTimeoutError from last_failure
+        if last_failure is not None:
+            raise last_failure
+        raise RuntimeError(AI_MODELS_EMPTY_ERROR)
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +129,7 @@ async def check_ai_api(settings: AiApiSettings) -> AiApiTestResult:
         return AiApiTestResult(
             ok=False,
             elapsed_ms=0,
-            error="未配置 AI_KEY",
+            error="未配置 AI provider key",
         )
 
     started_at = perf_counter()
@@ -119,15 +186,18 @@ def _authorization_headers(api_key: str) -> dict[str, str]:
 def _completion_payload(
     config: AiConfig,
     messages: list[HistoryMessage],
+    *,
+    model: str,
+    thinking: bool,
 ) -> dict[str, Any]:
     return {
-        "model": config.model,
+        "model": model,
         "messages": messages,
         "temperature": config.temperature,
         "max_tokens": config.max_tokens,
         "stream": False,
         "thinking": {
-            "type": "enabled" if config.thinking else "disabled",
+            "type": "enabled" if thinking else "disabled",
         },
     }
 
@@ -154,7 +224,7 @@ def _test_payload(settings: AiApiSettings) -> dict[str, Any]:
     }
 
 
-def _parse_http_response(response: httpx.Response) -> AiResponseResult:
+def _parse_http_response(response: AiHttpResponse) -> AiResponseResult:
     try:
         data: object = response.json()
     except ValueError:

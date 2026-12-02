@@ -13,6 +13,10 @@ from ironsbot.services.operations.headless_errors import (
     NotLoggedInError,
 )
 from ironsbot.services.operations.headless_pool import HeadlessRequestPriority
+from ironsbot.services.seer.external_references import (
+    SeerInfoReference,
+    SeerInfoReferences,
+)
 
 if TYPE_CHECKING:
     from ironsbot.services.operations.headless import HeadlessService
@@ -41,6 +45,7 @@ class ServerNoticeSource(Protocol):
 @dataclass(frozen=True, slots=True)
 class ServerStatusResult:
     message: str
+    succeeded: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,10 +67,12 @@ class ServerStatusService:
         notices: ServerNoticeSource,
         *,
         dedicated_sessions: HeadlessSessionFactory | None = None,
+        external_references: SeerInfoReferences | None = None,
     ) -> None:
         self._headless = headless
         self._notices = notices
         self._dedicated_sessions = dedicated_sessions
+        self._external_references = external_references
 
     async def query_headless_instances(self) -> ServerStatusResult:
         public_online = self._headless.healthy_worker_count
@@ -93,22 +100,23 @@ class ServerStatusService:
             labels = self._dedicated_sessions.active_sessions_by_label
             if labels:
                 details = "、".join(
-                    f"{label} {count}"
-                    for label, count in sorted(labels.items())
+                    f"{label} {count}" for label, count in sorted(labels.items())
                 )
                 lines.append(f"专用会话明细：{details}")
         lines.append("临时专用会话会在对应查询完成后立即下线。")
         return ServerStatusResult(message="\n".join(lines))
+
     async def query_normal(self) -> ServerStatusResult:
         now = datetime.now(LOCAL_TZ)
         status = self._headless_status()
         await self._record_status(status, source="开服了吗")
         return ServerStatusResult(
-            message=await self._notice_reply(status, now),
+            message=self._with_reference(await self._notice_reply(status, now))
         )
 
     async def query_admin(self) -> ServerStatusResult:
         now = datetime.now(LOCAL_TZ)
+        succeeded = True
         status = self._headless_status()
         lines = ["🛠【管理员开服查询】"]
         if status.connected:
@@ -120,6 +128,7 @@ class ServerStatusService:
             try:
                 user_id = await self._headless.login()
             except Exception as error:  # noqa: BLE001
+                succeeded = False
                 logger.warning("管理员开服查询触发无头重连失败", exc_info=True)
                 status = _HeadlessStatus(connected=False, reason=str(error))
                 await self._record_status(status, source="/开服查询重连")
@@ -134,7 +143,15 @@ class ServerStatusService:
 
         lines.extend(("", await self._notice_reply(status, now)))
         return ServerStatusResult(
-            message="\n".join(lines),
+            message=self._with_reference("\n".join(lines)), succeeded=succeeded
+        )
+
+    def _with_reference(self, message: str) -> str:
+        if self._external_references is None:
+            return message
+        return self._external_references.append(
+            message,
+            SeerInfoReference.SERVER_STATUS,
         )
 
     def _headless_status(self) -> _HeadlessStatus:

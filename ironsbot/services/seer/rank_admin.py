@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from ironsbot.services.operations.headless_errors import SocketRecvError
 from ironsbot.services.seer.rank_cache_messages import (
     build_local_rank_cache_status_message,
     build_local_rank_refresh_empty_message,
@@ -14,6 +15,7 @@ from ironsbot.services.seer.rank_cache_messages import (
     build_rank_batch_result_message,
     build_rank_batch_start_message,
 )
+from ironsbot.services.seer.rank_list_models import RankListPreparedReply
 from ironsbot.services.seer.rank_page_cache_messages import (
     build_rank_page_cache_overview_message,
     build_rank_page_cache_status_message,
@@ -24,10 +26,16 @@ from ironsbot.services.seer.rank_page_refresh_selection import (
     configured_rank_specs,
     filter_standard_rank_page_summaries,
     rank_refresh_target_label,
+    rank_target_limit,
+)
+from ironsbot.services.seer.rank_ranges import (
+    RankRangeError,
+    range_failure,
+    validate_rank_interval,
 )
 
 if TYPE_CHECKING:
-    from ironsbot.core.platform import ConversationRef
+    from ironsbot.core.platform import ActorRef, ConversationRef
     from ironsbot.services.operations.headless import (
         HeadlessGame,
         HeadlessService,
@@ -46,6 +54,8 @@ if TYPE_CHECKING:
     from ironsbot.services.seer.rank_page_refresh import RankPageRefreshService
 
 ProgressReporter = Callable[[str], Awaitable[None]]
+
+
 @dataclass(frozen=True, slots=True)
 class RankAdminPolicy:
     rank_limit: int
@@ -77,35 +87,64 @@ class RankAdminService:
         self,
         command: RankCacheBatchCommand,
         *,
-        user_id: int,
+        actor: ActorRef,
         progress: ProgressReporter,
     ) -> str:
-        from ironsbot.services.seer.rank_ranges import RankRangeError, validate_rank_interval
+        return (
+            await self.prepare_cache_batch(command, actor=actor, progress=progress)
+        ).message
 
+    async def prepare_cache_batch(
+        self,
+        command: RankCacheBatchCommand,
+        *,
+        actor: ActorRef,
+        progress: ProgressReporter,
+    ) -> RankListPreparedReply:
         try:
             validate_rank_interval(command.start_rank, command.end_rank)
         except RankRangeError as error:
-            return str(error)
-        spec, item_count, requested_count = await self._requests.run(
-            lambda: self._cache_global_batch(self._headless.get_game(), command),
-            user_id=user_id,
-            label="手动缓存榜单",
-        )
-        if item_count <= 0:
-            return build_rank_batch_no_players_message(spec)
+            return RankListPreparedReply(str(error), request_succeeded=False)
+        spec = self._rank.get_spec(command.rank_key)
+        requested_count = command.end_rank - command.start_rank + 1
+        if self._rank.spec_needs_sub_key(spec):
+            return RankListPreparedReply(
+                build_rank_batch_no_players_message(spec), request_succeeded=False
+            )
+        request_count = min(requested_count, self._policy.batch_limit)
         await progress(
             build_rank_batch_start_message(
                 spec,
                 command,
-                item_count=item_count,
+                request_count=request_count,
                 requested_count=requested_count,
             )
         )
-        return build_rank_batch_result_message(
-            spec,
-            command,
-            item_count=item_count,
-            requested_count=requested_count,
+        try:
+            item_count = await self._requests.run(
+                lambda: self._cache_global_batch(
+                    self._headless.get_game(),
+                    command,
+                    spec=spec,
+                    request_count=request_count,
+                ),
+                actor=actor,
+                label="手动缓存榜单",
+            )
+        except (TimeoutError, SocketRecvError, ValueError) as error:
+            return RankListPreparedReply(
+                range_failure(command.start_rank, command.end_rank, error),
+                request_succeeded=False,
+            )
+        return RankListPreparedReply(
+            build_rank_batch_result_message(
+                spec,
+                command,
+                item_count=item_count,
+                requested_count=requested_count,
+                request_count=request_count,
+            ),
+            request_succeeded=item_count == requested_count,
         )
 
     def page_status(self, command: RankPageCacheStatusCommand) -> str:
@@ -122,7 +161,11 @@ class RankAdminService:
             spec,
             pages,
             ttl_seconds=self._policy.page_cache_ttl_seconds,
-            target_limit=rank_refresh_target_label(
+            target_limit=rank_target_limit(
+                refresh.config,
+                command.rank_key,
+            ),
+            target_label=rank_refresh_target_label(
                 refresh.config,
                 command.rank_key,
             ),
@@ -137,11 +180,7 @@ class RankAdminService:
         specs = configured_rank_specs(refresh.config, self._rank)
         targets = refresh.preview()
         targets_by_rank = {
-            rank_key: [
-                target
-                for target in targets
-                if target.rank_key == rank_key
-            ]
+            rank_key: [target for target in targets if target.rank_key == rank_key]
             for rank_key, _spec in specs
         }
         entries = [
@@ -158,6 +197,7 @@ class RankAdminService:
                     rank_key=rank_key,
                 ),
                 targets_by_rank.get(rank_key, ()),
+                rank_target_limit(refresh.config, rank_key),
                 rank_refresh_target_label(refresh.config, rank_key),
             )
             for rank_key, spec in specs
@@ -168,7 +208,7 @@ class RankAdminService:
         self,
         command: RankPageCacheRefreshCommand,
         *,
-        user_id: int,
+        actor: ActorRef,
         progress: ProgressReporter,
     ) -> str:
         await progress(build_rank_page_refresh_start_message(command))
@@ -176,7 +216,7 @@ class RankAdminService:
         result = await self._page_refresh.refresh(
             self._headless.get_game,
             rank_keys,
-            user_id=user_id,
+            actor=actor,
         )
         return build_rank_page_refresh_result_message(result)
 
@@ -194,7 +234,7 @@ class RankAdminService:
     async def cache_refresh(
         self,
         *,
-        user_id: int,
+        actor: ActorRef,
         progress: ProgressReporter,
     ) -> str:
         before = self._local_rank.stats()
@@ -209,7 +249,7 @@ class RankAdminService:
         )
         result = await self._local_rank.refresh(
             self._headless.get_game,
-            user_id=user_id,
+            actor=actor,
         )
         return build_local_rank_refresh_result_message(
             result,
@@ -220,23 +260,21 @@ class RankAdminService:
         self,
         game: HeadlessGame,
         command: RankCacheBatchCommand,
-    ) -> tuple[GlobalRankSpec, int, int]:
-        spec = self._rank.get_spec(command.rank_key)
-        requested_count = command.end_rank - command.start_rank + 1
-        if self._rank.spec_needs_sub_key(spec):
-            return spec, 0, requested_count
-        count = min(requested_count, self._policy.batch_limit)
+        *,
+        spec: GlobalRankSpec,
+        request_count: int,
+    ) -> int:
         with game.operations.track(
             "手动缓存榜单",
             f"{spec.title} 第 {command.start_rank}-{command.end_rank}名",
             source="手动缓存榜单",
         ):
-            items = await self._rank.fetch_range(
+            result = await self._rank.fetch_visible_range_result(
                 game,
+                rank_key=command.rank_key,
                 key=spec.key,
                 sub_key=spec.sub_key,
-                start=command.start_rank - 1,
-                count=count,
-                use_cache=False,
+                start_rank=command.start_rank,
+                count=request_count,
             )
-        return spec, len(items), requested_count
+        return len(result.items)

@@ -16,10 +16,13 @@ if TYPE_CHECKING:
     from seerapi_models import AchievementORM, EquipORM, SuitORM, TitlePartORM
 
     from ironsbot.services.seer.data import DataGetter, SeerDataAccess
-    from ironsbot.services.seer.images import SeerImageSource
+    from ironsbot.services.seer.images import ImageFailureReporter, SeerImageSource
 
 EquipmentKind = Literal["suit", "equip", "title"]
 PROMPT_MAX_ITEMS = 20
+MOUNT_PART_TYPE_ID = 6
+HTTP_NOT_FOUND = 404
+HTTP_GONE = 410
 EQUIP_PART_TYPE_MAP = {
     0: "头部",
     1: "眼部",
@@ -27,7 +30,7 @@ EQUIP_PART_TYPE_MAP = {
     3: "手部",
     4: "脚部",
     5: "背景",
-    6: "星际座驾",
+    MOUNT_PART_TYPE_ID: "星际座驾",
 }
 
 
@@ -36,6 +39,7 @@ class _EquipmentReplyData:
     kind: EquipmentKind
     item_id: int
     text: str
+    is_mount: bool = False
 
 
 class EquipmentQueryService:
@@ -43,9 +47,11 @@ class EquipmentQueryService:
         self,
         data: SeerDataAccess,
         images: SeerImageSource,
+        image_failure_reporter: ImageFailureReporter | None = None,
     ) -> None:
         self._data = data
         self._images = images
+        self._image_failure_reporter = image_failure_reporter
 
     async def search(
         self,
@@ -90,9 +96,7 @@ class EquipmentQueryService:
                     )
                 )
             reply_data = self._reply_data(kind, item)
-        return QueryResult(
-            reply=await self._build_reply(reply_data)
-        )
+        return QueryResult(reply=await self._build_reply(reply_data))
 
     def _getter(self, kind: EquipmentKind) -> DataGetter[Any]:
         return cast(
@@ -120,6 +124,11 @@ class EquipmentQueryService:
             kind=kind,
             item_id=int(item.id),
             text=text,
+            is_mount=(
+                kind == "equip"
+                and int(getattr(getattr(item, "part_type", None), "id", -1))
+                == MOUNT_PART_TYPE_ID
+            ),
         )
 
     async def _build_reply(
@@ -128,9 +137,18 @@ class EquipmentQueryService:
     ) -> QueryReply:
         image = await fetch_optional_image(
             self._images,
-            reply_data.kind,
+            "mount" if reply_data.is_mount else reply_data.kind,
             str(reply_data.item_id),
+            self._image_failure_reporter,
         )
+        if (
+            reply_data.is_mount
+            and image.data is None
+            and image.status_code in {HTTP_NOT_FOUND, HTTP_GONE}
+        ):
+            return QueryReply(
+                text=(f"{reply_data.text}\n图片：官方图片暂未上线，暂无法展示。")
+            )
         return QueryReply(
             text=reply_data.text,
             image=image.data,
@@ -142,8 +160,7 @@ class EquipmentQueryService:
         equips = []
         for equip in suit.equips:
             text = (
-                f"{EQUIP_PART_TYPE_MAP[equip.part_type.id]}："
-                f"{equip.name}（{equip.id}）"
+                f"{EQUIP_PART_TYPE_MAP[equip.part_type.id]}：{equip.name}（{equip.id}）"
             )
             if equip.bonus:
                 text += f"\n    效果：{equip.bonus.desc}"

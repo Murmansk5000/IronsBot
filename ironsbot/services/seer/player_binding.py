@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
-if TYPE_CHECKING:
-    from datetime import datetime
+from ironsbot.core.time import TZ_CN
 
+if TYPE_CHECKING:
     from ironsbot.core.platform import ActorRef
+
 
 class PlayerBindingState(NamedTuple):
     actor: ActorRef
@@ -14,6 +17,7 @@ class PlayerBindingState(NamedTuple):
     player_nick: str = ""
     choice_completed: bool = False
     last_changed_at: datetime | None = None
+    last_bound_player_id: int | None = None
 
     @property
     def is_bound(self) -> bool:
@@ -23,13 +27,17 @@ class PlayerBindingState(NamedTuple):
 class PlayerBindingStore(Protocol):
     def get(self, actor: ActorRef) -> PlayerBindingState: ...
 
-    def bind(
+    def bind(  # noqa: PLR0913 - atomic binding policy inputs
         self,
         *,
         actor: ActorRef,
         player_id: int,
         player_nick: str,
         changed_at: datetime | None = None,
+        cooldown_days: int = 0,
+        only_if_unbound: bool = False,
+        reset_cooldown: bool = False,
+        expected_binding: PlayerBindingState | None = None,
     ) -> None: ...
 
     def decline(self, *, actor: ActorRef) -> None: ...
@@ -41,51 +49,71 @@ class PlayerBindingStore(Protocol):
         changed_at: datetime | None = None,
     ) -> bool: ...
 
-def player_binding_offer_message(
-    player_id: int,
-    nick: str,
-    *,
-    unbound_daily_limit: int | None = None,
-    bound_default_daily_limit: int | None = None,
+
+class PlayerBindingError(ValueError):
+    """A binding changed or its cooldown was active inside the write transaction."""
+
+
+@dataclass(frozen=True, slots=True)
+class BindingResult:
+    succeeded: bool
+    message: str = ""
+    changed: bool = False
+
+
+def binding_available_date(
+    changed_at: datetime, cooldown_days: int, *, date_format: str = "%Y年%m月%d日"
 ) -> str:
-    quota_hint = ""
-    if (
-        unbound_daily_limit is not None
-        and bound_default_daily_limit is not None
-        and bound_default_daily_limit > unbound_daily_limit
+    date = china_time(changed_at).date() + timedelta(days=cooldown_days)
+    return date.strftime(date_format) + " 00:00"
+
+
+def binding_cooldown_hint(
+    binding: PlayerBindingState, player_id: int, *, now: datetime, cooldown_days: int
+) -> str:
+    if cooldown_days <= 0:
+        return ""
+    restored = (binding.last_bound_player_id or binding.player_id) == player_id
+    if not restored:
+        return f"换绑冷却为【{cooldown_days}】个北京时间自然日。"
+    start = binding.last_changed_at
+    if start is None:
+        return "恢复原账号不会重新开始换绑冷却。"
+    if china_time(now).date() >= china_time(start).date() + timedelta(
+        days=cooldown_days
     ):
-        quota_hint = (
-            "设为默认米米号后，查询该米米号实时数据的每日额度可从 "
-            f"{unbound_daily_limit} 次提升至 {bound_default_daily_limit} 次。\n"
-        )
-    return (
-        f"已查到米米号：{player_id}（{nick}）\n\n"
-        "是否将其设为默认米米号？\n"
-        "回复“是”或“y”确认，回复“否”或“n”跳过。\n"
-        f"{quota_hint}"
-        "设置后发送“米米号 / 收集 / 巅峰 / 群星牌”即可快捷查询。\n"
-        "以后可发送“解绑米米号”解除绑定。"
-    )
+        return "恢复原账号不重新计时；原换绑冷却已结束。"
+    return "恢复原账号沿用原换绑期限，不重新计时。"
 
 
-def player_binding_replacement_offer_message(
-    current_player_id: int,
-    current_nick: str,
-    replacement_player_id: int,
-    replacement_nick: str,
+def binding_change_error(
+    binding: PlayerBindingState,
+    *,
+    target_player_id: int,
+    now: datetime,
+    cooldown_days: int,
 ) -> str:
-    """Ask explicitly before replacing an existing default player binding."""
-
-    current = _binding_player_label(current_player_id, current_nick)
-    replacement = _binding_player_label(replacement_player_id, replacement_nick)
+    last_player = binding.last_bound_player_id or binding.player_id
+    if last_player is None or last_player == target_player_id:
+        return ""
+    changed_at = binding.last_changed_at
+    if changed_at is None or cooldown_days <= 0:
+        return ""
+    available_date = china_time(changed_at).date() + timedelta(days=cooldown_days)
+    if china_time(now).date() >= available_date:
+        return ""
+    current = (
+        f"当前默认米米号：{binding.player_id}。"
+        if binding.player_id is not None
+        else "当前未绑定米米号。"
+    )
     return (
-        f"当前默认米米号：{current}\n"
-        f"已查到米米号：{replacement}\n\n"
-        "是否将默认米米号改为该账号？\n"
-        "回复“是”或“y”确认，回复“否”或“n”保留当前绑定。"
+        f"换绑未成功。{current}"
+        f"请于 {binding_available_date(changed_at, cooldown_days)} 起再试。"
     )
 
 
-def _binding_player_label(player_id: int, nick: str) -> str:
-    normalized_nick = nick.strip()
-    return f"{player_id}（{normalized_nick}）" if normalized_nick else str(player_id)
+def china_time(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(TZ_CN)

@@ -12,7 +12,7 @@ from ironsbot.services.seer.player_request_protection import (
 
 if TYPE_CHECKING:
     from ironsbot.services.seer.player_query import PlayerQuerySectionPlan
-    from ironsbot.services.seer.player_shortcuts import PlayerShortcutKind
+    from ironsbot.services.seer.player_shortcut_contracts import PlayerShortcutKind
 
 
 PLAYER_REQUEST_ERRORS = (
@@ -44,4 +44,6 @@ def shortcut_operation_label(kind: PlayerShortcutKind) -> str:
         "collection": "收集查询",
         "peak": "巅峰查询",
         "autocard": "群星牌查询",
+        "somua": "苏摩查询",
+        "somua_detail": "苏摩详情",
     }[kind]

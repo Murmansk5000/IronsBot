@@ -3,10 +3,12 @@
 # Copy to config/ironsbot.toml or /config/ironsbot.toml and edit values there.
 # Keep secrets and credentials in environment variables, not in this file.
 # See README.md "Feature 对照表" for every feature key and its meaning.
+# 未知或已删除字段会记录完整路径 warning 后忽略，不会作为兼容字段继续生效；
+# 已知字段的类型、取值、必填项和引用错误仍会阻止启动。
 #
 # 快速阅读顺序：
-# 1. [features.group_aliases] / [features.user_aliases]
-#    先给群号、QQ 号起短名字，后面策略里都用这些短名字。
+# 1. [identities.groups.*] / [identities.users.*]
+#    为同一个群或用户集中声明 QQ 与各官方机器人端点，后面策略只用别名。
 # 2. [features.bundles]
 #    可选：把经常重复的功能清单定义成 standard、lite 等自定义组合。
 # 3. [features.group_policy] / [features.user_policy]
@@ -19,9 +21,13 @@
 # - seer_pet / seer_mintmark / seer_player / seer_rank / seer_autocard：
 #   只开放精灵资料、刻印、米米号、榜单、群星牌等单项赛尔功能。
 # - pet_config：本地精灵配置图查询，独立于 seer 功能包。
+# - pet_flip：抛精灵 @成员甲 @成员乙，独立于 seer 功能包。
+# - push_topics：通用主题推送；all 包含此功能，但不会自动建立订阅。
+#   超管可发送：推送新建 公告 群公告；订阅公告；推送 公告 内容。
+#   群订阅由群主/管理员管理；TD 可切换已有订阅，无需新增环境变量。
 # - image：图片发送；meeting：会议回复。
 # - bili_query / bili_push：B 站动态查询 / 推送。
-# - web_activity_link / web_activity_push：游戏外签到链接查询 / 定时提醒。
+# - web_activity：游戏外签到链接查询 / 定时提醒。
 # - seer_activity_query / seer_activity_push：游戏内活动结束提醒查询 / 推送。
 # - server_status_query：开服状态查询。
 # - ai_chat / ai_intent：AI聊天 / AI意图分析。
@@ -32,14 +38,17 @@
 # - admin_notice：管理通知目标权限。注意：all 不包含 admin_notice，要单独写。
 
 [bot]
+# 超管管理口令是否允许在群聊使用；false仅关闭群聊，超管私聊不受影响。
+# 不改变超管身份、功能授权、黑名单或目标权限。修改后重启生效。
+admin_commands_in_groups = true
+# 未配置专用机器人的群及私聊推送目标是否使用默认机器人；默认关闭。
+# 关闭时未指定目标静默跳过；普通私聊查询仍由收到消息的机器人回复。
+# 显式配置的机器人离线时始终跳过，不会回退到默认机器人。
+use_default_for_unconfigured_targets = false
 # Default: "prod"
 # EN: Runtime environment label.
 # ZH: 运行环境标签。
 environment = "prod"
-# Default: "~fastapi+~httpx"
-# EN: NoneBot driver expression.
-# ZH: NoneBot 驱动器表达式。
-driver = "~fastapi+~httpx"
 # Default: "0.0.0.0"
 # EN: HTTP/WebSocket listen address.
 # ZH: HTTP/WebSocket 监听地址。
@@ -56,48 +65,158 @@ log_level = "INFO"
 # EN: Command prefixes. Empty string enables direct keyword commands.
 # ZH: 命令前缀；空字符串允许直接发送关键词命令。
 command_start = ["/", ""]
+# Default: "full"
+# EN: Explicit business-factory profile. full loads every bundled plugin. core
+#     loads only Seer queries, rank help, help, and about with runtime support.
+#     With core, policies must enable only features provided by that profile.
+# ZH: 内置业务工厂配置；full 加载全部插件。core 只加载赛尔查询、榜单
+#     帮助、帮助、关于和必要运行支撑；使用 core 时，权限策略只能启用该配置
+#     已加载插件提供的功能，否则启动会明确报错。
+plugin_manifest = "full"
 # Default: []
-# EN: NoneBot superuser QQ IDs or user aliases.
-# ZH: NoneBot 超级管理员 QQ 号或用户别名列表。
+# EN: Application superuser QQ IDs or user aliases.
+# ZH: 应用超级管理员 QQ 号或用户别名列表。
 superusers = []
+# 超管权限只用于主动操作；通知必须在 features.user_policy / group_policy
+# 中显式授予 admin_notice，all 和 superuser_bypass 均不会自动订阅通知或推送。
 
-[bot.matcher_priority]
-# EN: NoneBot matcher priority. Smaller numbers run first.
-# ZH: NoneBot 事件匹配优先级，数字越小越先处理；默认每个功能使用唯一优先级，避免同一消息被多个功能重复响应。
-help_hint = 0
-ai_group_at = -10
-bot_mention_block = -5
-server_status = 1
-server_status_admin = 2
-bilibili = 3
-sendpic = 4
+[bot.onebot]
+# Default: true
+# EN: Process connected NapCat / OneBot v11 events.
+# ZH: 是否处理已连接的 NapCat / OneBot v11 事件。
+enabled = true
+# Default: true
+# EN: Allow OneBot replies and proactive messages only when no complete QQ
+#     Official credential pair is present. Official credentials always win.
+# ZH: 仅在没有完整 QQ 官方机器人凭据时允许 OneBot 回复和主动消息；
+#     只要存在完整官方凭据，NapCat 就会被强制静默。
+send_messages = true
+# Default: false
+# EN: Learn official group OpenIDs from normal command replies and silently
+#     correlate member OpenIDs with QQ numbers from source-message references
+#     observed by NapCat. Candidate numeric groups come from identities.groups.
+# ZH: 由普通命令回复自动学习官方群 OpenID，并由 NapCat 读取回复所引用的原消息发送者，
+#     静默关联群 member_openid 与 QQ 号；候选数字群来自 identities.groups。
+identity_verification = false
+# Default: 30.0 seconds. One deadline for OneBot HTTP actions and WS receipts.
+# OneBot HTTP action 与 WebSocket 回执超时；必须大于零且为有限数值。
+api_timeout = 30.0
+# Optional forward WS endpoints; reverse WS remains available at /onebot/v11/ws.
+# 可选的正向 WebSocket 地址（ws/wss）；留空只使用既有反向接入。
+ws_urls = []
+# Numeric OneBot account -> HTTP API root, e.g. { "123456789" = "http://napcat:3000" }.
+# 数字机器人账号 -> HTTP API 根地址；HTTP 上报模式需配置实际发送地址。
+api_roots = {}
+# Optional OneBot nickname addressing; does not grant AI or command permissions.
+# 可选的 OneBot 昵称寻址；不会额外开放 AI 或命令权限。
+nicknames = []
+# HTTP event signature secret is environment-only: ONEBOT_SECRET. Never put it here.
+# HTTP 上报签名密钥仅使用 ONEBOT_SECRET 环境变量，不写入 TOML。
+
+[bot.onebot.notice_priority]
+# EN: OneBot notice order only; equal priorities run concurrently.
+# ZH: 仅控制 OneBot 非命令通知的先后；数字越小越先处理，相同数字并发。
+#     指令、菜单和 AI 的执行顺序由公共命令路由负责，不在这里配置。
+poke_reply = 0
 red_packet_notice = 5
-seer_player = 10
-seer_team = 11
-seer_rank = 12
-seer_rank_help = 13
-seer_autocard = 14
-lucky_skin_window = 15
-seer_type = 20
-seer_equipment = 21
-seer_peak = 22
-seer_data = 23
-team_resource_subscription = 24
-help = 30
-about = 31
-message_commands = 40
-ai_intent = 50
-meeting = 60
-activity = 70
-db_sync = 80
 team_audit = 90
-# EN: Broad fuzzy Seer matchers are intentionally late.
-# ZH: 精灵/刻印属于泛匹配，故意放到后面，避免抢“技能石”等固定图片/文本指令。
-seer_mintmark = 100
-pet_config = 109
-seer_pet = 110
-seer_query = 120
-ai_chat = 200
+
+[bot.onebot.self_commands]
+# EN: Optional own-account group commands; requires NapCat reportSelfMessage.
+# ZH: 允许机器人 QQ 本人发送带前缀的群指令；需要 NapCat 开启 reportSelfMessage。
+#     默认关闭，沿用该 QQ 的现有功能权限，不额外提权或授予通知资格。
+#     官方接管或 OneBot 发送关闭时仍静默。
+enabled = false
+# EN: Keep trailing spaces; menu selections must also include a prefix.
+# ZH: 保留前缀末尾空格；菜单续接也需前缀，例如“演示 1”“演示 0”。
+prefixes = ["演示 ", "示范 "]
+
+[bot.onebot.trusted_official_bots]
+# EN: Official account alias -> numeric QQ ID seen by NapCat.
+# ZH: 官方账号别名 -> NapCat 事件中看到的官方机器人数字 QQ 号。
+# example_bot = 123456789
+
+# EN: Multiple NapCat / OneBot v11 clients may connect to one IronsBot instance.
+# Group ingress and proactive pushes use these routes; private replies stay on the receiving bot.
+# ZH: 多个 NapCat / OneBot v11 客户端可同时连接同一个 IronsBot。
+# 群入站和主动推送按下面的群/用户路由选择机器人；私聊回复仍由收到事件的机器人处理。
+# 未配置群或私聊推送目标仅在 bot.use_default_for_unconfigured_targets=true 时使用 default_bot。
+# 显式路由的机器人未连接时直接跳过，不会回退到 default_bot 或任意在线机器人。
+# 私聊可使用显式用户路由；未配置且默认路由关闭时静默跳过。
+# 开启前请把示例 QQ 和目标别名换成真实配置。
+[bot.onebot.routing]
+enabled = false
+default_bot = "main_bot"
+
+# EN: Bot alias -> OneBot self_id. ZH: 机器人别名 -> OneBot self_id（机器人 QQ）。
+[bot.onebot.routing.bot_aliases]
+main_bot = 111111111
+backup_bot = 222222222
+
+# EN: Keys may be group aliases or numeric group IDs.
+# ZH: 群别名来自 [identities.groups]，也可直接把 key 写成群号。
+[bot.onebot.routing.groups]
+group_a = "main_bot"
+group_b = "backup_bot"
+
+# EN: Keys may be user aliases or numeric QQ user IDs.
+# ZH: 用户别名来自 [identities.users]，也可直接把 key 写成 QQ 号。
+[bot.onebot.routing.users]
+owner = "main_bot"
+user_a = "backup_bot"
+
+[bot.qq_official]
+# EN: Use the QQ Bot sandbox API.
+# ZH: 是否连接 QQ 官方沙箱环境。同一进程中的账号使用相同环境。
+sandbox = false
+# EN: Maximum time for each SDK account to reach READY or RESUMED during startup.
+# ZH: 启动时等待每个 SDK 账号进入 READY 或 RESUMED 的最长秒数。
+startup_timeout_seconds = 15.0
+# EN: The default account serves unassigned proactive targets only when the
+#     shared default-routing switch is enabled. Private replies stay on the receiving bot.
+# ZH: 只有共享默认路由开关开启时，默认账号才用于未指定的群或私聊推送。
+#     私聊主动查询由接收机器人回复；启用多个官方账号时必填。
+default_account = "example_bot"
+
+# EN: Optional logical group alias -> account alias ownership. The selected account
+#     is the only responder and proactive sender when several bots share the group.
+# ZH: 可选的“逻辑群别名 -> 官方账号别名”归属；多个机器人同群时只允许指定账号响应和主动推送。
+[bot.qq_official.group_routes]
+# example_official_group = "example_bot"
+
+# 私聊主动推送指定账号。用户别名须有 QQ 身份及该账号下已核实的 OpenID；
+# 缺少对应地址时不会改用其他机器人。
+[bot.qq_official.private_routes]
+# owner = "example_bot"
+
+# EN: Account aliases use letters, digits, and underscores. Each account gets an
+#     isolated connection, AccessToken, OpenID namespace, policy, and send route.
+#     A TOML AppID plus APP_SECRET_<AppID> activates the account and
+#     makes QQ Official the only outbound platform. No TOML enabled flag exists.
+# ZH: 账号别名只能包含字母、数字和下划线。每个账号独立维护连接、AccessToken、
+#     OpenID 命名空间、权限和发送路由。TOML AppID 与 APP_SECRET_<AppID>
+#     会激活该账号，并使 QQ 官方成为唯一出站平台；TOML 不再使用 enabled。
+[bot.qq_official.accounts.example_bot]
+# EN: Public AppID. The matching Secret comes from APP_SECRET_<AppID>.
+# ZH: 公开的 AppID；对应密钥从 APP_SECRET_<AppID> 环境变量读取。
+app_id = "10001"
+# EN: A required account prevents application startup when it cannot become ready.
+#     Optional accounts remain observable as degraded and may recover later.
+# ZH: 必需账号无法就绪时阻止应用启动；可选账号会进入 degraded 并可在稍后恢复。
+required = false
+# Default: true
+# EN: Allow official proactive sends such as schedules and Bilibili pushes.
+#     Users may disable proactive messages in QQ; platform rate limits apply.
+# ZH: 允许官方机器人发送定时提醒、B站动态等主动消息；用户可在 QQ
+#     客户端关闭主动消息，并且发送仍受平台频率限制。默认开启；仅在该账号
+#     明确不应承担任何主动投递时设为 false。
+proactive_messages = true
+# EN: Enable custom command keyboards only after Tencent grants the account's
+#     invite-only custom-button capability. Text choices always remain available.
+# ZH: 仅在腾讯后台已为该账号开通内邀的自定义按钮能力后启用；文字选择始终保留。
+custom_keyboards = false
+# EN: Grant business features through features.group_policy / user_policy only.
+# ZH: 业务功能只通过 features.group_policy / user_policy 授权，与机器人账号无关。
 
 [bot.logging]
 # Default: false; EN: Enable rotating file logs. ZH: 启用轮转文件日志。
@@ -113,8 +232,6 @@ retention = "30 days"
 # Default: null; EN: Do not compress old daily logs. Set "zip" to save space. ZH: 默认不压缩旧日志；磁盘空间紧张时可改为 "zip"。
 compression = ""
 
-# EN: Upgrading legacy identity state requires the offline platform migration and matching new readers; startup does not migrate.
-# ZH: 旧身份状态升级须停机备份并运行匹配的离线迁移；启动不自动迁移。
 [paths]
 # Default: "logs/ironsbot.log"
 # EN: Main rotating log path.
@@ -139,29 +256,24 @@ runtime_state = "data/state/runtime_state.sqlite"
 # Existing deployments must migrate the old small state databases while the
 # bot is stopped. See README "状态库迁移"; do not move files by hand.
 
+[identities.groups]
+group_a = { qq = 987654321, official = { example_bot = "example-group-openid-a" } }
+group_b = { qq = 876543210 }
+
+[identities.users]
+owner = { qq = 1234567890, official = { example_bot = "example-user-openid-owner" } }
+user_a = { qq = 2345678901 }
+
+# Example automated account. Add the same alias to user_policy with blacklist so
+# its messages never trigger commands or AI handling.
+# blocked_bot = { qq = 3456789012 }
+
 [features]
 # Default: true
-# EN: Let NoneBot superusers bypass feature restrictions.
+# EN: Let application superusers bypass feature restrictions.
 # ZH: 是否允许超级管理员绕过功能策略限制。
 # Example: false
 superuser_bypass = true
-
-[features.group_aliases]
-# Default: empty table
-# EN: Named QQ group IDs used by policies.
-# ZH: 群别名，把易读名称映射到 QQ 群号。
-group_a = 987654321
-group_b = 876543210
-
-[features.user_aliases]
-# Default: empty table
-# EN: Named QQ user IDs used by policies.
-# ZH: 用户别名，把易读名称映射到 QQ 号。
-owner = 1234567890
-user_a = 2345678901
-# Official QQ group-management bot. Blacklisted below so its automated messages
-# never trigger bot commands or AI handling.
-qq_group_manager = 2854196310
 
 [features.bundles]
 # Default: empty table
@@ -170,8 +282,9 @@ qq_group_manager = 2854196310
 # `all` appends custom atomic feature names to the built-in all bundle, which
 # declares those extension feature names for target policies.
 # ZH: 可复用功能组合。值可引用单项功能、内置组合或其他自定义组合；
-# `messaging.commands` / `messaging.schedules` 声明的 feature 也可在这里引用。
+# `messaging.messages` 声明的 feature 也可在这里引用。
 # `all` 可追加自定义原子 feature，并同时声明它们可用于目标策略。
+# 普通组合及目标策略中的未注册功能项只告警并忽略，不授予权限或自动替换为其他功能。
 # 名称不能覆盖已有 feature；admin_notice 和 blacklist 必须在目标策略中显式授予。
 # all = ["my_extension_feature"]
 standard = [
@@ -179,8 +292,7 @@ standard = [
     "lucky_skin_window",
     "player_lineup_private",
     "image",
-    "web_activity_link",
-    "web_activity_push",
+    "web_activity",
     "seerinfo",
     "bili_query",
     "bili_push",
@@ -212,17 +324,19 @@ lite = [
 
 [features.group_policy]
 # Default: empty table
+# 已在 identities.groups 声明的群默认可用“帮助”和“关于”，无需逐群填写 help/about。
+# 未声明的群仍按现有权限规则处理；黑名单始终优先。
 # EN: Group feature allowlist. Built-in bundles include all, query, seer, bili,
 # seer_activity, server_status, text, text_push, and message. Custom bundles are
 # defined above. Seer sub-features:
 # seer_player, seer_team, seer_pet, seer_mintmark, seer_equipment, seer_type,
 # seer_peak, seer_autocard, seer_rank, seer_data.
-# ZH: 群功能策略，控制每个群可用哪些功能。seer 是全部赛尔查询功能组合；
+# ZH: 群功能策略，控制逻辑群在所有已声明平台端点可用的功能。seer 是全部赛尔查询功能组合；
 # 也可只开放 seer_pet、seer_mintmark、seer_player 等子功能；pet_config 需单独开启。
 # 如果某个群不想开放精灵/刻印这类宽泛匹配功能，就不要写 seer，
 # 改写 seer_player、seer_rank、seer_autocard 等精细子功能。
 # 游戏内每周活动使用 seer_activity_query / seer_activity_push；
-# 游戏外活动链接使用 web_activity_link / web_activity_push。
+# 游戏外活动链接使用 web_activity。
 # fire_manual_ad 控制主动推送末尾的火火手册链接。
 # ai_intent_fire_manual 控制“手册”AI 意图识别。
 # ai_intent_team_recommend 控制“想加战队”AI 战队推荐动作。
@@ -237,14 +351,19 @@ lite = [
 
 [features.user_policy]
 # Default: empty table
-# EN: Private/user feature allowlist.
-# ZH: 私聊/用户功能策略，也用于私聊推送目标。
+# EN: Logical private/user feature allowlist across declared platform endpoints.
+# ZH: 逻辑私聊/用户功能策略，应用到该别名已声明的 QQ 号、user_openid 和群内
+# member_openid；私聊推送只使用 QQ 号和 user_openid，不会发送给 member_openid。
 # Example:
 # owner = ["all"]
 # blocked_user = ["blacklist"]
-qq_group_manager = ["blacklist"]
+# blocked_bot = ["blacklist"]
 
 [features.help]
+# EN: Extra recommendation weight decays by half every five days.
+# ZH: 新命令推荐初始权重为普通命令的五倍，额外权重每五天减半。
+new_command_initial_weight = 5.0
+new_command_half_life_days = 5.0
 # Default: []; EN: Plugin names hidden from help. ZH: 帮助菜单隐藏的插件名称。
 ignored_plugins = []
 
@@ -269,18 +388,21 @@ hint_max_per_window = 3
 # ZH: 可选的用户专属戳一戳回复。key 可写用户别名或 QQ 号，优先于群回复；中文别名需要加引号。未命中时才按当前权限随机提示一个可用短指令。
 # poke_user_replies = { "example_user" = "这是给该用户的专属回复。" }
 
-[ai]
-# Default: "https://api.deepseek.com"
-# EN: OpenAI-compatible AI API base URL.
-# ZH: OpenAI 兼容 AI 接口地址。
-# Example: "https://api.openai.com/v1"
-base_url = "https://api.deepseek.com"
+[promotions.fire_manual]
+# EN: A reusable text promotion. It is appended to proactive text pushes only
+# when the target has this feature enabled; AI actions may reference this ID.
+# ZH: 可复用的文本推广项。仅当目标启用了对应 feature 时附加到主动文本推送；
+# AI 意图动作也可引用此 ID。
+enabled = true
+feature = "fire_manual_ad"
+url = "https://seerinfo.yuyuqaq.cn/firedict"
+text = "火火手册链接：{url}"
+append_to_push = true
 
-# Default: "deepseek-v4-pro"
-# EN: AI chat model name.
-# ZH: AI 聊天模型名称。
-# Example: "deepseek-chat"
-model = "deepseek-v4-pro"
+[ai]
+# EN: Providers are tried in this order. Every declared provider must appear once.
+# ZH: 按此顺序尝试 AI 提供商；每个已声明提供商必须且只能出现一次。
+provider_order = ["deepseek"]
 
 # Default: built-in IronsBot prompt.
 # EN: System prompt used for AI chat.
@@ -336,18 +458,6 @@ max_tokens = 800
 # Example: 0.5
 temperature = 0.7
 
-# Default: false
-# EN: Enable provider-specific thinking mode.
-# ZH: 是否启用供应商特定的思考模式。
-# Example: true
-thinking = false
-
-# Default: false
-# EN: Send a processing notice before AI replies.
-# ZH: AI 回复前是否发送“处理中”提示。
-# Example: true
-waiting_notice = false
-
 # Default: 1500
 # EN: Maximum AI reply characters.
 # ZH: AI 回复最大字符数。
@@ -367,9 +477,29 @@ admin_notice_cooldown_seconds = 600.0
 # Example: false
 intent_actions_enabled = true
 
+[ai.providers.deepseek]
+# EN: OpenAI-compatible endpoint and ordered model fallback list. Store the
+# secret only in AI_KEY_DEEPSEEK, never in TOML.
+# ZH: OpenAI 兼容接口与模型备用顺序。密钥只能写入 AI_KEY_DEEPSEEK，禁止写入 TOML。
+base_url = "https://api.deepseek.com"
+models = ["deepseek-v4-pro"]
+thinking = false
+
+# Add independent backup providers with their own environment keys:
+# [ai.providers.fumin]
+# base_url = "https://example.com/v1"
+# models = ["primary-model", "backup-model"]
+# thinking = false
+# Then set provider_order = ["deepseek", "fumin"] and AI_KEY_FUMIN.
+
 # EN: Intent actions are configured by ID under [ai.intent_actions.<id>].
 # Omitted fields inherit built-in defaults for known actions.
 # ZH: AI 意图动作按 [ai.intent_actions.<id>] 配置；已知动作未写字段会继承内置默认值。
+# EN: Delivery content and deployment targets never have built-in defaults. An
+# enabled team recommendation must explicitly declare messages; a promotion
+# action must reference an ID declared in [promotions].
+# ZH: 投递文案和部署目标没有内置默认值；启用战队推荐时必须显式填写 messages；
+# 推广动作必须引用 [promotions] 中声明的 ID。
 
 [ai.intent_actions.team_recommend]
 # Default: true; EN: Enable team recommendation intent. ZH: 是否启用战队推荐意图。
@@ -377,15 +507,25 @@ enabled = true
 # EN: The team recommendation sends every messages item as a separate QQ message
 # in order. Any number of items is supported.
 # ZH: 战队推荐会按顺序把 messages 中的每一项作为独立 QQ 消息发送，支持任意条数。
-# Example:
-# messages = [
-#   "点击链接加入战队审核群：https://example.com/team-review",
-#   "战队审核群号：123456789",
-# ]
+messages = [
+  "点击链接加入战队审核群：https://example.com/team-review",
+  "战队审核群号：123456789",
+]
 
 [ai.intent_actions.fire_manual]
-# Default: true; EN: Enable Fire manual intent. ZH: 是否启用火火手册意图。
+# This is a normal promotion action. Its wording and destination live in
+# [promotions.fire_manual], not in Python code.
+# ZH: 这是普通推广动作；文案和链接都在 [promotions.fire_manual] 配置，不写死在代码中。
 enabled = true
+feature = "ai_intent_fire_manual"
+keywords = ["手册"]
+action = "promotion"
+promotion = "fire_manual"
+intent = """
+判断消息是否明确索要火火手册的入口、链接、地址或下载方式。
+只有用户确实在索要链接时回答 yes；仅讨论手册内容、分享或发布手册链接、
+引用手册、反馈手册问题时回答 no。
+"""
 
 [activity]
 # Default: true
@@ -428,7 +568,7 @@ notice_timeout_seconds = 8.0
 # B 站配置分三层：
 # 1. [bilibili.accounts.<别名>] 定义稳定账号别名和 UID，不代表一定监控或推送。
 # 2. [bilibili.push].accounts 是默认推送别名，所有开启 bili_push 的群/用户都会收到。
-# 3. [bilibili.push.groups.<群别名>].accounts 是该群额外追加的账号别名。
+# 3. [bilibili.push].groups/users 用 OneBot 别名或账号级 QQ 官方 OpenID 别名指定目标。
 # 推送形式默认由 [bilibili.push].mode 决定，单个账号可用 modes 改成 full/link。
 # QQ 展示使用 B 站接口返回的公开昵称，不在 TOML 中配置 nickname。
 # 模式命令支持账号别名、公开昵称或 UID。
@@ -438,15 +578,15 @@ notice_timeout_seconds = 8.0
 # Example: 600.0
 login_notice_cooldown_seconds = 300.0
 
-[bilibili.accounts.seer]
-# Default: 1310714247
-# EN: Bilibili UID referenced by the stable alias `seer`.
-# ZH: 稳定别名 `seer` 对应的 B 站 UID。
-uid = 1310714247
+[bilibili.accounts.example_account]
+# EN: Explicitly declare every account to monitor. Empty accounts means Bilibili
+# monitoring and pushes are disabled.
+# ZH: 每个要监控的账号都必须显式声明；不填写账号时 B 站监控和推送不会启用。
+uid = 912345678
 
 # Add more accounts with unique aliases:
-# [bilibili.accounts.fire]
-# uid = 527589079
+# [bilibili.accounts.another_account]
+# uid = 234567891
 
 [bilibili.storage]
 # Default: "data/bilibili_monitor"
@@ -474,18 +614,32 @@ default_minutes = 30
 # Example: [{ start = "07:00", end = "23:00", minutes = 5 }]
 windows = [{ start = "07:00", end = "23:00", minutes = 5 }]
 
+# Default: 5
+# EN: Second of each minute used for regular polling.
+# ZH: 常规轮询在每分钟的第几秒执行。
+# Example: 5
+check_second = 5
+
+# EN: Check every half-hour from 10:00 through 20:00 at seconds 2, 5, 10 and 30.
+#     The end boundary is exclusive; set [] to disable release-time checks.
+# ZH: 10:00 至 20:00（含）每半小时在第 2、5、10、30 秒检查；20:30 不检查，设为 [] 可关闭。
+boost_windows = [{ start = "10:00:00", end = "20:30:00", interval_minutes = 30, offset_seconds = [2, 5, 10, 30] }]
+
 [bilibili.push]
+# EN: Combine eligible static images before the first send attempt.
+# ZH: 自动推送与历史查询共用合图；发送前合图失败回退原图，发送失败不补发。
+combine_images = true
 # Default: "full"
 # EN: Default push mode for accounts without an explicit mode.
 # ZH: 未单独指定模式的账号默认推送方式，可选 full 或 link。
 # Example: "full"
 mode = "full"
 
-# Default: ["seer"]
+# Default: []
 # EN: Account aliases pushed to every target that enables bili_push.
 # ZH: 所有开启 bili_push 的群/私聊默认推送的账号别名。
-# Example: ["seer"]
-accounts = ["seer"]
+# Example: ["example_account"]
+accounts = ["example_account"]
 
 # EN: Optional per-account push mode overrides. Runtime admin overrides take priority.
 # ZH: 可选的全局按账号别名推送模式覆盖；未填写时继承上面的 mode，当前会话的运行时设置优先级更高。
@@ -512,14 +666,19 @@ summary_max_chars = 250
 summary_use_ai = true
 
 # Default: {}
-# EN: Group push targets keyed by feature group alias or group ID.
-# ZH: 群推送目标，键可以是群别名或群号。
+# EN: Group targets keyed by a OneBot group alias/ID or an account-scoped QQ
+#     Official group alias. Official raw OpenIDs are intentionally not accepted
+#     here because they do not identify the bot account that owns the OpenID.
+# ZH: 群推送目标可用 OneBot 群别名/群号，或某个 QQ 官方账号下的群 OpenID
+#     别名。这里不接受裸官方 OpenID，因为它不能说明归属哪个机器人账号。
 # Example: { main = { accounts = ["fire"], modes = { fire = "full" } } }
 groups = {}
 
 # Default: {}
-# EN: Private push targets keyed by user alias or user ID.
-# ZH: 私聊推送目标，键可以是用户别名或 QQ 号。
+# EN: Private targets keyed by a OneBot user alias/ID or an account-scoped QQ
+#     Official user alias. Official raw OpenIDs are intentionally not accepted.
+# ZH: 私聊推送目标可用 OneBot 用户别名/QQ号，或某个 QQ 官方账号下的用户
+#     OpenID 别名；不接受无法确定账号归属的裸官方 OpenID。
 # Example: { owner = { accounts = ["fire"], mode = "link" } }
 users = {}
 
@@ -530,6 +689,40 @@ users = {}
 # Example: ["恭喜", "中奖", "抽奖结果"]
 suppress_push_patterns = ["恭喜", "恭喜.*获得", "记得及时查看私信通知", "中奖", "抽奖结果"]
 
+[bilibili.category_subscriptions]
+# Default: true
+# EN: Optional per-account content categories. A configured account appears as a
+# nested item in "推送管理" so each conversation can mute individual categories.
+# ZH: 可选的按账号内容分类。配置后的账号会在“推送管理”中显示二级菜单，
+# 每个群/私聊可单独退订某个分类。未配置分类的账号仍沿用普通 B 站推送。
+enabled = true
+
+# Each key must be an existing [bilibili.accounts] alias. Categories use regular
+# expressions against the complete dynamic text. Configured category accounts do
+# not use the global lottery suppression list; classify unwanted content here.
+# 每个键必须是已定义的 B 站账号别名。分类正则匹配完整动态文本；配置分类后，
+# 该账号不再套用全局抽奖屏蔽规则，请在此定义需要静音的内容。
+#
+[bilibili.category_subscriptions.accounts.example_account]
+label = "示例账号"
+default_muted_categories = ["lottery", "winning"]
+
+[bilibili.category_subscriptions.accounts.example_account.categories.lottery]
+label = "转发抽奖"
+patterns = ["转发抽奖"]
+
+[bilibili.category_subscriptions.accounts.example_account.categories.winning]
+label = "中奖"
+patterns = ["中奖", "获奖", "私信通知", "抽奖结果", "抽奖名单"]
+
+[bilibili.category_subscriptions.accounts.example_account.categories.collaboration]
+label = "联动"
+patterns = ["联动", "联名"]
+
+[bilibili.category_subscriptions.accounts.example_account.categories.creation]
+label = "创作"
+patterns = ["创作", "二创", "同人", "征稿", "投稿", "作品征集"]
+
 [messaging]
 # Default: []
 # EN: Fixed command replies. Each action is available in both private and group
@@ -537,34 +730,108 @@ suppress_push_patterns = ["恭喜", "恭喜.*获得", "记得及时查看私信�
 # ZH: 固定文本回复动作默认同时适用于私聊和群聊；实际在哪些位置回复由 feature 的用户/群策略决定。
 # `at_user_ids` accepts user aliases or QQ IDs, only applies to group replies,
 # and is ignored in private chats.
-# Example action fields: id, enabled, feature, message, commands, at_user_ids.
+# `messages` is an ordered non-empty list. Every entry is sent as a separate
+# message on both OneBot and QQ Official.
+# `messages` 是有序非空列表；每项在 OneBot 和 QQ 官方机器人上分别发送一条消息。
+# Example action fields: id, enabled, feature, messages, commands, at_user_ids.
 # `id` uniquely identifies the action. `feature` declares its permission key;
 # that key may then be referenced by features.bundles/group_policy/user_policy.
 # `id` 唯一标识这条动作；`feature` 同时声明它的权限名，随后可在
 # features.bundles/group_policy/user_policy 中引用，不需要修改 Python 代码。
-# Add each action with `[[messaging.commands]]`; omit this table when no action is needed.
+# 配置统一使用 [[messaging.messages]]；commands、keywords、time 至少配置一种。
+# 同时配置多种触发时共用 messages 和 feature。所有消息 id 必须唯一。
+# feature 默认是 text；建议为业务消息显式填写权限名。
+# 旧 messaging.commands / keyword_replies / schedules 只告警并忽略，不自动转换。
+# 文本变量仅在配置加载时展开，不读取环境变量、不执行表达式。
+# 未知变量、循环引用、展开后空消息会报配置错误。
 #
-# [[messaging.commands]]
+# [messaging.variables]
+# seerinfo_domain = "https://seerinfo.yuyuqaq.cn"
+# activity_text = "这里填写活动与签到正文"
+#
+# [[messaging.messages]]
+# id = "web_activity"
+# name = "网页活动提醒"
+# commands = ["活动", "签到"]
+# time = "23:00:00"
+# subscription_id = "web_activity_push" # 保留原 TD 和推送时间记录，不是权限名
+# feature = "web_activity"
+# messages = ["${activity_text}"]
+# target_groups = ["example"] # 可选；指定后只向这些群定时投递
+#
+# 仅 commands：指令回复；仅 keywords：关键词回复；仅 time：定时提醒。
+# match_mode 仅用于 keywords；time 缺失时不能配置定时专用字段。
+#
+# [[messaging.messages]]
 # id = "seerinfo_page"
 # commands = ["xm", "xrym", "雷小伊", "重聚"]
-# message = "https://seerinfo.yuyuqaq.cn/"
-# feature = "seerinfo_link"
+# messages = ["${seerinfo_domain}/"]
+# feature = "seerinfo"
+
+# 四模式胜率网页关键词回复：显式包含匹配，沿用 seerinfo 权限；按需复制启用。
+# [[messaging.messages]]
+# id = "peak_standard_win_rate_page"
+# keywords = ["竞技胜率榜", "竞技精灵胜率榜"]
+# match_mode = "contains"
+# messages = ["${seerinfo_domain}/peak/pvprank/sports/monster"]
+# feature = "seerinfo"
+#
+# [[messaging.messages]]
+# id = "peak_wild_win_rate_page"
+# keywords = ["狂野胜率榜", "狂野精灵胜率榜"]
+# match_mode = "contains"
+# messages = ["${seerinfo_domain}/peak/pvprank/wild/monster"]
+# feature = "seerinfo"
+#
+# [[messaging.messages]]
+# id = "peak_expert_win_rate_page"
+# keywords = ["专家胜率榜", "专家精灵胜率榜"]
+# match_mode = "contains"
+# messages = ["${seerinfo_domain}/peak/pvprank/expert/monster"]
+# feature = "seerinfo"
+#
+# [[messaging.messages]]
+# id = "peak_master_win_rate_page"
+# keywords = ["大师胜率榜", "大师精灵胜率榜"]
+# match_mode = "contains"
+# messages = ["${seerinfo_domain}/peak/pvprank/master/monster"]
+# feature = "seerinfo"
 
 # Default: []
-# EN: Keyword replies use literal contains matching. They only reply when the
-# message contains a configured keyword; exact command actions above still win.
-# ZH: 关键词回复使用普通“包含”匹配；消息中出现关键词即可回复，且完整口令优先。
+# EN: Keyword replies default to exact normalized matching. Set match_mode to
+# "contains" explicitly to match keywords inside a message; commands still win.
+# ZH: 默认 match_mode = "exact" 匹配完整消息；显式设为 "contains" 才使用包含匹配。
+# 完整口令优先，所有匹配沿用空格和大小写规范化。
 # Like command actions, the feature key must be enabled for the current group
 # or private user. Keywords are not regular commands and are shown as automatic
 # replies in help.
 # 与口令动作相同，feature 必须在当前群或私聊权限中启用；关键词不是普通指令，
 # 帮助中会显示为自动回复。
 #
-# [[messaging.keyword_replies]]
+# [[messaging.messages]]
 # id = "chuchu_reply"
 # keywords = ["出出"]
-# message = "出出是蛆"
+# match_mode = "exact"
+# messages = ["第一条回复", "第二条回复"]
 # feature = "chuchu_reply"
+
+# Default: []
+# EN: Reply when one configured user explicitly mentions the bot in a group.
+# `users` contains aliases from `[identities.users]`; the same logical user is
+# recognized through OneBot and every configured QQ Official endpoint. Commands
+# and active menus win first, while this reply wins over AI chat. Blacklists
+# still apply. Every `messages` entry is sent in order.
+# ZH: 指定用户在群聊中明确 @机器人时回复。`users` 只能填写
+# `[identities.users]` 中的用户别名；同一真实用户通过 OneBot 或任意已配置的
+# QQ 官方机器人端点触发时共用此规则。有效命令和会话菜单优先，本回复优先于
+# AI 聊天，并继续遵守黑名单。`messages` 中的内容按顺序逐条发送。
+#
+# [[messaging.mention_replies]]
+# id = "example_user_mention"
+# name = "示例用户提及回复"
+# enabled = true
+# users = ["example_user"]
+# messages = ["示例回复"]
 
 # Default: []
 # EN: Scheduled text pushes. Each task delivers to users and groups where its
@@ -574,13 +841,39 @@ suppress_push_patterns = ["恭喜", "恭喜.*获得", "记得及时查看私信�
 # Like command actions, a schedule's feature is registered from TOML and may
 # be referenced by bundles and target policies.
 # 与命令动作相同，定时动作的 feature 会从 TOML 注册，可被组合和目标策略引用。
-# `id` is required, must stay stable, and must be globally unique. Renaming it
-# resets TD and push-time preferences for that schedule.
-# `id` 必填，必须保持稳定且全局唯一；修改 `id` 会重置该推送的 TD 和时间覆盖记录。
+# `subscription_id` optionally pins the persistent subscription key independently of id.
+# `id` 必填且全局唯一；subscription_id 默认使用 id。迁移时保留原订阅标识以延续 TD 和时间覆盖。
 # `name` is shown in TD/unsubscribe menus; if omitted, the first message line is used.
-# Example task fields: id, name, enabled, feature, message, time,
-# day_of_week, at_user_ids.
-# Add each task with `[[messaging.schedules]]`; omit this table when no task is needed.
+# Example task fields: id, name, enabled, feature, messages, time,
+# day_of_week, at_user_ids, target_groups.
+# `target_groups` makes a task group-only and limits delivery even when other
+# groups inherit the feature through `all`; empty preserves normal recipients.
+# `renderer` selects an optional private message renderer. Missing renderers
+# skip delivery rather than sending unresolved template placeholders.
+# `renderer_parameters` is passed to that renderer. `unresolved_mentions =
+# "text"` permits text-only delivery if an official group member cannot be
+# resolved; otherwise the existing skip behavior applies.
+# Add each task with `[[messaging.messages]]`; omit this table when no task is needed.
+
+[messaging.proactive_delivery]
+# Generic proactive fan-out policy shared by every push producer.
+# 主动推送共用的并发与重试策略，不包含任何 QQ 号或平台错误码。
+# Default: 3; total delivery attempts for explicitly retryable failures.
+max_attempts = 3
+# Default: -1; unlimited targets. A positive number bounds concurrency.
+# 默认 -1 表示所有目标同时发送；正整数限制并发目标数。
+max_parallel_targets = -1
+# Default: 2; divisor for retry concurrency. Bilibili retries only unfinished
+# targets after 2/5/10 seconds; each retry batch is ceil(failed targets/divisor),
+# capped by max_parallel_targets. Other producers retain their retry policy.
+# B站按上一轮失败目标数二分批补发；成功内容不重发，其他推送沿用原策略。
+retry_batch_divisor = 2
+# Default: 2.0; pause before each retry round.
+retry_delay_seconds = 2.0
+# Default: 60.0; pause proactive sends from one OneBot account after a clear
+# transport failure. Other accounts and direct replies remain available.
+# OneBot 传输确认离线后，该账号的后台推送暂缓秒数；其他账号和用户回复不受影响。
+transport_failure_cooldown_seconds = 60.0
 
 [messaging.push_unsubscribe]
 # Default: ["td", "退订"]
@@ -592,6 +885,7 @@ suppress_push_patterns = ["恭喜", "恭喜.*获得", "记得及时查看私信�
 # per-account Bilibili dynamic pushes and seer_activity_push.
 # 内置推送项包括机器人启动、启动镜像检查、启动数据同步、AI 聊天异常、
 # B站登录、无头赛尔号、精灵渲染崩溃、红包提醒、其它管理通知、
+# 无头维护封包通知也使用 headless_seer_notice，可在 TD 中退订；只发管理通知目标。
 # 按账号拆分的 B站动态和活动结束提醒。
 commands = ["td", "退订"]
 # Default: ["订阅", "恢复订阅", "推送管理"]
@@ -713,43 +1007,30 @@ cnb_repo = ""
 # Example: "data/sendpic"
 local_root = "sendpic"
 
-# Default: []
-# EN: Dynamic sendpic configs. Fields: id, backend, command, aliases, image_dir,
-# image_filename_template, message_template.
-# ZH: 可配置发图命令。字段同上。
-configs = []
-
-# Default: []
-# EN: Enabled dynamic sendpic config IDs.
-# ZH: 启用的可配置发图 ID。
-# Example: ["meme"]
-enabled_ids = []
-
-# EN: Multiple NapCat / OneBot v11 clients may connect to one IronsBot instance.
-# Incoming command replies use the receiving bot; proactive pushes use these routes.
-# ZH: 多个 NapCat / OneBot v11 客户端可同时连接同一个 IronsBot。
-# 普通查询由收到事件的机器人回复；主动推送按下面的群/用户路由选择机器人。
-# enabled=false 时保持单机器人行为。开启前请把示例 QQ 和目标别名换成真实配置。
-[messaging.bot_routing]
-enabled = false
-default_bot = "main_bot"
-
-# EN: Bot alias -> OneBot self_id. ZH: 机器人别名 -> OneBot self_id（机器人 QQ）。
-[messaging.bot_routing.bot_aliases]
-main_bot = 111111111
-backup_bot = 222222222
-
-# EN: Keys may be group aliases or numeric group IDs.
-# ZH: 群别名来自 [features.group_aliases]，也可直接把 key 写成群号。
-[messaging.bot_routing.groups]
-group_a = "main_bot"
-group_b = "backup_bot"
-
-# EN: Keys may be user aliases or numeric QQ user IDs.
-# ZH: 用户别名来自 [features.user_aliases]，也可直接把 key 写成 QQ 号。
-[messaging.bot_routing.users]
-owner = "main_bot"
-user_a = "backup_bot"
+# EN: The packaged commands are enabled by default: 学习力, 巅峰姬, 必先,
+# 技能石, 周年庆伪随机表. Every custom command uses one schema:
+# mode="single" requires image_file; mode="indexed" requires image_dir and
+# image_filename_template. Local paths are relative to local_root.
+# ZH: 默认启用内置口令：学习力、巅峰姬、必先、技能石、周年庆伪随机表。
+# 自定义图片命令共用一套配置：mode="single" 需要
+# image_file；mode="indexed" 需要 image_dir 和 image_filename_template。
+# 本地图片路径相对于 local_root。
+#
+# [[messaging.sendpic.configs]]
+# id = "example-image"
+# enabled = true
+# backend = "local"
+# command = "示例图片"
+# aliases = ["图片示例"]
+# mode = "single"
+# image_file = "example.png"
+# message_template = "{image}"
+#
+# EN: Override a packaged command by repeating its id. For example, disable one:
+# ZH: 使用相同 id 可覆盖内置口令，例如关闭“技能石”：
+# [[messaging.sendpic.configs]]
+# id = "skill-stone"
+# enabled = false
 
 [messaging.command_cooldown]
 # Default: false
@@ -766,15 +1047,17 @@ windows = [
 ]
 cooldown_message = "操作过于频繁，请 {remaining_seconds} 秒后再试。"
 in_progress_message = "该命令正在处理中，请等待当前操作完成。"
-# EN: Same semantic target responses are suppressed for this period even when
-# command cooldown windows are disabled.
-# ZH: 同一语义动作和真实目标在此期间重复发送会被抑制；不受 enabled 开关影响。
-duplicate_window_seconds = 60.0
 duplicate_message = "该指令重复发送；后续重复不再提醒。"
-# EN: Non-AI direct mentions use a per-user initial-response budget.
-# ZH: 未启用 AI 的群内直接 @ 机器人按用户使用首次提示额度。
-mention_initial_window_seconds = 600.0
-mention_initial_max_responses = 3
+
+[messaging.command_cooldown.duplicate_window_seconds]
+# EN: Post-success duplicate windows in seconds, scoped to actor, bot, conversation,
+# action and real target. Zero disables completed-request suppression only.
+# ZH: 成功完成后，同一操作者、机器人、会话、动作及真实目标的重复限制秒数。
+# ZH: 0 表示不限制完成后重复；执行中防重复仍生效，不受上方 enabled 影响。
+# ZH: 菜单等待独立使用 120 秒；本配置不改变滑动窗口额度或网络请求超时。
+taomee = 120.0 # 淘米协议查询：玩家、联网榜单、阵容、橱窗。
+local = 0.0 # 本地：TD、帮助、绑定设置、本地资料、固定回复。
+other_network = 120.0 # 其他联网：B站在线查询、AI、更新检查。
 
 [messaging.command_cooldown.commands]
 # EN: Optional per-command window overrides. An empty list disables limits for that command.
@@ -825,11 +1108,22 @@ detail_timeout_seconds = 90.0
 # Default: all player sections; EN: Enabled player sections.
 # ZH: 玩家展示区块；可填 basic/collection/rank/autocard/local_rank/peak 等，all 表示全部。
 sections = ["all"]
+# 苏摩（somua）位于玩家详情的群星牌之后，仅显示积分及全服前1000名定位。
+# 显式 sections 列表需包含 "somua" 才显示该菜单；不增加默认后台预热。
 
 [seer.player.binding]
 # Default: 3; EN: Beijing calendar days before a default player ID can be changed or unbound again.
-# ZH: 更改或解绑默认米米号共用的北京时间自然日冷却；首次绑定不受此限制。
+# ZH: 换成另一个默认米米号的北京时间自然日冷却，从首次绑定或成功换绑起算。
+# ZH: 解绑随时允许；绑回最后绑定的账号不受限制，也不重置冷却。
 change_cooldown_days = 3
+# ZH: 未绑定用户能否按数字米米号查询。
+allow_unbound_numeric_queries = true
+# ZH: 未绑定用户能否按可见别名查询。
+allow_unbound_alias_queries = true
+# ZH: 未绑定用户能否 @成员 代查。
+allow_unbound_member_queries = false
+# ZH: 其他人能否快捷查询超级管理员绑定账号；关闭后只能输入完整数字米米号。
+allow_others_superuser_bound_shortcuts = false
 
 [seer.player.query_limits]
 # EN: Persistent daily budgets for live player-related queries, reset by Beijing date.
@@ -838,9 +1132,9 @@ enabled = true
 # EN: Total daily live queries for a user's current default player ID. Complete cache hits remain available after exhaustion.
 # ZH: 查询当前默认米米号实时数据的每日总次数；额度耗尽后仍可读取已有完整缓存。
 bound_default_daily_limit = 10
-# EN: Daily live queries for one other player ID and one query type.
-# ZH: 实时查询同一个其他米米号的同一种数据，每日最多次数。
-other_target_action_daily_limit = 1
+# EN: Daily live queries for one non-default player ID and one query type.
+# ZH: 实时查询同一个非默认米米号的同一种数据，每日最多次数。
+bound_other_daily_limit = 1
 # EN: Total daily live player-related queries before a default player ID is bound.
 # ZH: 尚未绑定默认米米号时，玩家相关实时查询的每日总次数。
 unbound_daily_limit = 1
@@ -901,8 +1195,13 @@ time = "00:02"
 timezone = "Asia/Shanghai"
 # Default: 15.0; EN: Headless packet timeout seconds. ZH: 无头橱窗封包超时秒数。
 timeout_seconds = 15.0
+# Default: false; optionally check OneBot get_msg after a daily private push.
+# History lookup uses the sending QQ account, waits at most 5 seconds, and never
+# resends on a missing or failed lookup. QQ Official has no equivalent lookup.
+# 可选：橱窗私聊推送后由实际发送的 OneBot 账号查询消息历史；核验失败不重发。
+verify_onebot_history = false
 # Add one table per QQ user allowed to query and receive a configured account's
-# window. `user` accepts a [features.user_aliases] alias or QQ ID. `account`
+# window. `user` accepts an [identities.users] alias or QQ ID. `account`
 # refers to a `seer.player_accounts` name, alias, or player ID; the user must
 # bind that same player ID. `watched_skin_ids` accepts either the skin table ID
 # or its 140xxxx resource ID and seeds the user's watch list only once. Users
@@ -914,7 +1213,8 @@ timeout_seconds = 15.0
 # 对应米米号。手动查询当天无缓存时会先请该用户确认登录。watched_skin_ids 可填写
 # 皮肤表 ID 或 140xxxx 资源 ID，仅在首次使用时初始化关注列表；之后可通过 QQ 指令
 # 修改。关注只标记 ★，不会过滤每日四个皮肤。用户策略还需启用
-# lucky_skin_window；群聊还需要在该群策略中启用。
+# lucky_skin_window；群聊还需要在该群策略中启用。超级管理员可以代查本列表中的账号，
+# 但不能登录只存在于 seer.player_accounts、未列入本列表的账号。
 #
 # [[seer.lucky_skin_window.accounts]]
 # user = "owner"
@@ -935,8 +1235,8 @@ timeout_seconds = 15.0
 [seer.team]
 # Default: 20.0; EN: Team query timeout seconds. ZH: 战队查询超时秒数。
 timeout_seconds = 20.0
-# Default: ["basic", "resource"]; EN: Enabled team sections. ZH: 战队展示区块。
-sections = ["basic", "resource"]
+# Default: ["basic", "resource", "text"]; EN: Enabled team sections. ZH: 战队展示区块。
+sections = ["basic", "resource", "text"]
 
 [seer.mintmark]
 # Default: true
@@ -957,6 +1257,13 @@ limit = 10000
 # EN: Score-unknown linear online scan limit.
 # ZH: 未知分数时允许从前往后线性扫描的在线查询范围。
 online_limit = 2000
+# lookup_limits 默认 {}：按规范榜名覆盖玩家排名查询范围，值为非负整数。
+# 未覆盖：已有正分数时用 limit（默认 10000），否则用 online_limit（默认 2000）。
+# 合法键：图鉴积分、成就点数、精灵图鉴、皮肤图鉴、套装图鉴、部件图鉴、座驾图鉴、刻印图鉴、群星牌、竞技段位、狂野段位、专家段位、大师段位。
+# 0 是范围为零而非无限；缓存锚点/结果核验仍有独立路径，不保证零网络。
+# 仅影响玩家排名查询，不设置全服榜展示行数、后台预热范围或群权限。
+# 示例（需要覆盖时取消下一行注释；默认保持空映射）：
+# lookup_limits = { "群星牌" = 10000 }
 # Default: 100; EN: Rank page size. ZH: 榜单分页大小。
 page_size = 100
 # Default: true; EN: Enable rank page cache. ZH: 启用榜单分页缓存。
@@ -965,7 +1272,8 @@ page_cache = true
 page_cache_ttl_seconds = 3600
 # Default: true; EN: Allow stale rank cache. ZH: 允许使用过期缓存。
 allow_stale_cache = true
-# Default: 32; EN: Max point probes for score-based binary rank lookup.
+# Default: 32; EN: Max new point probes per binary boundary (up to three boundaries).
+# ZH: 每个二分边界的探针上限，最多三个边界；同分段翻页另计。
 score_search_probe_limit = 32
 # Default: 5; EN: Max tied-score pages scanned after binary lookup.
 score_search_tie_page_limit = 5
@@ -987,11 +1295,13 @@ max_display_limit = 100
 display_limits = {}
 
 [seer.rank.exclusions]
-# Taomee 内部号会从所有官方榜单和机器人本地样本中隐藏。
+# 巅峰、群星牌和神兽榜隐藏配置账号，但保留官方原始名次（编号可有空缺）。
+# 收集类仅过滤原始前 1000 名中的配置账号，之后名次扣除前缀已隐藏人数。
+# 原始第 1001 名起不再排除；Taomee 内部号仍不计入机器人本地样本。
 # 这里填入已确认的米米号；列表会自动去重。
 # Default: built-in confirmed Taomee internal accounts.
-# EN: Accounts hidden from every official rank and the local sample.
-# ZH: 已确认的淘米内部号；所有官方榜单与本地样本都会过滤。
+# EN: Official ranks follow the rules above; local samples always exclude these accounts.
+# ZH: 已确认的淘米内部号；官方榜单按上述规则过滤，本地样本始终过滤。
 taomee_internal_user_ids = [
     389438787, 963527044, 961510772, 914692158, 962236717,
     960755946, 930395179, 964791989, 960957048, 962883553,
@@ -1022,9 +1332,14 @@ taomee_internal_user_ids = [
 "竞技" = []
 "狂野" = []
 "专家" = []
+"大师" = []
 
 # 玩家详情里的收集/巅峰多榜查询采用逐页轮转：某个榜响应慢时，其他榜可继续查询。
 [seer.rank.player_lookup]
+# EN: Recent player positions receive one fast live anchor confirmation.
+# ZH: 十分钟内的玩家名次优先联网确认；锚点五秒超时或断线即返回原缓存。
+recent_cache_max_age_seconds = 600
+recent_cache_anchor_timeout_seconds = 5.0
 # Default: 8; EN: Timeout for one official leaderboard page request.
 # ZH: 单次官方榜单页请求最多等待秒数。
 page_timeout_seconds = 8
@@ -1078,13 +1393,13 @@ stale_age_max_multiplier = 5.0
 # ZH: 每页榜单请求人数。
 page_size = 100
 # Default: 10
-# EN: Maximum rank pages refreshed per scheduled/manual run.
-# ZH: 每轮最多刷新多少页，也就是最多多少次榜单请求。
-pages_per_run = 3
+# EN: Total rank pages refreshed by the whole worker pool in one run.
+# ZH: 每轮由整个无头池合计最多刷新多少页，不会随账号数倍增。
+pages_per_run = 20
 # Default: 0
 # EN: If > 0, each run refreshes a random number of pages between this value and pages_per_run.
-# ZH: 如果大于 0，每轮随机刷新 pages_per_run_min 到 pages_per_run 页，避免每轮固定请求数。
-pages_per_run_min = 1
+# ZH: 如果大于 0，每轮随机刷新 pages_per_run_min 到 pages_per_run 页，避免每轮固定请求数；总页数仍由整个无头池分摊。
+pages_per_run_min = 10
 # Default: 0
 # EN: Interval-based refresh in minutes. 0 disables interval scheduling.
 # ZH: 按间隔刷榜，0 表示关闭；例如 10 表示每 10 分钟一轮。
@@ -1099,13 +1414,13 @@ interval_offset_minutes = 4
 # ZH: 每轮调度额外随机延后秒数，避免总在整点/固定秒触发。
 schedule_jitter_seconds = 240
 # Default: 0.0
-# EN: Seconds to wait between page requests in one refresh run.
-# ZH: 同一轮刷榜中，每个榜单页请求之间的固定等待秒数。
-request_interval_seconds = 3.0
+# EN: Minimum seconds between scheduled rank-page slots. Scheduled runs also spread the selected batch across their interval.
+# ZH: 定时刷榜页槽位的最小间隔秒数；定时任务还会把本轮页面均匀铺在整个调度间隔内。
+request_interval_seconds = 8.0
 # Default: 0.0
-# EN: Random extra seconds added to each inter-page wait.
-# ZH: 每个榜单页请求之间额外增加的随机等待秒数，降低固定频率特征。
-request_jitter_seconds = 3.0
+# EN: Maximum random offset applied to scheduled page slots; manual runs add up to this delay.
+# ZH: 定时页槽位的最大随机偏移秒数；手动刷新则额外延后不超过该值，用于避免固定频率。
+request_jitter_seconds = 12.0
 # Default: ""; EN: Optional active refresh window start. ZH: 可选的刷榜活跃时间起点。
 active_start = "07:30"
 # Default: ""; EN: Optional active refresh window end; may cross midnight.
@@ -1117,12 +1432,25 @@ active_end = "01:30"
 times = []
 # Default: collection-related global ranks plus peak user rank lists.
 # EN: Global ranks included in scheduled page refresh.
-# ZH: 定时刷新的全服榜；竞技/狂野/专家段位使用当前巅峰赛季。
-rank_keys = ["图鉴积分", "成就点数", "精灵图鉴", "皮肤图鉴", "套装图鉴", "部件图鉴", "座驾图鉴", "刻印图鉴", "群星牌", "竞技段位", "狂野段位", "专家段位"]
+# ZH: 定时刷新的全服榜；竞技/狂野/专家段位使用当前巅峰赛季，大师段位使用当前大师赛季。
+rank_keys = ["图鉴积分", "成就点数", "精灵图鉴", "皮肤图鉴", "套装图鉴", "部件图鉴", "座驾图鉴", "刻印图鉴", "群星牌", "竞技段位", "狂野段位", "专家段位", "大师段位"]
 # Default: 24
 # EN: Refresh cached pages older than this many hours after missing/partial pages.
 # ZH: 缺失页、部分缺失页补完后，刷新超过多少小时的旧页面。
 refresh_stale_after_hours = 336
+
+[seer.new_content]
+# Default: []
+# EN: Root-menu categories that may preview newly added entries even when the
+# category has more entries than auto_expand_max_items. Focused category menus
+# still show every addition and correction.
+# ZH: 根菜单中允许预览新增项目的分类；即使该分类项目总数超过自动展开上限也可预览。
+# 分类详情仍显示全部新增和修改。技能预览会排除本周新增精灵自带的技能。
+expanded_categories = []
+# Default: 5
+# EN: Maximum additions shown for each root-menu preview; 0 disables previews.
+# ZH: 每个根菜单分类最多预览的新增项目数；设为 0 关闭预览。
+auto_expand_max_items = 5
 
 [seer.season]
 # Default: "群星牌赛季"
@@ -1172,7 +1500,7 @@ commands = ["战队"]
 # ZH: 群里新增订阅时的默认资源阈值；命令里可追加数字覆盖。
 default_threshold = 1000
 # Default: []; EN: Default users to mention when the subscription command has no @.
-# ZH: 订阅命令没有 @ 用户时默认提醒的人；可填 user_aliases 或 QQ 号。
+# ZH: 订阅命令没有 @ 用户时默认提醒的人；可填 identities.users 别名或 QQ 号。
 default_at_users = []
 # Default: 20; EN: Team subscription query timeout seconds. ZH: 战队订阅查询超时秒数。
 query_timeout_seconds = 20
@@ -1224,8 +1552,9 @@ image_dir = "data/pet_configs"
 [operations.data_sync]
 # 数据同步分两层：
 # - 普通启动/定时同步默认只下载 GitHub Release 里已经构建好的 SQLite。
-# - /更新数据 会先让 Actions 检查官方/上游是否有变化，有变化才重建；随后下载新库。
-# - /强制更新数据 会传 force=true，强制 Actions 重建，用于排查或 parser 修复后重跑。
+# - /更新数据 会先只读检查 release 指纹，再选择同步已发布数据或构建上游后同步。
+# - /同步数据、/数据更新 是同一入口；强制入口也接受 /强制同步数据、/强制数据更新。
+# - /强制更新数据 仅在选择构建上游时传 force=true，用于排查或 parser 修复后重跑。
 # 如果只是想避免开机慢，改 on_startup=false；如果想开机也检查远程构建，改 startup_trigger_remote_build=true。
 # Default: true; EN: Download existing release SQLite DBs on startup. ZH: 启动时下载现有 release SQLite，并把结果追加到开机通知；设为 false 可关闭。
 on_startup = true
@@ -1245,7 +1574,7 @@ interval_minutes = 60
 local_path = "data/seerapi-data.sqlite"
 
 [operations.data_sync.sources.seerapi.remote_build]
-# Default: false; EN: Trigger GitHub Actions before manual /更新数据. ZH: 手动 /更新数据 前先触发 GitHub Actions 构建。
+# Default: false; EN: Enable GitHub Actions as manual option 2 after /更新数据 checks. ZH: 启用 /更新数据 检查后的第 2 项 GitHub Actions 构建。
 # EN: Each step reuses a recent queued/running workflow by default to avoid duplicate builds.
 # ZH: 每个步骤默认会复用最近正在排队/运行的同 workflow，避免重复触发导致排队变慢。
 enabled = true
@@ -1258,6 +1587,7 @@ ref = "main"
 timeout_seconds = 3600
 poll_interval_seconds = 10
 inputs = { force-update-assets = false, force-update-config = false, dispatch-api-data = false }
+force_inputs = { force-update-assets = true, force-update-config = true }
 
 [[operations.data_sync.sources.seerapi.remote_build.steps]]
 name = "refresh_unity_config"
@@ -1277,6 +1607,7 @@ ref = "main"
 timeout_seconds = 600
 poll_interval_seconds = 10
 inputs = { force = false }
+force_inputs = { force = true }
 
 [[operations.data_sync.sources.seerapi.remote_build.steps]]
 name = "build_api_data"
@@ -1286,6 +1617,7 @@ ref = "main"
 timeout_seconds = 1800
 poll_interval_seconds = 10
 inputs = { debug_enabled = false, force = false }
+force_inputs = { force = true }
 
 [[operations.data_sync.sources.seerapi.remote_build.steps]]
 name = "build_ironsbot_data"
@@ -1295,6 +1627,7 @@ ref = "main"
 timeout_seconds = 1800
 poll_interval_seconds = 10
 inputs = { force = false }
+force_inputs = { force = true }
 
 [operations.data_sync.sources.aliases]
 url = "https://github.com/Murmansk5000/IronsBot/releases/download/alias-db-latest/aliases-data.sqlite"
@@ -1323,8 +1656,8 @@ reconnect_delay = 5.0
 # Default: 120.0; EN: Max reconnect delay seconds. ZH: 最大重连延迟秒数。
 reconnect_delay_max = 120.0
 [operations.headless_notice]
-# EN: Notices are sent to superusers and admin_notice groups.
-# ZH: 这些通知会发送给超级管理员和 admin_notice 管理群。
+# EN: Notices require explicit admin_notice authorization.
+# ZH: 这些通知只发送给显式开启 admin_notice 的用户和群，仍遵循 TD 退订。
 # Default: true; EN: Send startup login failure notice. ZH: 启动时发送无头登录失败通知。
 login_notice = true
 # Default: built-in; EN: Startup login failure notice template. ZH: 启动登录失败通知模板。
@@ -1346,15 +1679,20 @@ message = "机器人已开启。"
 # Default: 0.0; EN: Delay before sending startup notice. ZH: 启动通知延迟秒数。
 delay = 0.0
 
+[operations.clock_check]
+# Default: true; EN: Check the host clock from HTTPS Date headers after the first bot connection. ZH: 首次机器人连接后通过 HTTPS Date 响应头只读检查主机时钟偏差。
+enabled = true
+# Default: 3.0; EN: Only add an admin startup warning when the estimated drift exceeds this many seconds. ZH: 估算偏差超过此秒数时才写入管理员启动通知。
+warning_threshold_seconds = 3.0
+# Default: 3.0; EN: Timeout per HTTPS clock source. The check never changes system time. ZH: 每个 HTTPS 时间源的超时秒数；此检查不会修改系统时间。
+timeout_seconds = 3.0
+
 [operations.docker_update]
-# Docker 更新也分两层：
-# - check_on_startup：容器自然启动时是否先检查镜像。
-# - check_on_restart：发送 /重启机器人 或 /更新镜像 时是否先检查镜像。
-# 两个开关都依赖 Docker socket；Windows 源码运行建议设为 false。
+# Docker 更新依赖 Docker socket；Windows 源码运行建议关闭启动检查。
+# /重启机器人、/机器人重启、/更新镜像、/更新Docker、/更新docker
+# 都会打开维护菜单：1 仅重启；2 检查/更新镜像后重启。
 # Default: true; EN: Check Docker image during natural startup before other startup runtimes. ZH: 自然启动时先检查 Docker 镜像；不需要可改为 false。
 check_on_startup = true
-# Default: true; EN: Check Docker image before manual restart/update commands. ZH: 手动 /重启机器人、/更新镜像 前先检查 Docker 镜像；不需要可改为 false。
-check_on_restart = true
 # Default: "murmansk5000/ironsbot:latest"; EN: Image expected for self update. ZH: 自更新目标镜像，仅用于提示和核对。
 image = "murmansk5000/ironsbot:latest"
 # Default: "ironsbot"; EN: Container name to update. ZH: 要更新的容器名。
@@ -1367,11 +1705,19 @@ watchtower_image = "containrrr/watchtower:latest"
 watchtower_docker_api_version = "1.40"
 # Default: 300.0; EN: Docker API timeout seconds. ZH: Docker API 超时时间。
 timeout_seconds = 300.0
+# Default: 90.0
+# EN: Maximum time to wait for a Watchtower handoff before starting the current image.
+# ZH: 等待 Watchtower 完成交接的最长秒数；超时后按下方策略处理。
+handoff_timeout_seconds = 90.0
+# Default: true
+# EN: Continue with the current image if handoff fails or times out.
+# ZH: 交接失败或超时时继续启动当前镜像；设为 false 则保持严格等待。
+fallback_to_current_image_on_handoff_failure = true
 
 [operations.private_extensions]
 # Optional private extension package. The main Unraid/Docker image remains
 # murmansk5000/ironsbot:latest; when enabled, startup pulls this package through
-# the mounted Docker socket, validates its manifest, and installs it under /app/data.
+# the mounted Docker socket, validates its Python factory entry points, and installs it under /app/data.
 # Default: false; EN: Enable the private extension package. ZH: 启用私有扩展包。
 enabled = false
 # Default: "murmansk5000/ironsbot-private:latest"; EN: Private extension package image.
@@ -1400,8 +1746,8 @@ cache_path = "data/seer/player_lineup_cache.sqlite"
 [operations.restart]
 # Default: false; EN: Enable scheduled bot restart. ZH: 启用定时重启。
 enabled = false
-# Default: "04:30"; EN: Daily restart times. ZH: 每日重启时间。
-times = "04:30"
+# Default: "01:00"; EN: Daily restart times. ZH: 每日重启时间。
+times = "01:00"
 # Default: 10.0; EN: Grace seconds before signaling. ZH: 发信号前宽限秒数。
 grace_seconds = 10.0
 # Default: true; EN: Signal parent process when restarting. ZH: 重启时优先结束父进程。

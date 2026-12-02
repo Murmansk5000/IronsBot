@@ -1,16 +1,15 @@
 import asyncio
 import os
+from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import httpx
 import nonebot
 import pytest
 
-if TYPE_CHECKING:
-    from nonebot.internal.driver import Driver
-
 ROOT = Path(__file__).resolve().parents[1]
+DOCKER_CONFLICT_STATUS = 409
 os.environ["APP_CONFIG_PATH"] = str(ROOT / "config.example.toml")
 
 try:
@@ -18,15 +17,20 @@ try:
 except ValueError:
     nonebot.init()
 
-from ironsbot.app.lifecycle import ApplicationLifecycle, TaskOwner
 from ironsbot.config.models.operations import DockerUpdateConfig
-from ironsbot.integrations.docker.client import (
-    DockerClient,
+from ironsbot.integrations.docker.client import DockerClient
+from ironsbot.integrations.docker.daemon import (
     create_watchtower_container,
     ensure_watchtower_image,
-    inspect_registry_image_info,
+    inspect_image_info_if_present,
     inspect_remote_image_digest,
     pull_docker_image,
+    remove_image_if_unused,
+    remove_stale_repository_images,
+    remove_stopped_watchtower_containers,
+)
+from ironsbot.integrations.docker.registry import (
+    inspect_registry_image_info,
     split_docker_image,
 )
 from ironsbot.services.operations.docker_formatting import (
@@ -36,6 +40,7 @@ from ironsbot.services.operations.docker_formatting import (
     format_docker_update_reply,
 )
 from ironsbot.services.operations.docker_models import (
+    DockerImageArchiveRequest,
     DockerImageCheckResult,
     DockerImageInfo,
     DockerRegistryCredentials,
@@ -44,16 +49,39 @@ from ironsbot.services.operations.docker_models import (
     WatchtowerUpdateOptions,
 )
 from ironsbot.services.operations.docker_preflight import DockerStartupPreflightStore
-from ironsbot.services.operations.docker_update import DockerUpdateService
-from tests.helpers.plugin_registry import build_test_plugin_registry
+from ironsbot.services.operations.docker_update import (
+    DockerMaintenanceChoice,
+    DockerUpdateService,
+    docker_maintenance_menu_text,
+    parse_docker_maintenance_choice,
+)
 
 
 async def noop_restart_process() -> None:
     return None
 
 
+async def ignore_progress(_message: str) -> None:
+    return None
+
+
 def build_docker_service(config: DockerUpdateConfig) -> DockerUpdateService:
     return DockerUpdateService(config, DockerClient(), noop_restart_process)
+
+
+def test_docker_maintenance_menu_has_two_explicit_actions() -> None:
+    message = docker_maintenance_menu_text()
+
+    assert "1. 仅重启机器人" in message
+    assert "2. 检查并更新镜像后重启" in message
+    assert (
+        parse_docker_maintenance_choice(" 1 ") is DockerMaintenanceChoice.RESTART_ONLY
+    )
+    assert (
+        parse_docker_maintenance_choice("2")
+        is DockerMaintenanceChoice.UPDATE_AND_RESTART
+    )
+    assert parse_docker_maintenance_choice("0") is None
 
 
 def test_split_docker_image_with_tag() -> None:
@@ -188,9 +216,9 @@ def test_format_docker_image_check_does_not_offer_side_effects() -> None:
         ),
     )
 
-    assert "检测到新镜像：ironsbot" in reply
-    assert "当前镜像ID" in reply
-    assert "最新镜像ID" in reply
+    assert "检测到远端新镜像：ironsbot" in reply
+    assert "本机镜像ID" in reply
+    assert "Docker Hub 镜像ID" in reply
     assert "oldcommitabc old change" in reply
     assert "newcommitabc new change" in reply
     assert "2026-07-05 02:00:00" in reply
@@ -211,8 +239,49 @@ def test_format_docker_image_check_reports_matching_remote_digest() -> None:
         ),
     )
 
-    assert "Docker 镜像已是最新" in reply
+    assert "本机镜像与 Docker Hub 目标镜像一致" in reply
     assert "未拉取镜像、未创建 Watchtower、未重启容器" in reply
+
+
+def test_image_check_does_not_confuse_registry_digest_with_main_revision() -> None:
+    main = "b" * 40
+    base = DockerImageCheckResult(
+        ok=True,
+        up_to_date=True,
+        current_image_id="sha256:current",
+        remote_image_id="sha256:remote",
+        current_image_revision="a" * 40,
+        remote_image_revision="a" * 40,
+        github_main_revision=main,
+    )
+    reply = format_docker_image_check_reply(
+        container_name="ironsbot", image="example/ironsbot:latest", result=base
+    )
+    assert "Docker Hub 目标镜像一致" in reply
+    assert "本机代码对照：未对齐 GitHub main" in reply
+    assert "目标镜像代码对照：未对齐 GitHub main" in reply
+    assert "镜像已是最新" not in reply
+
+    aligned = format_docker_image_check_reply(
+        container_name="ironsbot",
+        image="example/ironsbot:latest",
+        result=replace(base, current_image_revision=main, remote_image_revision=main),
+    )
+    assert "本机代码对照：已对齐 GitHub main" in aligned
+    assert "目标镜像代码对照：已对齐 GitHub main" in aligned
+
+    unknown = format_docker_image_check_reply(
+        container_name="ironsbot",
+        image="example/ironsbot:latest",
+        result=replace(
+            base,
+            remote_image_revision="",
+            github_main_revision="",
+            github_main_error="HTTP 403",
+        ),
+    )
+    assert "GitHub main 对照不可用：HTTP 403" in unknown
+    assert "已对齐 GitHub main" not in unknown
 
 
 def test_inspect_registry_image_info_reads_remote_oci_config() -> None:
@@ -331,7 +400,60 @@ def test_create_watchtower_container_sets_docker_api_version() -> None:
     assert client.request_json["Env"] == ["DOCKER_API_VERSION=1.40"]
     assert client.request_json["Cmd"] == ["--run-once", "--cleanup", "ironsbot"]
     host_config = cast("dict[str, object]", client.request_json["HostConfig"])
-    assert host_config["AutoRemove"] is False
+    assert host_config["AutoRemove"] is True
+    assert client.request_json["Labels"] == {"io.ironsbot.role": "watchtower-once"}
+
+
+def test_remove_stopped_watchtower_containers_keeps_running_updater() -> None:
+    class FakeResponse:
+        def __init__(self, payload: object, status_code: int = 200) -> None:
+            self._payload = payload
+            self.status_code = status_code
+
+        def json(self) -> object:
+            return self._payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class FakeClient:
+        removed: list[str]
+
+        def __init__(self) -> None:
+            self.removed = []
+
+        async def get(self, _url: str, **_kwargs: object) -> FakeResponse:
+            return FakeResponse(
+                [
+                    {
+                        "Id": "stopped-id",
+                        "Names": ["/ironsbot-watchtower-once-old"],
+                        "State": "exited",
+                    },
+                    {
+                        "Id": "running-id",
+                        "Names": ["/ironsbot-watchtower-once-live"],
+                        "State": "running",
+                    },
+                    {
+                        "Id": "unrelated-id",
+                        "Names": ["/other-container"],
+                        "State": "exited",
+                    },
+                ]
+            )
+
+        async def delete(self, url: str, **_kwargs: object) -> FakeResponse:
+            self.removed.append(url)
+            return FakeResponse(None, status_code=204)
+
+    client = FakeClient()
+    removed = asyncio.run(
+        remove_stopped_watchtower_containers(client)  # type: ignore[arg-type]
+    )
+
+    assert removed == 1
+    assert client.removed == ["/containers/stopped-id"]
 
 
 def test_create_watchtower_container_passes_private_registry_credentials() -> None:
@@ -415,6 +537,8 @@ def test_docker_update_service_verifies_target_image_before_cleanup() -> None:
     class FakeDocker:
         checked: tuple[str, str] | None = None
         removed: str | None = None
+        removed_image: str | None = None
+        stale_cleanup: tuple[str, str] | None = None
 
         async def socket_exists(self, _socket_path: str) -> bool:
             return True
@@ -443,6 +567,31 @@ def test_docker_update_service_verifies_target_image_before_cleanup() -> None:
             assert timeout_seconds > 0
             self.removed = container_id
 
+        async def remove_image_if_unused(
+            self,
+            *,
+            image_id: str,
+            socket_path: str,
+            timeout_seconds: float,
+        ) -> bool:
+            assert socket_path == "/var/run/docker.sock"
+            assert timeout_seconds > 0
+            self.removed_image = image_id
+            return True
+
+        async def remove_stale_images(
+            self,
+            *,
+            repository_image: str,
+            current_image_id: str,
+            socket_path: str,
+            timeout_seconds: float,
+        ) -> tuple[int, int]:
+            assert socket_path == "/var/run/docker.sock"
+            assert timeout_seconds > 0
+            self.stale_cleanup = (repository_image, current_image_id)
+            return 3, 1
+
     docker = FakeDocker()
     service = DockerUpdateService(
         DockerUpdateConfig(),
@@ -452,6 +601,7 @@ def test_docker_update_service_verifies_target_image_before_cleanup() -> None:
 
     matched = asyncio.run(
         service.confirm_update_handoff(
+            previous_image_id="sha256:previous",
             expected_image_id="sha256:target",
             updater_container_id="watchtower-id",
         )
@@ -459,7 +609,9 @@ def test_docker_update_service_verifies_target_image_before_cleanup() -> None:
 
     assert matched is True
     assert docker.checked == ("ironsbot", "sha256:target")
-    assert docker.removed == "watchtower-id"
+    assert docker.removed is None
+    assert docker.removed_image is None
+    assert docker.stale_cleanup is None
 
 
 def test_docker_update_service_keeps_watchtower_when_target_image_differs() -> None:
@@ -484,6 +636,7 @@ def test_docker_update_service_keeps_watchtower_when_target_image_differs() -> N
 
     matched = asyncio.run(
         service.confirm_update_handoff(
+            previous_image_id="sha256:previous",
             expected_image_id="sha256:target",
             updater_container_id="watchtower-id",
         )
@@ -491,6 +644,38 @@ def test_docker_update_service_keeps_watchtower_when_target_image_differs() -> N
 
     assert matched is False
     assert docker.removed is False
+
+
+def test_docker_update_service_abandons_failed_watchtower_handoff() -> None:
+    class FakeDocker:
+        removed: tuple[str, str, float] | None = None
+
+        async def socket_exists(self, socket_path: str) -> bool:
+            return socket_path == "/var/run/docker.sock"
+
+        async def remove_container(
+            self,
+            *,
+            container_id: str,
+            socket_path: str,
+            timeout_seconds: float,
+        ) -> None:
+            self.removed = (container_id, socket_path, timeout_seconds)
+
+    docker = FakeDocker()
+    service = DockerUpdateService(
+        DockerUpdateConfig(timeout_seconds=42.0),
+        docker,  # type: ignore[arg-type]
+        noop_restart_process,
+    )
+
+    asyncio.run(service.abandon_update_handoff(updater_container_id="watchtower-id"))
+
+    assert docker.removed == (
+        "watchtower-id",
+        "/var/run/docker.sock",
+        42.0,
+    )
 
 
 def test_docker_update_service_checks_without_starting_an_update() -> None:
@@ -528,10 +713,10 @@ def test_docker_update_service_checks_without_starting_an_update() -> None:
         noop_restart_process,
     )
 
-    reply = asyncio.run(service.check_image_update())
+    reply = asyncio.run(service.check_image_update(progress=ignore_progress))
 
     assert docker.check_request is not None
-    assert "Docker 镜像已是最新" in reply
+    assert "本机镜像与 Docker Hub 目标镜像一致" in reply
     assert "未拉取镜像、未创建 Watchtower、未重启容器" in reply
 
 
@@ -585,6 +770,200 @@ def test_target_image_pull_failure_includes_docker_error_detail() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "status_code",
+    (200, 404, 409),
+)
+def test_remove_image_if_unused_handles_daemon_outcomes(
+    status_code: int,
+) -> None:
+    class FakeClient:
+        request: httpx.Request | None = None
+
+        async def delete(
+            self,
+            url: str,
+            *,
+            params: dict[str, str],
+        ) -> httpx.Response:
+            self.request = httpx.Request("DELETE", f"http://docker{url}", params=params)
+            return httpx.Response(status_code, request=self.request)
+
+    client = FakeClient()
+
+    result = asyncio.run(
+        remove_image_if_unused(client, "sha256:previous")  # type: ignore[arg-type]
+    )
+
+    assert result is (status_code != DOCKER_CONFLICT_STATUS)
+    assert client.request is not None
+    assert client.request.url.path == "/images/sha256:previous"
+    assert dict(client.request.url.params) == {
+        "force": "false",
+        "noprune": "false",
+    }
+
+
+def test_remove_stale_repository_images_is_scoped_and_non_forcing() -> None:
+    class FakeClient:
+        deleted: list[str]
+
+        def __init__(self) -> None:
+            self.deleted = []
+
+        async def get(
+            self,
+            url: str,
+            *,
+            params: dict[str, str],
+        ) -> httpx.Response:
+            if url == "/containers/json":
+                return httpx.Response(
+                    200,
+                    json=[],
+                    request=httpx.Request("GET", "http://docker/containers/json"),
+                )
+            assert url == "/images/json"
+            assert params == {"all": "true"}
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "Id": "sha256:current",
+                        "RepoTags": ["murmansk5000/ironsbot:latest"],
+                        "Labels": {"org.opencontainers.image.source": "source"},
+                    },
+                    {
+                        "Id": "sha256:old-tag",
+                        "RepoTags": ["docker.io/murmansk5000/ironsbot:sha-old"],
+                        "Labels": {"org.opencontainers.image.source": "source"},
+                    },
+                    {
+                        "Id": "sha256:old-dangling",
+                        "RepoTags": ["<none>:<none>"],
+                        "Labels": {"org.opencontainers.image.source": "source"},
+                    },
+                    {
+                        "Id": "sha256:private",
+                        "RepoTags": ["murmansk5000/ironsbot-private:latest"],
+                        "Labels": {"org.opencontainers.image.source": "private"},
+                    },
+                    {
+                        "Id": "sha256:python",
+                        "RepoTags": ["python:3.10-slim"],
+                        "Labels": None,
+                    },
+                ],
+                request=httpx.Request("GET", "http://docker/images/json"),
+            )
+
+        async def delete(
+            self,
+            url: str,
+            *,
+            params: dict[str, str],
+        ) -> httpx.Response:
+            assert params == {"force": "false", "noprune": "true"}
+            self.deleted.append(url.rsplit("/", maxsplit=1)[-1])
+            status = 409 if url.endswith("sha256%3Aold-tag") else 200
+            return httpx.Response(
+                status,
+                request=httpx.Request("DELETE", f"http://docker{url}"),
+            )
+
+    client = FakeClient()
+    result = asyncio.run(
+        remove_stale_repository_images(
+            client,  # type: ignore[arg-type]
+            repository_image="murmansk5000/ironsbot:latest",
+            current_image=DockerImageInfo(
+                image_id="sha256:current",
+                labels={"org.opencontainers.image.source": "source"},
+            ),
+        )
+    )
+
+    assert result == (1, 1)
+    assert client.deleted == [
+        "docker.io%2Fmurmansk5000%2Fironsbot%3Asha-old",
+        "sha256%3Aold-tag",
+        "sha256%3Aold-dangling",
+    ]
+
+
+def test_inspect_image_info_if_present_returns_none_for_missing_tag() -> None:
+    class FakeClient:
+        async def get(self, url: str) -> httpx.Response:
+            return httpx.Response(
+                404,
+                request=httpx.Request("GET", f"http://docker{url}"),
+            )
+
+    result = asyncio.run(
+        inspect_image_info_if_present(
+            FakeClient(),  # type: ignore[arg-type]
+            "example/private:latest",
+        )
+    )
+
+    assert result is None
+
+
+def test_private_image_archive_removes_replaced_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image_inspections = 0
+    removed_images: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal image_inspections
+        if request.method == "GET" and request.url.path.endswith("/json"):
+            image_inspections += 1
+            image_id = "sha256:old" if image_inspections == 1 else "sha256:new"
+            return httpx.Response(
+                200,
+                json={"Id": image_id, "Config": {"Labels": {}}},
+            )
+        if request.method == "POST" and request.url.path == "/images/create":
+            return httpx.Response(200, json={})
+        if request.method == "POST" and request.url.path == "/containers/create":
+            return httpx.Response(201, json={"Id": "archive-container"})
+        if request.method == "GET" and request.url.path.endswith("/archive"):
+            return httpx.Response(200, content=b"archive-content")
+        if request.method == "DELETE" and request.url.path.startswith("/containers/"):
+            return httpx.Response(204)
+        if request.method == "DELETE" and request.url.path.startswith("/images/"):
+            removed_images.append(request.url.path.rsplit("/", maxsplit=1)[-1])
+            return httpx.Response(200, json=[])
+        message = f"unexpected Docker request: {request.method} {request.url}"
+        raise AssertionError(message)
+
+    monkeypatch.setattr(
+        "ironsbot.integrations.docker.client.httpx.AsyncHTTPTransport",
+        lambda **_kwargs: httpx.MockTransport(handler),
+    )
+
+    class SocketDockerClient(DockerClient):
+        async def socket_exists(self, socket_path: str) -> bool:
+            del socket_path
+            return True
+
+    artifact = asyncio.run(
+        SocketDockerClient().fetch_image_archive(
+            DockerImageArchiveRequest(
+                image="example/private:latest",
+                archive_path="/opt/extension",
+                socket_path="/var/run/docker.sock",
+                timeout_seconds=30.0,
+            )
+        )
+    )
+
+    assert artifact.image.image_id == "sha256:new"
+    assert artifact.content == b"archive-content"
+    assert removed_images == ["sha256:old"]
+
+
 def test_target_image_pull_retries_transient_registry_eof(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -595,7 +974,7 @@ def test_target_image_pull_retries_transient_registry_eof(
         sleep_delays.append(delay)
 
     monkeypatch.setattr(
-        "ironsbot.integrations.docker.client.asyncio.sleep",
+        "ironsbot.integrations.docker.daemon.asyncio.sleep",
         fake_sleep,
     )
 
@@ -607,11 +986,7 @@ def test_target_image_pull_retries_transient_registry_eof(
             if self.post_count == 1:
                 return httpx.Response(
                     500,
-                    json={
-                        "message": (
-                            'Get "https://registry-1.docker.io/v2/": EOF'
-                        )
-                    },
+                    json={"message": ('Get "https://registry-1.docker.io/v2/": EOF')},
                     request=httpx.Request(
                         "POST",
                         "http://docker/images/create",
@@ -648,45 +1023,34 @@ def test_target_image_pull_retries_transient_registry_eof(
     assert sleep_delays == [2.0]
 
 
-def test_docker_update_runtime_is_registered_before_data_sync() -> None:
-    lifecycle = ApplicationLifecycle.from_contributions(
-        cast("Driver", object()),
-        build_test_plugin_registry(),
-        task_owner=TaskOwner(),
-    )
-    names = [name for name, _hook in lifecycle.startup_hooks]
-
-    assert names.index("docker_update") < names.index("db_sync")
-
-
-def test_docker_service_without_restart_check_uses_process_without_socket() -> None:
+def test_docker_restart_only_uses_process_without_socket(tmp_path: Path) -> None:
     service = build_docker_service(
-        DockerUpdateConfig(check_on_restart=False)
+        DockerUpdateConfig(docker_socket_path=str(tmp_path / "missing.sock"))
     )
 
-    message, restart_action = asyncio.run(service.prepare_manual_restart())
+    message, restart_action = asyncio.run(service.prepare_restart_only())
 
     assert restart_action == "process"
     assert "正在重启机器人进程" in message
+    assert "仅重启" in message
 
 
-def test_docker_service_without_restart_check_uses_docker_socket(
+def test_docker_restart_only_uses_docker_socket(
     tmp_path: Path,
 ) -> None:
     socket_path = tmp_path / "docker.sock"
     socket_path.touch()
     service = build_docker_service(
         DockerUpdateConfig(
-            check_on_restart=False,
             docker_socket_path=str(socket_path),
         )
     )
 
-    message, restart_action = asyncio.run(service.prepare_manual_restart())
+    message, restart_action = asyncio.run(service.prepare_restart_only())
 
     assert restart_action == "docker"
     assert "正在重启机器人容器" in message
-    assert "未启用重启前镜像检查" in message
+    assert "仅重启" in message
 
 
 def test_docker_service_missing_socket_continues_restart(
@@ -698,12 +1062,11 @@ def test_docker_service_missing_socket_continues_restart(
     monkeypatch.setattr(DockerUpdateService, "run_update", fake_run)
     service = build_docker_service(
         DockerUpdateConfig(
-            check_on_restart=True,
             image="murmansk5000/ironsbot:latest",
         )
     )
 
-    message, restart_action = asyncio.run(service.prepare_manual_restart())
+    message, restart_action = asyncio.run(service.prepare_update_and_restart())
 
     assert restart_action == "process"
     assert "跳过镜像检查并继续普通进程重启" in message
@@ -718,12 +1081,11 @@ def test_docker_service_up_to_date_continues_restart(
     monkeypatch.setattr(DockerUpdateService, "run_update", fake_run)
     service = build_docker_service(
         DockerUpdateConfig(
-            check_on_restart=True,
             image="murmansk5000/ironsbot:latest",
         )
     )
 
-    message, restart_action = asyncio.run(service.prepare_manual_restart())
+    message, restart_action = asyncio.run(service.prepare_update_and_restart())
 
     assert restart_action == "docker"
     assert "镜像已是最新，正在重启当前容器" in message
@@ -741,12 +1103,11 @@ def test_docker_service_started_update_skips_extra_restart(
     monkeypatch.setattr(DockerUpdateService, "run_update", fake_run)
     service = build_docker_service(
         DockerUpdateConfig(
-            check_on_restart=True,
             image="murmansk5000/ironsbot:latest",
         )
     )
 
-    message, restart_action = asyncio.run(service.prepare_manual_restart())
+    message, restart_action = asyncio.run(service.prepare_update_and_restart())
 
     assert restart_action == "none"
     assert "Docker 自更新任务已启动" in message
@@ -767,14 +1128,14 @@ def test_manual_update_records_expected_target_for_recreated_container(
     monkeypatch.setattr(DockerUpdateService, "run_update", fake_run)
     store = DockerStartupPreflightStore(tmp_path / "docker-preflight.json")
     service = DockerUpdateService(
-        DockerUpdateConfig(check_on_restart=True),
+        DockerUpdateConfig(),
         DockerClient(),
         noop_restart_process,
         handoff_store=store,
         instance_id="old-container",
     )
 
-    _message, restart_action = asyncio.run(service.prepare_manual_restart())
+    _message, restart_action = asyncio.run(service.prepare_update_and_restart())
 
     record = store.read()
     assert restart_action == "none"

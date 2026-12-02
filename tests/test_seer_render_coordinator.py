@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from ironsbot.services.seer.render_coordinator import RenderCoordinator
+from ironsbot.services.seer.render_pipeline import RenderFailureError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -61,20 +62,22 @@ async def test_render_coordinator_enforces_native_timeout() -> None:
     started = asyncio.Event()
 
     async def renderer(
-        _template_path: TemplatePath,
-        _template_name: str,
-        _templates: Mapping[Any, Any],
+        template_path: TemplatePath,
+        template_name: str,
+        templates: Mapping[Any, Any],
         *,
         max_width: int = 500,
         allow_refit: bool = True,
     ) -> bytes:
-        del max_width, allow_refit
+        del template_path, template_name, templates, max_width, allow_refit
         started.set()
         await asyncio.Event().wait()
         return b"unreachable"
 
     coordinator = RenderCoordinator(renderer, timeout_seconds=0.01)
 
-    with pytest.raises(asyncio.TimeoutError):
+    with pytest.raises(RenderFailureError) as caught:
         await coordinator.render("", "slow", {})
     assert started.is_set()
+    assert caught.value.result.failure_stage == "render"
+    assert caught.value.result.exception_type == "TimeoutError"

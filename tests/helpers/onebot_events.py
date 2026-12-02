@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from nonebot.adapters.onebot.v11 import (
     GroupIncreaseNoticeEvent,
@@ -12,8 +12,29 @@ from nonebot.adapters.onebot.v11 import (
 )
 from nonebot.adapters.onebot.v11.event import Reply, Sender
 
+from ironsbot.integrations.onebot.ingress_facts import (
+    OneBotMessageOrigin,
+    onebot_admission_input,
+)
+from tests.helpers.onebot_inputs import message_input_facts
+
+if TYPE_CHECKING:
+    from ironsbot.core.own_commands import OwnAccountInput
+
 GroupMemberRole = Literal["owner", "admin", "member"]
 SenderInput = Sender | Mapping[str, Any] | None
+
+
+class SentGroupFixture(GroupMessageEvent):
+    """Tag synthetic sent messages before serializing them into wire payloads."""
+
+
+def own_account_input(event: SentGroupFixture) -> OwnAccountInput:
+    incoming = onebot_admission_input(
+        message_input_facts(event), OneBotMessageOrigin.SENT_GROUP
+    )
+    assert incoming.own_input is not None
+    return incoming.own_input
 
 
 def _sender_model(sender: SenderInput, *, user_id: int) -> Sender:
@@ -73,6 +94,11 @@ def group_message_event(  # noqa: PLR0913
     return event
 
 
+def self_command_event(text: str, message_id: int = -3) -> SentGroupFixture:
+    data = group_message_event(text, user_id=1, message_id=message_id).model_dump()
+    return SentGroupFixture.model_validate(data)
+
+
 def group_at_message_event(  # noqa: PLR0913
     *,
     self_id: int = 1,
@@ -101,14 +127,10 @@ def group_at_message_event(  # noqa: PLR0913
                 time=0,
                 message_type="group",
                 message_id=(
-                    message_id - 1
-                    if reply_message_id is None
-                    else reply_message_id
+                    message_id - 1 if reply_message_id is None else reply_message_id
                 ),
                 real_id=(
-                    message_id - 1
-                    if reply_message_id is None
-                    else reply_message_id
+                    message_id - 1 if reply_message_id is None else reply_message_id
                 ),
                 sender=Sender(user_id=reply_sender_user_id),
                 message=Message("reply"),

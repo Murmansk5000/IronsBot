@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
 from ironsbot.config.models.seer import SeerConfig
+from ironsbot.core.platform import ConversationRef, Platform
 from ironsbot.integrations.headless_seer.packets.user import MoreInfo, UserInfo
 from ironsbot.services.operations.headless_activity import HeadlessOperationTracker
 from ironsbot.services.seer.player_basic_query import fetch_pending_player_query
@@ -102,7 +104,14 @@ async def _wait_for_labels(actual: set[str], expected: Iterable[str]) -> None:
 
 
 @pytest.mark.asyncio
-async def test_profile_cache_miss_fetches_parallel_fields_and_writes_reg_time() -> None:
+async def test_profile_cache_miss_fetches_parallel_fields_and_writes_reg_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(
+        "ironsbot.core.time.now",
+        lambda: datetime.fromtimestamp(clock[0], tz=timezone.utc),
+    )
     release = asyncio.Event()
     game = _Game(release_fanout=release)
     cache = _ProfileCache()
@@ -112,19 +121,26 @@ async def test_profile_cache_miss_fetches_parallel_fields_and_writes_reg_time() 
             SeerConfig(),
             PLAYER_ID,
             cast("HeadlessGame", game),
-            group_id=100,
+            conversation=ConversationRef(Platform.ONEBOT, "group", "100"),
             profile_cache=cache,
         )
     )
     await _wait_for_labels(game.started, ("more", "online", "team"))
     assert game.events[0] == "user"
+    profile_observed_at = clock[0]
+    clock[0] += 60
     release.set()
     result = await task
 
     assert result.more_info.reg_time == REG_TIME
     assert cache.writes == [(PLAYER_ID, "tester", REG_TIME)]
+    assert result.base_snapshot is not None
+    assert result.base_snapshot.user_info is result.user_info
+    assert result.base_snapshot.more_info is result.more_info
+    assert result.base_snapshot.team_name == "test team"
+    assert result.base_snapshot.fetched_at == profile_observed_at
     assert "是否在线：在线（服务器：1701，地图类型：0）" in result.player_message
-    assert "战队：test team（战队ID：9001，隐藏）" in result.player_message
+    assert "战队：" not in result.player_message
 
 
 @pytest.mark.asyncio
@@ -136,10 +152,12 @@ async def test_profile_cache_hit_skips_more_info_packet() -> None:
         SeerConfig(),
         PLAYER_ID,
         cast("HeadlessGame", game),
-        group_id=None,
+        conversation=None,
         profile_cache=cache,
     )
 
     assert result.more_info.reg_time == REG_TIME
+    assert result.base_snapshot is not None
+    assert result.base_snapshot.more_info is result.more_info
     assert cache.writes == []
     assert "more" not in game.events

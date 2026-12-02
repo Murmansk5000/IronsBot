@@ -6,21 +6,42 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "ironsbot"
 PLUGINS = PACKAGE / "plugins"
 SERVICES = PACKAGE / "services"
+SEER_RENDERING = SERVICES / "seer" / "rendering"
+SEER_DATA = PACKAGE / "integrations" / "seer_data"
 SERVICE_PACKAGES = frozenset(
-    {"activity", "ai", "bilibili", "messaging", "operations", "seer", "team"}
+    {
+        "activity",
+        "ai",
+        "bilibili",
+        "identity",
+        "messaging",
+        "operations",
+        "seer",
+        "team",
+    }
 )
 FORBIDDEN_SERVICE_IMPORTS = (
     "httpx",
     "ironsbot.app",
-    "ironsbot.integrations",
     "ironsbot.plugins",
     "ironsbot.runtime",
     "nonebot",
+)
+TRANSITIONAL_SERVICE_INTEGRATION_IMPORTS = frozenset(
+    {
+        "ironsbot.integrations.seer_data.countermark_stat_rank_repository",
+        "ironsbot.integrations.seer_data.skin_image_resolution",
+        "ironsbot.integrations.seer_data.skin_price_repository",
+        "ironsbot.integrations.seer_data.skin_reference_repository",
+    }
 )
 ALLOWED_LAYER_IMPORTS = {
     "core": frozenset({"core"}),
     "config": frozenset({"config", "core"}),
     "runtime": frozenset({"core", "runtime"}),
+}
+ALLOWED_CROSS_LAYER_IMPORTS = {
+    "config": frozenset({"ironsbot.services.identity.player_accounts"}),
 }
 LOWER_LAYERS = ("config", "integrations", "services")
 DRIVER_HOOKS = {
@@ -33,6 +54,24 @@ LIFECYCLE_PATH = PACKAGE / "app" / "lifecycle.py"
 SQLITE_PATH = PACKAGE / "integrations" / "storage" / "sqlite.py"
 SCHEDULER_PATH = PACKAGE / "integrations" / "scheduler" / "facade.py"
 SCHEDULER_PLUGIN_PATH = PACKAGE / "plugins" / "onebot" / "scheduler" / "__init__.py"
+FORBIDDEN_RENDERER_IMPORTS = (
+    "aiohttp",
+    "httpx",
+    "requests",
+    "sqlalchemy",
+    "sqlite3",
+    "sqlmodel",
+)
+FORBIDDEN_RENDERER_CALLS = {
+    "open",
+    "read_bytes",
+    "read_text",
+    "write_bytes",
+    "write_text",
+}
+ALLOWED_SEER_DATA_BROAD_EXCEPTION_HANDLERS = (
+    ("ironsbot/integrations/seer_data/database.py", "error_message"),
+)
 
 
 def _files(root: Path = PACKAGE) -> list[Path]:
@@ -95,13 +134,49 @@ def _calls() -> list[tuple[Path, ast.Call]]:
     ]
 
 
+def _is_broad_exception_handler(node: ast.ExceptHandler) -> bool:
+    names = (
+        [node.type] if not isinstance(node.type, ast.Tuple) else list(node.type.elts)
+    )
+    return node.type is None or any(
+        isinstance(name, ast.Name) and name.id in {"BaseException", "Exception"}
+        for name in names
+    )
+
+
+class _BroadExceptionVisitor(ast.NodeVisitor):
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.function_names: list[str] = []
+        self.handlers: list[tuple[str, str]] = []
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_function(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_function(node)
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        self.function_names.append(node.name)
+        self.generic_visit(node)
+        self.function_names.pop()
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        if _is_broad_exception_handler(node):
+            owner = self.function_names[-1] if self.function_names else "<module>"
+            self.handlers.append((_relative(self.path), owner))
+        self.generic_visit(node)
+
+
 def test_layers_follow_dependency_direction() -> None:
     offenders = [
         f"{_relative(path)} imports {module}"
         for owner, allowed in ALLOWED_LAYER_IMPORTS.items()
         for path in _files(PACKAGE / owner)
         for module in _imports(path)
-        if (layer := _layer(module)) is not None and layer not in allowed
+        if (layer := _layer(module)) is not None
+        and layer not in allowed
+        and module not in ALLOWED_CROSS_LAYER_IMPORTS.get(owner, ())
     ]
     assert offenders == []
 
@@ -116,12 +191,92 @@ def test_lower_layers_do_not_reference_plugins() -> None:
     assert offenders == []
 
 
+def test_legacy_identity_migration_is_only_reachable_from_offline_tools() -> None:
+    offline = {
+        "ironsbot.state_migration",
+        "ironsbot.state_migration_cli",
+        "ironsbot.platform_state_migration",
+        "ironsbot.integrations.storage.platform_state_schema",
+    }
+    offenders = [
+        f"{_relative(path)} imports {module}"
+        for path in _files()
+        if _module(path) not in offline
+        for module in _imports(path)
+        if module in offline
+    ]
+    assert offenders == []
+
+
 def test_services_do_not_import_framework_or_outer_layers() -> None:
     offenders = [
         f"{_relative(path)} imports {module}"
         for path in _files(SERVICES)
         for module in _imports(path)
         if module.startswith(FORBIDDEN_SERVICE_IMPORTS)
+        or (
+            module.startswith("ironsbot.integrations")
+            and module not in TRANSITIONAL_SERVICE_INTEGRATION_IMPORTS
+        )
+    ]
+    assert offenders == []
+
+
+def test_pure_seer_renderers_do_not_access_data_transport_or_files() -> None:
+    """Keep renderer inputs as prepared documents instead of live dependencies."""
+    import_offenders = [
+        f"{_relative(path)} imports {module}"
+        for path in _files(SEER_RENDERING)
+        for module in _imports(path)
+        if module.startswith(FORBIDDEN_RENDERER_IMPORTS)
+    ]
+    call_offenders = [
+        f"{_relative(path)}:{node.lineno}"
+        for path in _files(SEER_RENDERING)
+        for node in ast.walk(_tree(path))
+        if isinstance(node, ast.Call) and _call_name(node) in FORBIDDEN_RENDERER_CALLS
+    ]
+    assert [*import_offenders, *call_offenders] == []
+
+
+def test_seer_data_does_not_hide_publication_failures_with_broad_catches() -> None:
+    handlers: list[tuple[str, str]] = []
+    for path in _files(SEER_DATA):
+        visitor = _BroadExceptionVisitor(path)
+        visitor.visit(_tree(path))
+        handlers.extend(visitor.handlers)
+    assert sorted(handlers) == list(ALLOWED_SEER_DATA_BROAD_EXCEPTION_HANDLERS)
+
+
+def test_production_does_not_import_the_nonebot_framework() -> None:
+    offenders = [
+        f"{_relative(path)} imports {module}"
+        for path in _files()
+        for module in _imports(path)
+        if module.startswith("nonebot")
+    ]
+    assert offenders == []
+
+
+def test_runtime_does_not_import_onebot_adapter_contracts() -> None:
+    offenders = [
+        f"{_relative(path)} imports {module}"
+        for path in _files(PACKAGE / "runtime")
+        for module in _imports(path)
+        if module.startswith(
+            ("nonebot.adapters.onebot", "ironsbot.integrations.onebot")
+        )
+    ]
+    assert offenders == []
+
+
+def test_onebot_protocol_does_not_import_native_events_bots_or_adapters() -> None:
+    offenders = [
+        f"{_relative(path)}:{node.lineno}"
+        for path in _files(PACKAGE / "integrations" / "onebot")
+        for node in ast.walk(_tree(path))
+        if isinstance(node, ast.ImportFrom)
+        and (node.module or "").startswith("nonebot.adapters")
     ]
     assert offenders == []
 
@@ -137,12 +292,16 @@ def test_plugins_do_not_import_other_plugins() -> None:
     assert offenders == []
 
 
-def test_plugins_do_not_import_concrete_integrations() -> None:
+def test_plugins_only_import_matching_platform_integrations() -> None:
     offenders = [
         f"{_relative(path)} imports {module}"
         for path in _files(PLUGINS)
         for module in _imports(path)
         if module.startswith("ironsbot.integrations")
+        and not (
+            path.relative_to(PLUGINS).parts[:1] == ("onebot",)
+            and module.startswith("ironsbot.integrations.onebot")
+        )
     ]
     assert offenders == []
 
@@ -195,11 +354,11 @@ def test_production_has_no_star_imports_or_historical_modules() -> None:
     assert [*star_imports, *historical, *explicit_exports] == []
 
 
-def test_only_lifecycle_registers_driver_hooks() -> None:
+def test_production_does_not_register_framework_driver_hooks() -> None:
     offenders = [
         f"{_relative(path)}:{node.lineno}"
         for path, node in _calls()
-        if path != LIFECYCLE_PATH and _call_name(node) in DRIVER_HOOKS
+        if _call_name(node) in DRIVER_HOOKS
     ]
     assert offenders == []
 

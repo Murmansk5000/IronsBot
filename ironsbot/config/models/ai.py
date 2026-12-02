@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -8,16 +9,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from typing_extensions import Self
 
 from ironsbot.core.commands import json_object
-from ironsbot.core.features import FIRE_MANUAL_INTENT_FEATURE
-from ironsbot.core.messaging import (
-    DEFAULT_JOIN_TEAM_INTENT,
-    DEFAULT_JOIN_TEAM_MESSAGES,
-    FIRE_MANUAL_LINK_MESSAGE,
-    AiIntentAction,
-)
+from ironsbot.core.messaging import AiIntentAction
 
 KEYWORDS_REQUIRED_ERROR = "enabled AI action must configure keywords"
 MESSAGE_REQUIRED_ERROR = "message AI action must configure message"
+PROMOTION_REQUIRED_ERROR = "promotion AI action must configure promotion"
 TEAM_RECOMMEND_MESSAGES_REQUIRED_ERROR = (
     "team_recommend AI action must configure messages"
 )
@@ -33,13 +29,12 @@ DEFAULT_AI_PROMPT = (
     "回答应简洁、友好、诚实；无法确认时直接说明不确定，不要编造。"
 )
 DEFAULT_AI_ADMIN_NOTICE_COOLDOWN_SECONDS = 600.0
-DEFAULT_FIRE_MANUAL_INTENT = (
-    "Judge whether the QQ group message explicitly asks for the Fire manual "
-    "entry, link, address, URL, download, or where to read it. Answer yes only "
-    "when the sender is requesting the manual link/入口/地址/下载. Answer no when "
-    "the message only mentions 手册 or 火火手册, discusses manual content, cites the "
-    "manual as a source, asks why it has not updated or cannot open, announces "
-    "or shares a manual release/link, or is unrelated to asking for the link."
+DEFAULT_TEAM_RECOMMEND_INTENT = (
+    "Judge whether the message means the sender wants to join, apply for, or find "
+    "a Seer team/guild. Answer yes only when the sender asks to join, asks whether "
+    "they can enter, or asks how to apply. Answer no when the message only queries "
+    "team data, discusses team resources, asks someone to buy resources, or casually "
+    "mentions teams."
 )
 DEFAULT_KEYWORD_INFO_PROMPT = (
     "You are IronsBot, a concise QQ group assistant.\n"
@@ -58,8 +53,7 @@ def builtin_ai_actions() -> dict[str, AiIntentAction]:
             feature="ai_intent_team_recommend",
             keywords=["战队"],
             action="team_recommend",
-            intent=DEFAULT_JOIN_TEAM_INTENT,
-            messages=list(DEFAULT_JOIN_TEAM_MESSAGES),
+            intent=DEFAULT_TEAM_RECOMMEND_INTENT,
             include_team_resource_notice=False,
         ),
         "keyword_info": AiIntentAction(
@@ -71,31 +65,51 @@ def builtin_ai_actions() -> dict[str, AiIntentAction]:
             ),
             reply_prompt=DEFAULT_KEYWORD_INFO_PROMPT,
         ),
-        "fire_manual": AiIntentAction(
-            id="fire_manual",
-            feature=FIRE_MANUAL_INTENT_FEATURE,
-            keywords=["手册"],
-            action="message",
-            intent=DEFAULT_FIRE_MANUAL_INTENT,
-            message=FIRE_MANUAL_LINK_MESSAGE,
-        ),
     }
 
 
 def default_ai_actions() -> dict[str, AiIntentAction]:
-    actions = builtin_ai_actions()
-    return {
-        "team_recommend": actions["team_recommend"],
-        "fire_manual": actions["fire_manual"],
-    }
+    return {}
+
+
+class AiProviderConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    api_key: str = Field(default="", exclude=True, repr=False)
+    base_url: str
+    models: list[str]
+    thinking: bool = False
+
+    @field_validator("base_url")
+    @classmethod
+    def normalize_base_url(cls, value: str) -> str:
+        base_url = value.strip().rstrip("/")
+        if not base_url:
+            raise ValueError("AI provider base_url must not be empty")  # noqa: TRY003
+        return base_url
+
+    @field_validator("models")
+    @classmethod
+    def normalize_models(cls, value: list[str]) -> list[str]:
+        models: list[str] = []
+        for index, raw_model in enumerate(value):
+            model = raw_model.strip()
+            if not model:
+                raise ValueError(  # noqa: TRY003
+                    f"AI provider models[{index}] must not be empty"
+                )
+            if model not in models:
+                models.append(model)
+        if not models:
+            raise ValueError("AI provider models must not be empty")  # noqa: TRY003
+        return models
 
 
 class AiConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    api_key: str = Field(default="", exclude=True, repr=False)
-    base_url: str = "https://api.deepseek.com"
-    model: str = "deepseek-v4-pro"
+    provider_order: list[str] = Field(default_factory=list)
+    providers: dict[str, AiProviderConfig] = Field(default_factory=dict)
     prompt: str = DEFAULT_AI_PROMPT
     history_turns: int = Field(default=6, ge=0, le=20)
     memory: bool = True
@@ -105,8 +119,6 @@ class AiConfig(BaseModel):
     timeout: float = Field(default=45.0, gt=0)
     max_tokens: int = Field(default=800, gt=0)
     temperature: float = Field(default=0.7, ge=0, le=2)
-    thinking: bool = False
-    waiting_notice: bool = False
     max_reply_chars: int = Field(default=1500, gt=0)
     admin_notice_cooldown_seconds: float = Field(
         default=DEFAULT_AI_ADMIN_NOTICE_COOLDOWN_SECONDS,
@@ -117,10 +129,37 @@ class AiConfig(BaseModel):
         default_factory=default_ai_actions
     )
 
-    @field_validator("base_url")
-    @classmethod
-    def normalize_base_url(cls, value: str) -> str:
-        return value.strip().rstrip("/")
+    @model_validator(mode="after")
+    def validate_providers(self) -> Self:
+        aliases = list(self.providers)
+        for alias in aliases:
+            if re.fullmatch(r"[a-z][a-z0-9_]*", alias) is None:
+                raise ValueError(  # noqa: TRY003
+                    "ai.providers aliases must use lowercase letters, digits, "
+                    "and underscores, starting with a letter"
+                )
+
+        if not self.provider_order:
+            self.provider_order = aliases
+        if len(self.provider_order) != len(set(self.provider_order)):
+            raise ValueError("ai.provider_order contains duplicates")  # noqa: TRY003
+        if set(self.provider_order) != set(aliases):
+            raise ValueError(  # noqa: TRY003
+                "ai.provider_order must contain every declared provider exactly once"
+            )
+        return self
+
+    @property
+    def configured_providers(self) -> tuple[tuple[str, AiProviderConfig], ...]:
+        return tuple(
+            (alias, self.providers[alias])
+            for alias in self.provider_order
+            if self.providers[alias].api_key.strip()
+        )
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.configured_providers)
 
     @field_validator("intent_actions", mode="before")
     @classmethod
@@ -166,10 +205,14 @@ def _validate_resolved_action(action: AiIntentAction) -> None:
             f"ai.intent_actions.{action.id}: {MESSAGE_REQUIRED_ERROR}"
         )
 
+    if action.action == "promotion" and not action.promotion.strip():
+        raise ValueError(  # noqa: TRY003
+            f"ai.intent_actions.{action.id}: {PROMOTION_REQUIRED_ERROR}"
+        )
+
     if action.action == "team_recommend" and not action.messages:
         raise ValueError(  # noqa: TRY003
-            f"ai.intent_actions.{action.id}: "
-            f"{TEAM_RECOMMEND_MESSAGES_REQUIRED_ERROR}"
+            f"ai.intent_actions.{action.id}: {TEAM_RECOMMEND_MESSAGES_REQUIRED_ERROR}"
         )
 
     if action.action == "ai_reply" and not action.reply_prompt.strip():

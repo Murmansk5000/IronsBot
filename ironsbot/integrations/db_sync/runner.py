@@ -13,6 +13,7 @@ import httpx
 from anyio import Path as AsyncPath
 from anyio import to_thread
 
+from ironsbot.core.time import now
 from ironsbot.integrations.db_sync.github_actions import (
     WorkflowRunResult,
     trigger_and_wait_workflow,
@@ -24,15 +25,29 @@ from ironsbot.integrations.db_sync.storage import (
     _fingerprint_content,
     _fingerprint_file,
     _normalize_fingerprint,
+    _valid_local_baseline,
+    _validate_fingerprint,
     _write_bytes_atomic,
+)
+from ironsbot.services.operations.data_update import (
+    DataUpdate,
+    DataVersion,
+    valid_official_version,
 )
 
 from . import formatting as sync_formatting
 from . import remote_build as sync_remote_build
+from .transport import (
+    download_response,
+    request_host,
+    retry_connection,
+    transport_summary,
+)
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Mapping
     from datetime import datetime
 
     from ironsbot.config.models.operations import DataSourceConfig
@@ -51,17 +66,21 @@ class DatabaseSync:
     fingerprints: dict[str, str] = field(default_factory=dict)
     last_sync_statuses: dict[str, SyncStatus] = field(default_factory=dict)
     remote_build_results: dict[str, WorkflowRunResult] = field(default_factory=dict)
+    describe_database: Callable[[str], DataVersion] | None = None
+    on_updated: Callable[[DataUpdate], Awaitable[None]] | None = None
+    _reported_updates: set[str] = field(default_factory=set)
     _sync_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     _sync_all_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def register(self, name: str, source: DataSourceConfig) -> None:
         if source.url:
             self.registered_syncs[name] = SyncEntry(
-                source.url,
-                source.interval_minutes,
-                self._fingerprint_getter(source.fingerprint_url),
-                source.local_path,
-                source.remote_build,
+                sync_url=source.url,
+                sync_interval_minutes=source.interval_minutes,
+                get_fingerprint=self._fingerprint_getter(source.fingerprint_url),
+                local_path=source.local_path,
+                remote_build=source.remote_build,
+                sync_interval_second=source.interval_second,
             )
             return
         self.registered_local_databases[name] = source.local_path
@@ -79,9 +98,9 @@ class DatabaseSync:
             if entry.remote_build is not None and entry.remote_build.enabled
         )
 
-    def schedules(self) -> tuple[tuple[str, int], ...]:
+    def schedules(self) -> tuple[tuple[str, int, int], ...]:
         return tuple(
-            (name, entry.sync_interval_minutes)
+            (name, entry.sync_interval_minutes, entry.sync_interval_second)
             for name, entry in self.registered_syncs.items()
         )
 
@@ -128,6 +147,7 @@ class DatabaseSync:
             )
             remote = VersionInfo()
             tmp_path: AsyncPath | None = None
+            previous = self._describe(name, local_before.fingerprint)
 
             try:
                 async with httpx.AsyncClient(
@@ -140,10 +160,13 @@ class DatabaseSync:
                             fingerprint = _normalize_fingerprint(
                                 await entry.get_fingerprint(client)
                             )
-                        except Exception:  # noqa: BLE001
+                        except Exception as error:  # noqa: BLE001
                             logger.warning(
-                                f"获取数据库 '{name}' 指纹失败，将继续执行同步",
-                                exc_info=True,
+                                "数据库 '%s' 指纹检查失败，将继续执行同步：%s",
+                                name,
+                                transport_summary(error)
+                                if isinstance(error, httpx.HTTPError)
+                                else type(error).__name__,
                             )
 
                     remote = VersionInfo(
@@ -177,13 +200,15 @@ class DatabaseSync:
 
                     logger.info(f"开始从 {entry.sync_url} 同步数据库 '{name}'...")
                     content = bytearray()
-                    async with client.stream("GET", entry.sync_url) as response:
+                    async with download_response(client, entry.sync_url) as response:
                         response.raise_for_status()
                         async for chunk in response.aiter_bytes(chunk_size=8192):
                             content.extend(chunk)
 
                 content_bytes = bytes(content)
                 content_fingerprint = _fingerprint_content(content_bytes)
+                if name == "seerapi":
+                    _validate_fingerprint(fingerprint, content_fingerprint)
                 download_directory: str | None = None
                 if self.cache_paths is not None:
                     downloads_path = self.cache_paths.downloads_dir()
@@ -197,6 +222,19 @@ class DatabaseSync:
                 tmp_path = AsyncPath(tmp_name)
                 await tmp_path.write_bytes(content_bytes)
                 self.databases.load_from_file(name, str(tmp_path))
+                notify_update = (
+                    name in {"seerapi", "aliases"}
+                    and self.on_updated is not None
+                    and entry.local_path is not None
+                    and local_before.fingerprint is not None
+                    and (
+                        name == "seerapi"
+                        or content_fingerprint != local_before.fingerprint
+                    )
+                    and await to_thread.run_sync(
+                        _valid_local_baseline, entry.local_path
+                    )
+                )
                 cache_saved, local_timestamp_after = await self._save_local_cache(
                     name,
                     entry,
@@ -220,9 +258,7 @@ class DatabaseSync:
                     local_before=local_before,
                     remote=remote,
                     message=(
-                        "已更新"
-                        if cache_saved
-                        else "已加载到内存，但本地缓存写入失败"
+                        "已更新" if cache_saved else "已加载到内存，但本地缓存写入失败"
                     ),
                 )
                 if local_timestamp_after is not None:
@@ -230,10 +266,40 @@ class DatabaseSync:
                         f"数据库 '{name}' 本地缓存写入时间: "
                         f"{local_timestamp_after.isoformat()}"
                     )
+                if notify_update and cache_saved and self.on_updated is not None:
+                    try:
+                        event = DataUpdate(
+                            source=name,
+                            before=previous,
+                            after=self._describe(name, content_fingerprint),
+                            completed_at=now(),
+                        )
+                        old, new = (
+                            event.before.official_version,
+                            event.after.official_version,
+                        )
+                        if name == "seerapi" and (
+                            old is None
+                            or new is None
+                            or not valid_official_version(old)
+                            or not valid_official_version(new)
+                        ):
+                            logger.info(
+                                "SeerAPI notice skipped: no valid official version pair"
+                            )
+                        elif name != "seerapi" or (
+                            old is not None and new is not None and new > old
+                        ):
+                            self._reported_updates.add(name)
+                            await self.on_updated(event)
+                    except Exception:
+                        logger.exception(
+                            "Data update notification failed: source=%s", name
+                        )
             except httpx.HTTPStatusError as error:
                 logger.warning(
                     f"数据库 '{name}' 同步失败（HTTP {error.response.status_code}）："
-                    f"{error.request.url}"
+                    f"host={request_host(error)}"
                 )
                 return self._fail(
                     name,
@@ -242,16 +308,20 @@ class DatabaseSync:
                     f"HTTP {error.response.status_code}",
                 )
             except httpx.TransportError as error:
-                message = f"{type(error).__name__}: {error}"
+                message = transport_summary(error)
                 logger.warning(f"数据库 '{name}' 同步失败（网络连接错误）：{message}")
                 return self._fail(name, local_before, remote, message)
             except httpx.HTTPError as error:
-                message = f"{type(error).__name__}: {error}"
+                message = transport_summary(error)
                 logger.warning(
                     f"数据库 '{name}' 同步失败（HTTP 客户端错误）：{message}"
                 )
                 return self._fail(name, local_before, remote, message)
-            except (OSError, ValueError):
+            except ValueError as error:
+                message = f"{type(error).__name__}: {error}".rstrip(": ")
+                logger.exception(f"数据库 '{name}' 同步失败（发布契约或导入错误）")
+                return self._fail(name, local_before, remote, message)
+            except OSError:
                 logger.exception(f"数据库 '{name}' 同步失败（文件或导入错误）")
                 return self._fail(name, local_before, remote, "文件或导入错误")
             else:
@@ -269,6 +339,22 @@ class DatabaseSync:
             return False
         return await self.sync_database(name)
 
+    async def check_all_databases(self) -> tuple[bool, dict[str, SyncStatus]]:
+        """Compare local files to remote fingerprints without downloading data."""
+
+        if self.is_running():
+            logger.info("database sync is running; skipping manual update check")
+            return False, {}
+        async with httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0, read=30.0),
+        ) as client:
+            statuses = {
+                name: await self._check_database_fingerprint(name, entry, client)
+                for name, entry in self.registered_syncs.items()
+            }
+        return True, statuses
+
     async def run_sync_all_databases(
         self,
         *,
@@ -282,9 +368,7 @@ class DatabaseSync:
 
         async with self._sync_all_lock:
             busy_names = [
-                name
-                for name in self.registered_syncs
-                if self._lock(name).locked()
+                name for name in self.registered_syncs if self._lock(name).locked()
             ]
             if busy_names:
                 logger.info(
@@ -349,12 +433,23 @@ class DatabaseSync:
     def format_sync_statuses(self, results: dict[str, bool]) -> str:
         return sync_formatting.format_sync_statuses(results, self.last_sync_statuses)
 
+    def format_sync_check_statuses(self, statuses: Mapping[str, object]) -> str:
+        return sync_formatting.format_sync_check_statuses(statuses)
+
     def format_sync_result_notice(
         self,
         results: dict[str, bool],
         *,
         title_prefix: str = "数据更新",
     ) -> str:
+        if title_prefix == "启动数据同步":
+            results = {
+                name: ok
+                for name, ok in results.items()
+                if name not in self._reported_updates
+            }
+            if not results:
+                return ""
         return sync_formatting.format_sync_result_notice(
             results,
             sync_statuses=self.last_sync_statuses,
@@ -369,8 +464,78 @@ class DatabaseSync:
             if ok and self.last_sync_statuses.get(name, SyncStatus(ok=True)).skipped
         ]
 
+    async def _check_database_fingerprint(
+        self,
+        name: str,
+        entry: SyncEntry,
+        client: httpx.AsyncClient,
+    ) -> SyncStatus:
+        local = VersionInfo(
+            fingerprint=(
+                _fingerprint_file(entry.local_path)
+                if entry.local_path is not None
+                else None
+            ),
+            timestamp=(
+                _file_timestamp(entry.local_path)
+                if entry.local_path is not None
+                else None
+            ),
+        )
+        if entry.get_fingerprint is None:
+            return SyncStatus(
+                ok=False,
+                local_before=local,
+                message="未配置远端指纹，无法进行只读更新检查",
+            )
+        try:
+            fingerprint = _normalize_fingerprint(await entry.get_fingerprint(client))
+        except Exception as error:  # noqa: BLE001 - check sources independently
+            logger.warning("could not check remote database fingerprint: %s", name)
+            return SyncStatus(
+                ok=False,
+                local_before=local,
+                message=(
+                    transport_summary(error)
+                    if isinstance(error, httpx.HTTPError)
+                    else type(error).__name__
+                ),
+            )
+        if fingerprint is None:
+            return SyncStatus(
+                ok=False,
+                local_before=local,
+                message="远端指纹为空或格式无效",
+            )
+        remote = VersionInfo(fingerprint=fingerprint)
+        return SyncStatus(
+            ok=True,
+            skipped=local.fingerprint == fingerprint,
+            local_before=local,
+            remote=remote,
+            message=(
+                "本地缓存与已发布数据一致"
+                if local.fingerprint == fingerprint
+                else "远端已发布新数据"
+            ),
+        )
+
     def _lock(self, name: str) -> asyncio.Lock:
         return self._sync_locks.setdefault(name, asyncio.Lock())
+
+    def _describe(self, name: str, fingerprint: str | None) -> DataVersion:
+        if self.describe_database is not None:
+            try:
+                description = self.describe_database(name)
+                if description.version != "unknown":
+                    return description
+            except Exception:  # noqa: BLE001 - optional metadata cannot block syncing
+                logger.warning(
+                    "Data version description unavailable: source=%s",
+                    name,
+                    exc_info=True,
+                )
+        return DataVersion(fingerprint[:12] if fingerprint else "未安装")
 
     @staticmethod
     def _fingerprint_getter(url: str) -> GetFingerprintFn | None:
@@ -378,7 +543,11 @@ class DatabaseSync:
             return None
 
         async def get_fingerprint(client: httpx.AsyncClient) -> str:
-            return (await client.get(url)).text
+            response = await retry_connection(
+                lambda: client.get(url), url=url, stage="fingerprint"
+            )
+            response.raise_for_status()
+            return response.text
 
         return get_fingerprint
 
@@ -397,9 +566,7 @@ class DatabaseSync:
             or not entry.local_path
         ):
             return False
-        logger.info(
-            f"数据库 '{name}' 本地缓存已是最新 ({fingerprint[:12]})，跳过下载"
-        )
+        logger.info(f"数据库 '{name}' 本地缓存已是最新 ({fingerprint[:12]})，跳过下载")
         self.databases.load_from_file(name, entry.local_path)
         self.fingerprints[name] = fingerprint
         self.last_sync_statuses[name] = SyncStatus(
@@ -424,9 +591,7 @@ class DatabaseSync:
             await to_thread.run_sync(_write_bytes_atomic, entry.local_path, content)
             return True, _file_timestamp(entry.local_path)
         except OSError:
-            logger.exception(
-                f"数据库 '{name}' 本地缓存写入失败: {entry.local_path}"
-            )
+            logger.exception(f"数据库 '{name}' 本地缓存写入失败: {entry.local_path}")
             return False, local.timestamp
 
     async def _sync_all(

@@ -8,6 +8,7 @@ from typing import NamedTuple, overload
 
 import httpx
 
+from ironsbot.core.platform import reference_digest
 from ironsbot.core.tasks import TaskSpawner
 from ironsbot.integrations.headless_seer.command_id import COMMAND_ID
 from ironsbot.integrations.headless_seer.core.connect import (
@@ -17,6 +18,9 @@ from ironsbot.integrations.headless_seer.core.connect import (
 )
 from ironsbot.integrations.headless_seer.packets.head import HeadInfo
 from ironsbot.integrations.headless_seer.packets.login import SessionPackct
+from ironsbot.integrations.headless_seer.packets.maintenance import (
+    decode_maintenance_notice,
+)
 from ironsbot.integrations.headless_seer.packets.peak import (
     DailyRankList,
     DailyRankParam,
@@ -34,7 +38,14 @@ from ironsbot.integrations.headless_seer.type_hint import (
 )
 from ironsbot.services.operations.headless import HeadlessStateNotifier
 from ironsbot.services.operations.headless_activity import HeadlessOperationTracker
-from ironsbot.services.operations.headless_errors import ClientNotInitializedError
+from ironsbot.services.operations.headless_errors import (
+    ClientNotInitializedError,
+    DisconnectedError,
+)
+from ironsbot.services.operations.headless_maintenance import (
+    HeadlessMaintenanceEvent,
+    HeadlessMaintenanceNotifier,
+)
 from ironsbot.services.seer.peak import (
     PEAK_PET_KEY_MAP,
     PEAK_SUIT_KEY_MAP,
@@ -91,6 +102,7 @@ class SeerGame:
         reconnect_delay_max: float = 120.0,
         request_interval_seconds: float = 0.0,
         state_notifier: HeadlessStateNotifier | None = None,
+        maintenance_notifier: HeadlessMaintenanceNotifier | None = None,
         operations: HeadlessOperationTracker,
         spawn: TaskSpawner,
     ) -> None:
@@ -106,11 +118,14 @@ class SeerGame:
         self._reconnect_delay_max = reconnect_delay_max
         self._request_interval_seconds = max(request_interval_seconds, 0.0)
         self._request_gate = asyncio.Lock()
+        self._somua_read_gate = asyncio.Lock()
+        self._somua_read_client: SeerEncryptConnect | None = None
         self._next_request_at = 0.0
         self._reconnect_task: asyncio.Task[None] | None = None
         self._shutdown_requested = False
         self._login_server_url: str = login_server_url
         self._state_notifier = state_notifier
+        self._maintenance_notifier = maintenance_notifier
         self.operations = operations
         self._spawn = spawn
 
@@ -145,11 +160,18 @@ class SeerGame:
         timeout: float | None = None,
     ) -> tuple[HeadInfo, SocketRecvPacketBody]:
         """发送封包并等待响应，自动附加 user_id。"""
+        if int(command_id) in {45965, 45969}:
+            await self._prepare_somua_read(timeout)
         async with self._request_gate:
             delay = self._next_request_at - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
             try:
+                if (
+                    int(command_id) in {45965, 45969}
+                    and self._somua_read_client is not self.client
+                ):
+                    raise DisconnectedError("苏摩查询排队期间连接已更换")
                 return await self.client.send_and_wait(
                     command_id,
                     self.user_id,
@@ -163,9 +185,23 @@ class SeerGame:
                     time.monotonic() + self._request_interval_seconds
                 )
 
+    async def _prepare_somua_read(self, timeout: float | None) -> None:
+        # The client reads the instance list before using public arena queries.
+        async with asyncio.timeout(
+            self._request_timeout_seconds if timeout is None else timeout
+        ):
+            async with self._somua_read_gate:
+                client = self.client
+                if self._somua_read_client is client:
+                    return
+                await self.send_and_wait(CommandID(45941), 0, timeout=timeout)
+                if self.client is not client:
+                    raise DisconnectedError("苏摩查询准备期间连接已更换")
+                self._somua_read_client = client
+
     async def _send_heartbeat(self) -> None:
         """心跳回调，由连接层周期性调用。"""
-        logger.debug(f"{self.user_id}：发送心跳包")
+        logger.debug("headless heartbeat: worker_ref=%s", self._worker_ref)
         with self.operations.track("心跳", source="无头心跳", background=True):
             await self.get_user_info(self.user_id)
 
@@ -183,9 +219,6 @@ class SeerGame:
             if self._impl is not None:
                 self._impl.disconnect()
                 self._impl = None
-
-            if await self._is_server_under_maintenance():
-                raise RuntimeError("服务器正在维护")
 
             address = await self._fetch_login_server_addr(self._login_server_url)
             login_client = await SeerConnect.new_client(*address, spawn=self._spawn)
@@ -230,6 +263,10 @@ class SeerGame:
                 on_disconnect=self._handle_disconnect,
                 request_context=self.operations.format_current,
             )
+            impl.event_listener.add_listener(
+                COMMAND_ID.SERVER_MAINTENANCE_NOTICE,
+                self._handle_maintenance_packet,
+            )
             try:
                 await impl.connect(ip, port)
                 await asyncio.sleep(5)
@@ -240,8 +277,12 @@ class SeerGame:
                 )
                 if len(res) == 0:
                     raise RuntimeError("登录失败，响应为空")
-            except BaseException as e:
-                logger.error(f"{self.user_id}：登录失败，原因 {e}")
+            except BaseException as error:
+                logger.error(
+                    "headless login failed: worker_ref=%s error_type=%s",
+                    self._worker_ref,
+                    type(error).__name__,
+                )
                 impl.disconnect()
                 raise
 
@@ -253,6 +294,35 @@ class SeerGame:
             self._impl = impl
             self._is_logged_in = True
             logger.info("成功进入游戏服务器")
+
+    def _handle_maintenance_packet(
+        self, _head: HeadInfo, body: SocketRecvPacketBody
+    ) -> None:
+        if self._shutdown_requested:
+            return
+        try:
+            if not isinstance(body, (bytes, bytearray)):
+                raise TypeError("unexpected maintenance payload type")
+            event = decode_maintenance_notice(body)
+        except (ValueError, TypeError):
+            logger.warning("headless maintenance payload rejected: command=41457")
+            return
+        logger.warning("headless maintenance received: command=41457")
+        if self._maintenance_notifier is not None:
+            coroutine = self._notify_maintenance(event)
+            try:
+                self._spawn(coroutine, name="headless-maintenance")
+            except Exception:
+                coroutine.close()
+                logger.exception("headless maintenance task scheduling failed")
+
+    async def _notify_maintenance(self, event: HeadlessMaintenanceEvent) -> None:
+        if self._shutdown_requested or self._maintenance_notifier is None:
+            return
+        try:
+            await self._maintenance_notifier(event)
+        except Exception:
+            logger.exception("headless maintenance observer failed")
 
     def logout(self) -> None:
         self._shutdown_requested = True
@@ -278,14 +348,14 @@ class SeerGame:
         if semantic:
             reason = f"{reason}\n对应语义请求：{semantic}"
         logger.warning(
-            "%s：连接已断开%s",
-            self.user_id,
+            "headless disconnected: worker_ref=%s%s",
+            self._worker_ref,
             f" ({operation})" if operation else "",
         )
         if request_history_log:
             logger.warning(
-                "%s：断线前实际封包历史：%s",
-                self.user_id,
+                "headless request history before disconnect: worker_ref=%s history=%s",
+                self._worker_ref,
                 request_history_log.replace("\n", "；"),
             )
         await self._notify_state(connected=False, reason=reason, source="无头连接")
@@ -294,7 +364,9 @@ class SeerGame:
 
     def _format_request_history(self, *, limit: int = 8) -> str:
         impl = self._impl
-        return impl.format_recent_request_history(limit=limit) if impl is not None else ""
+        return (
+            impl.format_recent_request_history(limit=limit) if impl is not None else ""
+        )
 
     async def _notify_state(
         self,
@@ -320,11 +392,14 @@ class SeerGame:
         if self._shutdown_requested or self._reconnect_retries == 0:
             return
         if self._reconnect_task is not None and not self._reconnect_task.done():
-            logger.debug(f"{self.user_id}：重连任务已在运行，跳过")
+            logger.debug(
+                "headless reconnect already active: worker_ref=%s",
+                self._worker_ref,
+            )
             return
         self._reconnect_task = self._spawn(
             self._auto_reconnect(),
-            name=f"headless-reconnect-{self.user_id}",
+            name=f"headless-reconnect-{self._worker_ref}",
         )
 
     async def _auto_reconnect(self) -> None:
@@ -341,8 +416,11 @@ class SeerGame:
             attempt += 1
             retries_label = "∞" if infinite else str(self._reconnect_retries)
             logger.info(
-                f"{self.user_id}：将在 {delay:.1f}s 后尝试重连 "
-                f"({attempt}/{retries_label})"
+                "headless reconnect scheduled: worker_ref=%s delay=%.1fs attempt=%s/%s",
+                self._worker_ref,
+                delay,
+                attempt,
+                retries_label,
             )
 
             try:
@@ -356,11 +434,17 @@ class SeerGame:
                 return
             except Exception:
                 logger.warning(
-                    f"{self.user_id}：重连失败 ({attempt}/{retries_label})",
+                    "headless reconnect failed: worker_ref=%s attempt=%s/%s",
+                    self._worker_ref,
+                    attempt,
+                    retries_label,
                     exc_info=True,
                 )
             else:
-                logger.info(f"{self.user_id}：重连成功")
+                logger.info(
+                    "headless reconnect succeeded: worker_ref=%s",
+                    self._worker_ref,
+                )
                 await self._notify_state(
                     connected=True,
                     reason="",
@@ -371,8 +455,14 @@ class SeerGame:
             delay = min(delay * 2, self._reconnect_delay_max)
 
         logger.error(
-            f"{self.user_id}：已达最大重试次数 ({self._reconnect_retries})，放弃重连"
+            "headless reconnect exhausted: worker_ref=%s retries=%s",
+            self._worker_ref,
+            self._reconnect_retries,
         )
+
+    @property
+    def _worker_ref(self) -> str:
+        return reference_digest(str(self.user_id))
 
     def _stop_reconnect(self) -> None:
         if self._reconnect_task is not None and not self._reconnect_task.done():
@@ -517,16 +607,6 @@ class SeerGame:
             return bytes.fromhex(session)
         except ValueError as exc:
             raise ValueError("session 格式错误") from exc
-
-    @staticmethod
-    async def _is_server_under_maintenance() -> bool:
-        """获取服务器停服维护公告文本，若没有则返回None，一般来说如果返回了文本则表示服务器正在维护"""
-        async with httpx.AsyncClient() as client:
-            resp = await client.get("https://unity-notice.61.com/unity_notice/")
-            resp.raise_for_status()
-            data = resp.json()
-
-        return any(item["type"] == 3 for item in data)
 
     @staticmethod
     def parse_jsonp(response_text: str, expected_callback: str | None = None) -> dict:

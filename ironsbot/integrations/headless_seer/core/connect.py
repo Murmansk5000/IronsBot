@@ -14,7 +14,7 @@ from typing import Any, Generic, TypeGuard, TypeVar, overload
 
 from typing_extensions import Self, TypeVarTuple, Unpack
 
-from ironsbot.core.tasks import TaskSpawner
+from ironsbot.core.tasks import TaskSpawner, check_request_start_deadline
 from ironsbot.services.operations.headless_errors import SocketRecvError
 
 from .. import decrypt
@@ -382,6 +382,7 @@ class AbstractSocketConnect(
     ) -> tuple[Unpack[_T_UnpackedType]]:
         """发送封包并等待对应 cmd_id 的响应，FIFO 顺序关联。"""
         async with self._request_lock:
+            check_request_start_deadline()
             future: asyncio.Future[tuple[Unpack[_T_UnpackedType]]] = (
                 self._loop.create_future()
             )
@@ -678,7 +679,12 @@ class SeerEncryptConnect(SeerConnect):
         length = len(body_bytes) + 4
         length_bytes = AS3ByteArray()
         length_bytes.write_uint32(length)
-        logger.debug(f"pack: head={head!r}, length={length}")
+        logger.debug(
+            "pack: cmd_id=%s result=%s length=%s",
+            head.cmd_id,
+            head.result,
+            length,
+        )
         return length_bytes + body_bytes
 
     def unpack(self, data: bytes) -> tuple[HeadInfo, SocketRecvPacketBody]:
@@ -692,7 +698,11 @@ class SeerEncryptConnect(SeerConnect):
             self._result = headinfo.result
 
         if headinfo.result >= 1000:
-            raise SocketRecvError(headinfo, f"请求失败：{headinfo.result}")
+            raise SocketRecvError(
+                headinfo.result,
+                command_id=int(headinfo.cmd_id),
+                message=f"请求失败：{headinfo.result}",
+            )
 
         body_bytes = data[self.HEAD_LENGTH :]
         if body_type := PACKET_BODY_TYPES.get(headinfo.cmd_id):

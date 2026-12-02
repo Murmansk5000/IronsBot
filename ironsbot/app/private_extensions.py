@@ -1,65 +1,57 @@
 # SPDX-License-Identifier: MIT
-"""Install and load validated private extension packages."""
+"""Install and validate private extension packages."""
 
 from __future__ import annotations
 
-import importlib
-import json
 import logging
 import re
 import shutil
 import sys
 import tarfile
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
+from importlib import import_module
+from importlib.metadata import EntryPoint
 from io import BytesIO
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 from uuid import uuid4
 
+import tomllib
+
+from ironsbot.app.application_logging import configure_extension_logging
+from ironsbot.app.extension_tool_install import (
+    ToolArchiveGateway,
+    install_tools,
+    installation_lock,
+)
+from ironsbot.core.plugin_install import PluginContribution
 from ironsbot.services.operations.docker_models import (
     DockerImageArchiveRequest,
     DockerRegistryCredentials,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterator
 
     from ironsbot.config.models.operations import (
         DockerUpdateConfig,
         PrivateExtensionsConfig,
     )
-    from ironsbot.config.player_accounts import PlayerAccountRegistry
-    from ironsbot.core.features import FeatureService
-    from ironsbot.integrations.scheduler.facade import SchedulerFacade
-    from ironsbot.runtime.cache_paths import CachePaths
-    from ironsbot.runtime.plugins import PluginContribution
-    from ironsbot.services.messaging.admin_notice import AdminNoticeService
+    from ironsbot.extensions.registration import ExtensionServices
     from ironsbot.services.operations.docker_models import DockerImageArchive
-    from ironsbot.services.operations.headless import HeadlessService
-    from ironsbot.services.operations.headless_session import HeadlessSessionFactory
-    from ironsbot.services.seer.data import SeerDataAccess
-    from ironsbot.services.seer.errors import ErrorMessageLookup
-    from ironsbot.services.seer.images import SeerImageSource
-    from ironsbot.services.seer.player_detail_extensions import (
-        PlayerDetailExtensionRegistry,
-    )
-    from ironsbot.services.seer.player_query_limits import PlayerQueryQuotaService
-    from ironsbot.services.seer.player_request_protection import (
-        PlayerRequestProtectionService,
-    )
-    from ironsbot.services.seer.render_cache import RenderCache
-    from ironsbot.services.seer.rendering import HtmlTemplateRenderer
-    from ironsbot.services.seer.resources import SeerQueryResources
 
 PRIVATE_EXTENSIONS_ROOT = "ironsbot_extensions"
-PRIVATE_EXTENSIONS_MANIFEST = "manifest.json"
+PRIVATE_EXTENSIONS_MANIFEST = "pyproject.toml"
 PRIVATE_EXTENSIONS_CURRENT_DIRECTORY = "current"
-PRIVATE_EXTENSIONS_SCHEMA_VERSION = 1
 MAX_PRIVATE_EXTENSION_ARCHIVE_BYTES = 16 * 1024 * 1024
-_EXTENSION_ID_PATTERN = re.compile(r"[a-z][a-z0-9_]*\Z")
+_DIRECTORY_MOVE_ATTEMPTS = 3
+_DIRECTORY_MOVE_RETRY_SECONDS = 0.1
 _PYTHON_MODULE_PATTERN = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\Z"
 )
+_PRIVATE_MODULE_PREFIX = "ironsbot_private_"
 logger = logging.getLogger(__name__)
 
 
@@ -67,7 +59,7 @@ class PrivateExtensionError(RuntimeError):
     pass
 
 
-class PrivateExtensionArtifactGateway(Protocol):
+class PrivateExtensionArtifactGateway(ToolArchiveGateway, Protocol):
     async def fetch_image_archive(
         self,
         request: DockerImageArchiveRequest,
@@ -75,39 +67,10 @@ class PrivateExtensionArtifactGateway(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
-class PrivateExtensionRuntime:
-    """Public dependencies intentionally exposed to trusted private plugins."""
+class PrivateExtensionManifest:
+    """Validated Python entry points, loaded only by explicit composition."""
 
-    features: FeatureService
-    seer: SeerQueryResources
-    headless: HeadlessService
-    headless_sessions: HeadlessSessionFactory
-    data: SeerDataAccess
-    images: SeerImageSource
-    render_cache: RenderCache
-    render_html: HtmlTemplateRenderer
-    error_message: ErrorMessageLookup
-    player_quotas: PlayerQueryQuotaService
-    player_requests: PlayerRequestProtectionService
-    player_details: PlayerDetailExtensionRegistry
-    scheduler: SchedulerFacade
-    admin_notices: AdminNoticeService
-    qq_state_path: Path
-    runtime_state_path: Path
-    cache_paths: CachePaths
-    player_accounts: PlayerAccountRegistry
-    settings: Mapping[str, Mapping[str, Any]]
-
-    def settings_for(self, extension_id: str) -> Mapping[str, Any]:
-        return self.settings.get(extension_id, {})
-
-
-@dataclass(frozen=True, slots=True)
-class PrivateExtensionEntry:
-    id: str
-    path: PurePosixPath
-    module: str
-    factory: str
+    entry_points: tuple[EntryPoint, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,21 +78,21 @@ class PrivateExtensionInstallResult:
     installed: bool
     message: str = ""
     image_id: str = ""
-    extension_ids: tuple[str, ...] = ()
+    entry_points: tuple[str, ...] = ()
 
 
 class PrivateExtensionCatalog:
-    """Validated package metadata plus controlled module loading."""
+    """Validated private manifest plus its temporary import root."""
 
     def __init__(
         self,
         root: Path | None,
-        entries: dict[str, PrivateExtensionEntry] | None = None,
+        manifest: PrivateExtensionManifest | None = None,
         *,
         reason: str = "",
     ) -> None:
         self._root = root
-        self._entries = entries or {}
+        self._manifest = manifest
         self._reason = reason
 
     @classmethod
@@ -142,91 +105,75 @@ class PrivateExtensionCatalog:
             return cls.unavailable("private extensions are disabled")
         root = Path(config.data_path) / PRIVATE_EXTENSIONS_CURRENT_DIRECTORY
         try:
-            entries = _load_manifest(root)
+            manifest = _load_manifest(root)
         except FileNotFoundError:
             return cls.unavailable("private extension package is not installed")
         except PrivateExtensionError as error:
             logger.warning("private extension package is invalid: %s", error)
             return cls.unavailable("private extension package is invalid")
-        return cls(root, entries)
+        return cls(root, manifest)
 
     @property
     def reason(self) -> str:
         return self._reason
 
     @property
-    def extension_ids(self) -> tuple[str, ...]:
-        return tuple(sorted(self._entries))
+    def entry_points(self) -> tuple[EntryPoint, ...]:
+        if self._manifest is None:
+            return ()
+        return self._manifest.entry_points
 
-    def load_plugin_contributions(
-        self,
-        runtime: PrivateExtensionRuntime,
+    def contributions(
+        self, services: ExtensionServices
     ) -> tuple[PluginContribution, ...]:
-        """Load contributions from the installed, validated extension package."""
+        """Call declared factories with typed capabilities, without import hooks."""
 
+        if self._root is None:
+            return ()
         contributions: list[PluginContribution] = []
-        for entry in self._entries.values():
-            factory = self._load_factory(entry)
-            if factory is None:
-                continue
-            try:
-                contribution = factory(runtime)
-            except Exception:  # noqa: BLE001 - optional code must not stop boot
-                logger.warning(
-                    "private extension factory failed: id=%s",
-                    entry.id,
-                    exc_info=True,
-                )
-                continue
-            from ironsbot.runtime.plugins import PluginContribution
-
-            if not isinstance(contribution, PluginContribution):
-                logger.warning(
-                    "private extension factory returned an invalid plugin: id=%s",
-                    entry.id,
-                )
-                continue
-            contributions.append(contribution)
+        with self.plugin_import_path():
+            for entry in self.entry_points:
+                configure_extension_logging(entry.module)
+                module = import_module(entry.module)
+                origin = getattr(module, "__file__", None)
+                if origin is None or not Path(origin).resolve().is_relative_to(
+                    self._root.resolve()
+                ):
+                    msg = (
+                        f"private extension module loaded outside package: {entry.name}"
+                    )
+                    raise PrivateExtensionError(msg)
+                factory = entry.load()
+                if not callable(factory):
+                    msg = f"private extension factory is not callable: {entry.name}"
+                    raise PrivateExtensionError(msg)
+                contribution = cast(
+                    "Callable[[ExtensionServices], PluginContribution]", factory
+                )(services)
+                if not isinstance(contribution, PluginContribution):
+                    msg = (
+                        f"private extension factory returned invalid data: {entry.name}"
+                    )
+                    raise PrivateExtensionError(msg)
+                contributions.append(contribution)
         return tuple(contributions)
 
-    def _load_factory(
-        self,
-        entry: PrivateExtensionEntry,
-    ) -> Callable[..., Any] | None:
+    @contextmanager
+    def plugin_import_path(self) -> Iterator[None]:
+        """Expose the package root only while explicit factories are loaded."""
+
         if self._root is None:
-            return None
-        source_root = self._root.joinpath(*entry.path.parts)
-        if not source_root.is_dir():
-            logger.warning(
-                "private extension source path is missing: id=%s path=%s",
-                entry.id,
-                source_root,
-            )
-            return None
-        source_root_text = str(source_root.resolve())
-        if source_root_text not in sys.path:
-            sys.path.insert(0, source_root_text)
-        importlib.invalidate_caches()
+            yield
+            return
+        root_text = str(self._root.resolve())
+        inserted = root_text not in sys.path
+        if inserted:
+            sys.path.insert(0, root_text)
         try:
-            imported = importlib.import_module(entry.module)
-        except Exception:  # noqa: BLE001 - optional extension must not stop boot
-            logger.warning(
-                "private extension import failed: id=%s module=%s",
-                entry.id,
-                entry.module,
-                exc_info=True,
-            )
-            return None
-        candidate = getattr(imported, entry.factory, None)
-        if not callable(candidate):
-            logger.warning(
-                "private extension factory is missing: id=%s module=%s factory=%s",
-                entry.id,
-                entry.module,
-                entry.factory,
-            )
-            return None
-        return cast("Callable[..., Any]", candidate)
+            yield
+        finally:
+            if inserted:
+                sys.path.remove(root_text)
 
 
 def load_private_extension_catalog(
@@ -238,7 +185,7 @@ def load_private_extension_catalog(
 
 
 class PrivateExtensionInstaller:
-    """Refresh a private package before the public NoneBot process starts."""
+    """Refresh a private package before the application starts."""
 
     def __init__(
         self,
@@ -265,10 +212,30 @@ class PrivateExtensionInstaller:
         )
         try:
             artifact = await self._docker.fetch_image_archive(request)
-            entries = install_private_extension_archive(
-                artifact.content,
-                Path(self._config.data_path),
-            )
+            if len(artifact.content) > MAX_PRIVATE_EXTENSION_ARCHIVE_BYTES:
+                msg = "private extension archive is too large"
+                raise PrivateExtensionError(msg)  # noqa: TRY301 - optional refresh boundary
+            root = Path(self._config.data_path)
+            async with installation_lock(root):
+                staging = root / f".staging-{uuid4().hex}"
+                try:
+                    _extract_private_extension_archive(artifact.content, staging)
+                    manifest = _load_manifest(staging)
+                    _validate_tool_probe(staging)
+                    await install_tools(
+                        staging,
+                        root,
+                        self._docker,
+                        DockerImageArchiveRequest(
+                            image=artifact.image.image_id,
+                            archive_path=request.archive_path,
+                            socket_path=request.socket_path,
+                            timeout_seconds=request.timeout_seconds,
+                        ),
+                    )
+                    _replace_current_extension_package(root, staging)
+                finally:
+                    shutil.rmtree(staging, ignore_errors=True)
         except Exception as error:  # noqa: BLE001 - optional package cannot block boot
             logger.warning(
                 "private extension refresh failed: image=%s error_type=%s error=%s",
@@ -280,17 +247,17 @@ class PrivateExtensionInstaller:
                 installed=False,
                 message="private extension refresh failed",
             )
-        extension_ids = tuple(sorted(entries))
+        entry_points = tuple(entry.value for entry in manifest.entry_points)
         logger.info(
-            "private extensions installed: image=%s image_id=%s extensions=%s",
+            "private extensions installed: image=%s image_id=%s plugins=%s",
             self._config.image,
             artifact.image.image_id[:19],
-            ",".join(extension_ids),
+            ",".join(entry_points),
         )
         return PrivateExtensionInstallResult(
             installed=True,
             image_id=artifact.image.image_id,
-            extension_ids=extension_ids,
+            entry_points=entry_points,
         )
 
 
@@ -307,7 +274,7 @@ def _registry_credentials(
 def install_private_extension_archive(
     content: bytes,
     destination_root: Path,
-) -> dict[str, PrivateExtensionEntry]:
+) -> PrivateExtensionManifest:
     """Safely install a package archive without replacing a valid old package."""
 
     if len(content) > MAX_PRIVATE_EXTENSION_ARCHIVE_BYTES:
@@ -317,12 +284,23 @@ def install_private_extension_archive(
     staging = destination_root / f".staging-{uuid4().hex}"
     try:
         _extract_private_extension_archive(content, staging)
-        entries = _load_manifest(staging)
+        manifest = _load_manifest(staging)
+        if (staging / "private-tools.json").exists():
+            msg = "native tools require the verified asynchronous installer"
+            raise PrivateExtensionError(msg)  # noqa: TRY301 - keep the old package
         _replace_current_extension_package(destination_root, staging)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    return entries
+    return manifest
+
+
+def _validate_tool_probe(root: Path) -> None:
+    from ironsbot.app.extension_tools import read_tool_spec
+
+    spec = read_tool_spec(root)
+    if spec is not None:
+        _validate_private_plugin_module(spec.probe_module, root)
 
 
 def _extract_private_extension_archive(content: bytes, destination: Path) -> None:
@@ -349,6 +327,9 @@ def _extract_private_extension_members(
         relative = _archive_member_relative_path(member.name)
         if relative is None:
             continue
+        if relative == PurePosixPath(".installed-tools.json"):
+            msg = "private extension archive cannot supply local tool activation state"
+            raise PrivateExtensionError(msg)
         if member.issym() or member.islnk() or member.isdev() or member.isfifo():
             msg = f"private extension archive contains unsafe entry: {member.name}"
             raise PrivateExtensionError(msg)
@@ -362,16 +343,10 @@ def _extract_private_extension_members(
             target.mkdir(parents=True, exist_ok=True)
             continue
         if not member.isfile():
-            msg = (
-                "private extension archive contains unsupported entry: "
-                f"{member.name}"
-            )
+            msg = f"private extension archive contains unsupported entry: {member.name}"
             raise PrivateExtensionError(msg)
         if target.exists():
-            msg = (
-                "private extension archive contains duplicate entry: "
-                f"{member.name}"
-            )
+            msg = f"private extension archive contains duplicate entry: {member.name}"
             raise PrivateExtensionError(msg)
         target.parent.mkdir(parents=True, exist_ok=True)
         source = archive.extractfile(member)
@@ -400,90 +375,62 @@ def _archive_member_relative_path(member_name: str) -> PurePosixPath | None:
     return PurePosixPath(*relative_parts)
 
 
-def _load_manifest(root: Path) -> dict[str, PrivateExtensionEntry]:
+def _load_manifest(root: Path) -> PrivateExtensionManifest:
     manifest_path = root / PRIVATE_EXTENSIONS_MANIFEST
     try:
-        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as error:
-        msg = "private extension manifest is not valid JSON"
+        payload = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as error:
+        msg = "private extension manifest is not valid TOML"
         raise PrivateExtensionError(msg) from error
+    return PrivateExtensionManifest(entry_points=_private_entry_points(payload, root))
+
+
+def _private_entry_points(payload: object, root: Path) -> tuple[EntryPoint, ...]:
     if not isinstance(payload, dict):
         msg = "private extension manifest must be an object"
         raise PrivateExtensionError(msg)
-    if payload.get("schema_version") != PRIVATE_EXTENSIONS_SCHEMA_VERSION:
-        msg = "private extension manifest has an unsupported schema version"
+    project = payload.get("project")
+    if not isinstance(project, dict):
+        msg = "private extension manifest has no project table"
         raise PrivateExtensionError(msg)
-    raw_extensions = payload.get("extensions")
-    if not isinstance(raw_extensions, list) or not raw_extensions:
-        msg = "private extension manifest has no extensions"
-        raise PrivateExtensionError(msg)
-
-    entries: dict[str, PrivateExtensionEntry] = {}
-    for raw_entry in raw_extensions:
-        entry = _parse_manifest_entry(raw_entry, root)
-        if entry.id in entries:
-            msg = f"private extension manifest repeats id: {entry.id}"
-            raise PrivateExtensionError(msg)
-        entries[entry.id] = entry
-    return entries
-
-
-def _parse_manifest_entry(  # noqa: C901 - explicit manifest diagnostics
-    raw_entry: object,
-    root: Path,
-) -> PrivateExtensionEntry:
-    if not isinstance(raw_entry, dict):
-        msg = "private extension manifest entry must be an object"
-        raise PrivateExtensionError(msg)
-    extension_id = raw_entry.get("id")
-    source_path = raw_entry.get("path")
-    module = raw_entry.get("module")
-    factory = raw_entry.get("factory")
-    if not isinstance(extension_id, str):
-        msg = "private extension manifest entry id must be a string"
-        raise PrivateExtensionError(msg)
-    if not isinstance(source_path, str):
-        msg = "private extension manifest entry path must be a string"
-        raise PrivateExtensionError(msg)
-    if not isinstance(module, str):
-        msg = "private extension manifest entry module must be a string"
-        raise PrivateExtensionError(msg)
-    if not isinstance(factory, str):
-        msg = "private extension manifest entry factory must be a string"
-        raise PrivateExtensionError(msg)
-    if not extension_id or not source_path or not module or not factory:
-        msg = "private extension manifest entry fields must be strings"
-        raise PrivateExtensionError(msg)
-    if not _EXTENSION_ID_PATTERN.fullmatch(extension_id):
-        msg = f"private extension id is invalid: {extension_id}"
-        raise PrivateExtensionError(msg)
-    if not (
-        _PYTHON_MODULE_PATTERN.fullmatch(module)
-        and _PYTHON_MODULE_PATTERN.fullmatch(factory)
-    ):
-        msg = f"private extension module contract is invalid: {extension_id}"
-        raise PrivateExtensionError(msg)
-    path = PurePosixPath(source_path)
-    if path.is_absolute() or not path.parts or any(
-        part in {"", ".", ".."} for part in path.parts
-    ):
-        msg = f"private extension path is invalid: {extension_id}"
-        raise PrivateExtensionError(msg)
-    resolved_source = root.joinpath(*path.parts)
-    try:
-        resolved_source.resolve().relative_to(root.resolve())
-    except ValueError as error:
-        msg = f"private extension path escapes package: {extension_id}"
-        raise PrivateExtensionError(msg) from error
-    if not resolved_source.is_dir():
-        msg = f"private extension path does not exist: {extension_id}"
-        raise PrivateExtensionError(msg)
-    return PrivateExtensionEntry(
-        id=extension_id,
-        path=path,
-        module=module,
-        factory=factory,
+    groups = project.get("entry-points")
+    raw_plugins = (
+        groups.get("ironsbot.extensions") if isinstance(groups, dict) else None
     )
+    if not isinstance(raw_plugins, dict) or not raw_plugins:
+        msg = "private extension manifest has no ironsbot.extensions entry-point table"
+        raise PrivateExtensionError(msg)
+
+    entries: list[EntryPoint] = []
+    for name, target in raw_plugins.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(target, str):
+            msg = "private extension entry points must map names to factory references"
+            raise PrivateExtensionError(msg)
+        module, separator, factory = target.partition(":")
+        if not separator or not factory.isidentifier():
+            msg = "private extension entry point must name one module:function"
+            raise PrivateExtensionError(msg)
+        _validate_private_plugin_module(module, root)
+        entries.append(EntryPoint(name=name, value=target, group="ironsbot.extensions"))
+    if len({entry.value for entry in entries}) != len(entries):
+        msg = "private extension manifest repeats a factory"
+        raise PrivateExtensionError(msg)
+    return tuple(entries)
+
+
+def _validate_private_plugin_module(module: object, root: Path) -> None:
+    if not isinstance(module, str) or not _PYTHON_MODULE_PATTERN.fullmatch(module):
+        msg = "private extension plugin module is invalid"
+        raise PrivateExtensionError(msg)
+    parts = module.split(".")
+    if not parts[0].startswith(_PRIVATE_MODULE_PREFIX):
+        msg = f"private extension plugin module is outside its package: {module}"
+        raise PrivateExtensionError(msg)
+    module_file = root.joinpath(*parts).with_suffix(".py")
+    package_file = root.joinpath(*parts, "__init__.py")
+    if not module_file.is_file() and not package_file.is_file():
+        msg = f"private extension plugin module does not exist: {module}"
+        raise PrivateExtensionError(msg)
 
 
 def _replace_current_extension_package(destination_root: Path, staging: Path) -> None:
@@ -492,13 +439,34 @@ def _replace_current_extension_package(destination_root: Path, staging: Path) ->
     moved_current = False
     try:
         if current.exists():
-            current.replace(previous)
+            _move_extension_directory(current, previous)
             moved_current = True
-        staging.replace(current)
+        _move_extension_directory(staging, current)
     except Exception:
-        if moved_current and previous.exists() and not current.exists():
-            previous.replace(current)
+        if moved_current:
+            try:
+                _move_extension_directory(previous, current)
+            except OSError as error:
+                msg = (
+                    "private extension rollback failed; "
+                    f"valid package retained at {previous}"
+                )
+                raise PrivateExtensionError(msg) from error
         raise
-    finally:
+    else:
         if previous.exists():
             shutil.rmtree(previous, ignore_errors=True)
+
+
+def _move_extension_directory(source: Path, destination: Path) -> None:
+    """Retry temporary file locks without exposing a partially copied package."""
+
+    for attempt in range(_DIRECTORY_MOVE_ATTEMPTS):
+        try:
+            source.rename(destination)
+        except PermissionError:  # noqa: PERF203 - bounded filesystem retry
+            if attempt == _DIRECTORY_MOVE_ATTEMPTS - 1:
+                raise
+            time.sleep(_DIRECTORY_MOVE_RETRY_SECONDS)
+        else:
+            return

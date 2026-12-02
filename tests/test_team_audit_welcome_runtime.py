@@ -58,10 +58,10 @@ class FakeStore:
     reminder: TeamAuditPendingReminder | None = None
     cleared: bool = False
 
-    def save(self, reminder: TeamAuditPendingReminder) -> None:
+    async def save(self, reminder: TeamAuditPendingReminder) -> None:
         self.reminder = reminder
 
-    def get(
+    async def get(
         self,
         conversation: ConversationRef,
         actor: ActorRef,
@@ -69,13 +69,20 @@ class FakeStore:
         assert (conversation, actor) == (CONVERSATION, ACTOR)
         return self.reminder
 
-    def list_all(self) -> list[TeamAuditPendingReminder]:
+    async def list_all(self) -> list[TeamAuditPendingReminder]:
         return [self.reminder] if self.reminder is not None else []
 
-    def clear(self, conversation: ConversationRef, actor: ActorRef) -> None:
-        assert (conversation, actor) == (CONVERSATION, ACTOR)
-        self.cleared = True
-        self.reminder = None
+    async def transition(
+        self,
+        expected: TeamAuditPendingReminder,
+        *,
+        replacement: TeamAuditPendingReminder | None = None,
+    ) -> bool:
+        if self.reminder != expected:
+            return False
+        self.cleared = replacement is None
+        self.reminder = replacement
+        return True
 
 
 @dataclass
@@ -214,10 +221,11 @@ def test_start_team_audit_followups_registers_scan() -> None:
     assert scheduler.jobs == [
         {
             "func": service.schedule_pending,
-            "trigger": "interval",
+            "trigger": "cron",
             "id": "team_audit_followup_scan",
             "replace_existing": True,
-            "minutes": FOLLOWUP_SCAN_INTERVAL_MINUTES,
+            "minute": f"*/{FOLLOWUP_SCAN_INTERVAL_MINUTES}",
+            "second": 0,
             "args": [scheduler],
         }
     ]
@@ -242,6 +250,27 @@ def test_team_audit_welcome_sends_mention_and_schedules_followup() -> None:
     assert messenger.sent[0][1].parts[0].actor == ACTOR
     assert store.reminder is not None
     assert scheduler.jobs[0]["func"] == service.send_followup
+
+
+def test_team_audit_welcome_failure_redacts_transport_ids(caplog: Any) -> None:
+    scheduler = FakeScheduler()
+    service, _, _, _ = _service(
+        _config(),
+        conditions=_ServiceConditions(delivered=False),
+    )
+
+    asyncio.run(
+        service.welcome(
+            conversation=CONVERSATION,
+            actor=ACTOR,
+            joined_at=JOINED_AT,
+            scheduler=scheduler,
+        )
+    )
+
+    assert "team audit welcome send failed" in caplog.text
+    assert GROUP_ID not in caplog.text
+    assert USER_ID not in caplog.text
 
 
 def test_team_audit_followup_uses_platform_messenger() -> None:

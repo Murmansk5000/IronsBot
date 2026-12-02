@@ -10,16 +10,24 @@ from ironsbot.core.selection import (
     format_selection_menu,
 )
 from ironsbot.services.messaging.subscriptions import (
+    CRON_TIME_PREFERENCE,
     PushSubscriptionOption,
     PushSubscriptionRepository,
-    PushTargetType,
     ScheduledPushTask,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from ironsbot.core.platform import ConversationKind, ConversationRef
+
 READONLY_SELECTION_FOOTER = "✅ 已订阅 · ❌ 已退订，普通群员仅可查看 · 输入 0 退出"
+
+
+def push_subscription_command_texts(
+    commands: Sequence[str], restore_commands: Sequence[str]
+) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(("推送管理", *commands, *restore_commands)))
 
 
 class ScheduledPushKeyError(ValueError):
@@ -29,18 +37,34 @@ class ScheduledPushKeyError(ValueError):
 
 
 def schedule_key(index: int, task: ScheduledPushTask) -> str:
-    raw_id = task.id.strip()
+    raw_id = (getattr(task, "subscription_id", "") or task.id).strip()
     if not raw_id:
         raise ScheduledPushKeyError.missing_id(index)
     return raw_id
 
 
-def schedule_label(index: int, task: ScheduledPushTask) -> str:
+def timed_subscription_label(
+    name: str,
+    time: str,
+    *,
+    day_of_week: str | None = None,
+    timezone: str | None = None,
+) -> str:
+    schedule = f"{day_of_week or '每日'} {time}"
+    if timezone and timezone != "Asia/Shanghai":
+        schedule = f"{schedule}，{timezone}"
+    return f"{name}（{schedule}）"
+
+
+def schedule_label(
+    index: int, task: ScheduledPushTask, *, effective_time: str | None = None
+) -> str:
     name = _schedule_display_name(index, task)
-    time_label = task.time
-    if task.day_of_week:
-        time_label = f"{task.day_of_week} {time_label}"
-    return f"{name}（{time_label}）"
+    return timed_subscription_label(
+        name,
+        effective_time or task.time,
+        day_of_week=task.day_of_week,
+    )
 
 
 def _schedule_display_name(index: int, task: ScheduledPushTask) -> str:
@@ -48,7 +72,14 @@ def _schedule_display_name(index: int, task: ScheduledPushTask) -> str:
     if configured_name:
         return configured_name
 
-    message_name = _schedule_display_name_from_message(task.message)
+    message_name = next(
+        (
+            name
+            for message in task.messages
+            if (name := _schedule_display_name_from_message(message))
+        ),
+        "",
+    )
     if message_name:
         return message_name
 
@@ -73,7 +104,7 @@ def _schedule_display_name_from_feature(
 ) -> str:
     feature_names = {
         "text_push": "定时文本推送",
-        "web_activity_push": "游戏外活动推送",
+        "web_activity": "游戏外活动推送",
     }
     if task.feature in feature_names:
         return feature_names[task.feature]
@@ -82,25 +113,32 @@ def _schedule_display_name_from_feature(
 
 def build_schedule_subscription_options(
     *,
-    target_type: PushTargetType,
-    target_id: int,
+    conversation: ConversationRef,
     tasks: Sequence[ScheduledPushTask],
-    eligible_target_ids_for_feature: dict[str, set[int]],
+    eligible_conversations_for_feature: dict[str, set[ConversationRef]],
     store: PushSubscriptionRepository,
 ) -> list[PushSubscriptionOption]:
-    unsubscribed = store.target_unsubscribed_keys(target_type, target_id)
+    unsubscribed = store.unsubscribed_keys(conversation)
     options: list[PushSubscriptionOption] = []
 
     for index, task in enumerate(tasks, start=1):
         if not task.enabled:
             continue
-        if target_id not in eligible_target_ids_for_feature.get(task.feature, set()):
+        if conversation not in eligible_conversations_for_feature.get(
+            task.feature,
+            set(),
+        ):
             continue
 
         key = schedule_key(index, task)
         is_unsubscribed = key in unsubscribed
 
-        label = schedule_label(index, task)
+        effective_time = store.get_time_preference(
+            conversation,
+            key,
+            CRON_TIME_PREFERENCE,
+        )
+        label = schedule_label(index, task, effective_time=effective_time)
         options.append(
             PushSubscriptionOption(
                 key=key,
@@ -118,12 +156,17 @@ def build_push_subscription_menu(
     title: str,
     options: Sequence[PushSubscriptionOption],
     read_only: bool = False,
+    conversation_kind: ConversationKind = "group",
 ) -> str:
     return format_selection_menu(
         title=title,
         items=tuple(
             SelectionMenuItem(
-                label=option.label,
+                label=(
+                    f"{option.label}（仅超管可修改）"
+                    if option.requires_superuser(conversation_kind)
+                    else option.label
+                ),
                 prefix="❌" if option.unsubscribed else "✅",
             )
             for option in options

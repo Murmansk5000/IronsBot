@@ -1,24 +1,23 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 
 from ironsbot.state_migration import StateMigrationError, migrate_state_databases
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 LEGACY_PRIVATE_UNSUBSCRIPTION_COUNT = 2
 
 
 def _execute(path: Path, statements: tuple[str, ...]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection:
         for statement in statements:
             connection.execute(statement)
+        connection.commit()
 
 
 def _seed_legacy_state(root: Path) -> None:
@@ -220,10 +219,10 @@ def test_state_migration_applies_and_archives_legacy_files(tmp_path: Path) -> No
     with sqlite3.connect(qq_state) as connection:
         assert connection.execute(
             """
-            SELECT actor_platform, actor_kind, actor_id, actor_scope_id, player_id
+            SELECT principal_kind, principal_id, player_id
             FROM player_bindings
             """
-        ).fetchall() == [("onebot", "user", "1234567890", "", 812345678)]
+        ).fetchall() == [("qq", "1234567890", 812345678)]
         assert connection.execute(
             "SELECT player_id, player_nick FROM player_bindings"
         ).fetchall() == [(812345678, "示例玩家")]
@@ -236,11 +235,36 @@ def test_state_migration_applies_and_archives_legacy_files(tmp_path: Path) -> No
         ]
         assert connection.execute(
             """
-            SELECT conversation_id, team_id, actor_id, position
+            SELECT principal_kind, principal_id, team_id, actor_id, position
             FROM team_resource_subscription_mentions
             ORDER BY position
             """
-        ).fetchall() == [("2001", 3001, "1001", 0), ("2001", 3001, "1002", 1)]
+        ).fetchall() == [
+            ("qq_group", "2001", 3001, "1001", 0),
+            ("qq_group", "2001", 3001, "1002", 1),
+        ]
+        assert connection.execute(
+            """
+            SELECT principal_kind, principal_id, team_id, handled_by_id,
+                   accepted, updated_at
+            FROM team_resource_subscription_prompts
+            """
+        ).fetchall() == [
+            (
+                "qq_group",
+                "2001",
+                3001,
+                "1002",
+                1,
+                "2026-08-04T00:01:00Z",
+            )
+        ]
+        assert connection.execute(
+            """
+            SELECT principal_kind, principal_id, team_id, actor_id
+            FROM team_resource_private_subscriptions
+            """
+        ).fetchall() == [("qq", "1001", 3001, "1001")]
         namespaces = {
             str(row[0])
             for row in connection.execute(
@@ -304,3 +328,36 @@ def test_state_migration_rejects_unrelated_existing_targets(tmp_path: Path) -> N
 
     with pytest.raises(StateMigrationError, match="migration namespaces"):
         migrate_state_databases(data_root=data_root)
+
+
+def test_legacy_cleanup_failure_restores_sources_and_removes_new_targets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_root = tmp_path / "data"
+    _seed_legacy_state(data_root)
+    originals = {path: path.read_bytes() for path in data_root.rglob("*.sqlite")}
+    fail_path = data_root / "messaging/push_unsubscriptions.sqlite"
+    original_unlink = Path.unlink
+    already_removed: list[Path] = []
+
+    def fail_legacy_delete(path: Path, *, missing_ok: bool = False) -> None:
+        if path == fail_path:
+            assert already_removed
+            raise PermissionError
+        if path in originals:
+            already_removed.append(path)
+        original_unlink(path, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_legacy_delete)
+        with pytest.raises(PermissionError):
+            migrate_state_databases(data_root=data_root, apply=True)
+
+    assert already_removed
+    for path, original in originals.items():
+        assert path.read_bytes() == original
+    assert not (data_root / "state/qq_state.sqlite").exists()
+    assert not (data_root / "state/runtime_state.sqlite").exists()
+    assert list(data_root.glob("state-migration-backups/*/manifest.json"))
+    assert migrate_state_databases(data_root=data_root, apply=True).applied
