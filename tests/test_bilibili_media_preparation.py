@@ -54,7 +54,43 @@ def ledger_at(path: Path) -> SqliteDynamicDeliveryLedger:
 
 
 def render(image_bytes: Sequence[bytes], **_kwargs: Any) -> bytes:
-    return b"collage:" + b"".join(image_bytes)
+    del image_bytes
+    return b"collage"
+
+
+@pytest.mark.asyncio
+async def test_larger_collage_freezes_originals_in_order(tmp_path: Path) -> None:
+    ledger = ledger_at(tmp_path / "ledger.sqlite")
+    originals = {url: f"original:{i}".encode() for i, url in enumerate(_URLS)}
+
+    async def fetch(url: str, _limit: int) -> bytes:
+        return originals[url]
+
+    def inflate(image_bytes: Sequence[bytes], **_kwargs: Any) -> bytes:
+        return b"larger:" + b"".join(image_bytes)
+
+    service = ImageCollageService(fetch, inflate)
+    result = await prepare_shared_media(item(), "1", service, ledger, combine=True)
+    assert result is not None
+    assert tuple(
+        part.content for part in result.parts if isinstance(part, BinaryImagePart)
+    ) == tuple(originals.values())
+
+    def unexpected_render(image_bytes: Sequence[bytes], **_kwargs: Any) -> bytes:
+        del image_bytes
+        pytest.fail("a previously frozen media plan must not be rendered again")
+
+    reopened = SqliteDynamicDeliveryLedger(ledger.path)
+    assert (
+        await prepare_shared_media(
+            item(),
+            "1",
+            ImageCollageService(fetch, unexpected_render),
+            reopened,
+            combine=True,
+        )
+        == result
+    )
 
 
 @pytest.mark.asyncio

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from ironsbot.core.delivery_attempt import controlled_delivery, delivery_progress
 from ironsbot.core.failure_text import safe_platform_message
 from ironsbot.core.outbound import DeliveryFailureKind, SendResult
 from ironsbot.integrations.qq_official.delivery_diagnostics import QQDeliveryPhaseError
@@ -22,6 +23,7 @@ _HTTP_CLIENT_ERROR_STATUS = 400
 _HTTP_SERVER_ERROR_STATUS = 500
 _HTTP_TOO_MANY_REQUESTS_STATUS = 429
 _RETRYABLE_API_CODES = frozenset({"40093001"})
+_UPLOAD_COMPLETION_TIMEOUT_CODE = "850027"
 
 
 class QQOfficialApiError(RuntimeError):
@@ -87,6 +89,23 @@ class QQOfficialHttpClient:
         )
 
 
+def _upload_completion_timeout_kind(
+    error: QQDeliveryPhaseError,
+) -> DeliveryFailureKind | None:
+    if (
+        not controlled_delivery.get()
+        or error.phase != "upload_complete"
+        or error.api_code != _UPLOAD_COMPLETION_TIMEOUT_CODE
+        or (progress := delivery_progress.get()) is None
+    ):
+        return None
+    if progress.safe_to_retry:
+        return DeliveryFailureKind.RETRYABLE
+    if progress.may_have_submitted:
+        return DeliveryFailureKind.UNCERTAIN
+    return None
+
+
 def qq_official_exception_result(error: Exception) -> SendResult:
     if isinstance(error, QQDeliveryPhaseError):
         api_error = _find_api_error(error)
@@ -131,7 +150,7 @@ def qq_official_exception_result(error: Exception) -> SendResult:
             error_code=f"{error.phase}:{error.api_code or error.original_type}",
             error_message=str(error),
             trace_id=error.trace_id,
-            failure_kind=kind,
+            failure_kind=_upload_completion_timeout_kind(error) or kind,
             failure_phase=error.phase,
             http_status=error.http_status,
             request_method=error.request_method,

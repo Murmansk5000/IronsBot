@@ -608,7 +608,14 @@ class SqliteDynamicDeliveryLedger(ConversationQueueStore):
             )
             return decode_media(payload, self.media_root)
 
-    def image_units(self, dynamic_id: str, target: ConversationRef, count: int) -> bool:
+    def image_units(
+        self,
+        dynamic_id: str,
+        target: ConversationRef,
+        count: int,
+        *,
+        separate_upload_budget: bool = False,
+    ) -> bool:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             # Preparation is proven not to have submitted a chat message.
@@ -641,6 +648,8 @@ class SqliteDynamicDeliveryLedger(ConversationQueueStore):
                     "VALUES (?,?,?,'pending',1)",
                     (dynamic_id, self._target(target), f"image:{index + 1}"),
                 )
+            if separate_upload_budget:
+                return True
             db.execute(
                 "UPDATE stages SET started_at=(SELECT started_at FROM stages AS p "
                 "WHERE p.dynamic_id=stages.dynamic_id AND p.target=stages.target "

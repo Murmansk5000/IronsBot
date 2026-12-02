@@ -153,7 +153,12 @@ class DynamicDeliveryLedger(Protocol):
         self, dynamic_id: str, message: OutboundMessage | None
     ) -> OutboundMessage | None: ...
     def image_units(
-        self, dynamic_id: str, target: ConversationRef, count: int
+        self,
+        dynamic_id: str,
+        target: ConversationRef,
+        count: int,
+        *,
+        separate_upload_budget: bool = False,
     ) -> bool: ...
     def fail_media(
         self, dynamic_id: str, target: ConversationRef, result: SendResult
