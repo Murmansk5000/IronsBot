@@ -52,10 +52,11 @@ def present_pet_info(
 ) -> PetInfoRenderDocument:
     """Create a template-ready document without ORM, I/O, or current time."""
     item_icons = assets.item_icon_by_id
+    effect_icons = assets.special_effect_icon_by_key
     activation_items = {
         item.id: _item_view(item, item_icons) for item in snapshot.activation_items
     }
-    special_effects = _special_effect_views(snapshot)
+    special_effects = _special_effect_views(snapshot, effect_icons)
     effect_colors = {
         effect["name"]: color
         for effect in special_effects
@@ -179,6 +180,7 @@ def _special_effect_order(effect: SpecialEffectDict) -> bool:
 
 def _special_effect_views(
     snapshot: PetInfoSnapshot,
+    icons: Mapping[tuple[str, str], bytes],
 ) -> list[SpecialEffectDict]:
     effects = [
         SpecialEffectDict(
@@ -188,7 +190,11 @@ def _special_effect_views(
             related=bool(effect.parent_effect_keys),
             glossary_id=effect.glossary_id,
             status_id=effect.status_id,
-            icons=(),
+            icons=tuple(
+                _data_uri(icons[ref])
+                for ref in dict.fromkeys(effect.icon_references)
+                if ref in icons
+            ),
         )
         for effect in snapshot.display.special_effects
     ]

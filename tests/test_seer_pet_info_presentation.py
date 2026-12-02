@@ -197,6 +197,89 @@ def _assets() -> PetInfoAssets:
     )
 
 
+def test_published_variant_icon_overrides_parent_without_adding_effects() -> None:
+    snapshot = _snapshot()
+    snapshot = replace(
+        snapshot,
+        display=replace(
+            snapshot.display,
+            special_effects=(
+                PetSpecialEffectView(
+                    "冥妖之悼", "第一条", 544, None, (), (("sign_buff", "191_1"),)
+                ),
+                PetSpecialEffectView(
+                    "幽迹之秘", "第二条", 545, None, (), (("sign_buff", "191_2"),)
+                ),
+            ),
+        ),
+    )
+    assets = replace(
+        _assets(),
+        special_effect_icons=(
+            (("sign_buff", "191_1"), b"first"),
+            (("sign_buff", "191_2"), b"second"),
+        ),
+    )
+
+    effects = cast(
+        "tuple[dict[str, Any], ...]",
+        present_pet_info(snapshot, assets).templates["special_effects"],
+    )
+
+    assert [effect["name"] for effect in effects] == ["冥妖之悼", "幽迹之秘"]
+    assert [effect["icons"] for effect in effects] == [
+        ("data:image/png;base64,Zmlyc3Q=",),
+        ("data:image/png;base64,c2Vjb25k",),
+    ]
+
+
+def test_icon_kinds_with_same_key_stay_separate() -> None:
+    snapshot = _snapshot()
+    snapshot = replace(
+        snapshot,
+        display=replace(
+            snapshot.display,
+            special_effects=(
+                PetSpecialEffectView(
+                    "词条", "说明", 1, None, (), (("abnormal", "137"),)
+                ),
+                PetSpecialEffectView(
+                    "状态",
+                    "说明",
+                    None,
+                    137,
+                    ("客户端效果面板",),
+                    (("sign_buff", "137"),),
+                ),
+                PetSpecialEffectView("待确认", "保留文字", None, 137, ()),
+            ),
+        ),
+    )
+    assets = replace(
+        _assets(),
+        special_effect_icons=(
+            (("abnormal", "137"), b"glossary"),
+            (("sign_buff", "137"), b"status"),
+        ),
+    )
+    context = present_pet_info(snapshot, assets).templates
+    effects = cast("tuple[dict[str, Any], ...]", context["special_effects"])
+    assert {effect["name"]: effect["icons"] for effect in effects} == {
+        "词条": ("data:image/png;base64,Z2xvc3Nhcnk=",),
+        "状态": ("data:image/png;base64,c3RhdHVz",),
+        "待确认": (),
+    }
+    assert next(effect["desc"] for effect in effects if effect["name"] == "待确认") == (
+        "保留文字"
+    )
+    environment = Environment(
+        loader=FileSystemLoader([CUSTOM_PET_INFO_TEMPLATE_PATH, SHARED_TEMPLATE_PATH])
+    )
+    html = environment.get_template("template.html.j2").render(**context)
+    assert '<div class="sec-title">专属效果</div>' in html
+    assert "客户端效果面板" not in html
+
+
 def test_flat_effect_list_keeps_shared_children_and_cycles_once() -> None:
     snapshot = _snapshot()
     facts = (

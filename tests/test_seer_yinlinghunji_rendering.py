@@ -87,7 +87,7 @@ def _snapshot() -> PetInfoSnapshot:
     )
 
 
-@pytest.mark.parametrize("effect_icons_available", [False])
+@pytest.mark.parametrize("effect_icons_available", [True, False])
 def test_real_yinlinghunji_skill_soulmark_and_exclusive_effect_rendering(
     *,
     effect_icons_available: bool,

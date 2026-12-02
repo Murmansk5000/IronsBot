@@ -105,6 +105,15 @@ async def _load_assets(
     )
     mintmark_ids = tuple(mintmark.id for mintmark in snapshot.skill_mintmarks)
     item_ids = _item_ids(snapshot)
+    effect_icon_keys = tuple(
+        sorted(
+            {
+                ref
+                for effect in snapshot.display.special_effects
+                for ref in effect.icon_references
+            }
+        )
+    )
     soulmark_icons = snapshot.display.soulmark_icon_by_id
     soulmark_icon_ids = tuple(
         sorted({icon.icon_id for icon in soulmark_icons.values() if icon.icon_id > 0})
@@ -130,6 +139,10 @@ async def _load_assets(
         ),
         *(_load_render_asset(images, "item", str(item_id)) for item_id in item_ids),
         *(
+            _load_optional_effect_icon(images, kind, key)
+            for kind, key in effect_icon_keys
+        ),
+        *(
             _load_soulmark_icon_asset(images, icon_id, fallback_icons.get(icon_id))
             for icon_id in soulmark_icon_ids
         ),
@@ -138,7 +151,8 @@ async def _load_assets(
     prop_offset = type_offset + len(type_ids)
     mintmark_offset = prop_offset + 1
     item_offset = mintmark_offset + len(mintmark_ids)
-    soulmark_offset = item_offset + len(item_ids)
+    effect_offset = item_offset + len(item_ids)
+    soulmark_offset = effect_offset + len(effect_icon_keys)
     unity_soulmark_icons = {
         icon_id: requested[soulmark_offset + index]
         for index, icon_id in enumerate(soulmark_icon_ids)
@@ -170,7 +184,11 @@ async def _load_assets(
             (item_id, requested[item_offset + index].data)
             for index, item_id in enumerate(item_ids)
         ),
-        special_effect_icons=(),
+        special_effect_icons=tuple(
+            (key, result.data)
+            for index, key in enumerate(effect_icon_keys)
+            if (result := requested[effect_offset + index]).error is None
+        ),
         soulmark_icons=display_soulmark_icons,
     )
     failures = tuple(result for result in requested if result.error is not None)
@@ -244,6 +262,24 @@ async def _load_render_asset(
         if asset_error is not error:
             asset_error.__cause__ = error
         return _LoadedRenderAsset(kind, key, placeholder_image(kind), asset_error)
+    return _LoadedRenderAsset(kind, key, data)
+
+
+async def _load_optional_effect_icon(
+    images: SeerImageSource,
+    kind: ImageKind,
+    key: str,
+) -> _LoadedRenderAsset:
+    try:
+        data = await images.fetch(kind, key, fallback=False)
+    except ImageSourceError as error:
+        logger.warning(
+            "pet special-effect icon unavailable: kind=%s key=%s error_type=%s",
+            kind,
+            key,
+            type(error).__name__,
+        )
+        return _LoadedRenderAsset(kind, key, b"", error)
     return _LoadedRenderAsset(kind, key, data)
 
 

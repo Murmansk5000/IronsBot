@@ -265,6 +265,64 @@ async def test_soulmark_fallback_survives_shared_asset_session(
 
 
 @pytest.mark.asyncio
+async def test_render_adapter_fetches_published_variant_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = FakeData()
+    snapshot = _snapshot()
+    snapshot = replace(
+        snapshot,
+        display=replace(
+            snapshot.display,
+            special_effects=(
+                PetSpecialEffectView(
+                    "幽迹之秘", "说明", 545, None, (), (("sign_buff", "191_2"),)
+                ),
+                PetSpecialEffectView(
+                    "官方词条", "说明", 546, 137, (), (("abnormal", "137"),)
+                ),
+                PetSpecialEffectView(
+                    "客户端状态", "说明", None, 137, (), (("sign_buff", "137"),)
+                ),
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        pet_info_renderer, "load_pet_info_snapshot", lambda *_: snapshot
+    )
+    monkeypatch.setattr(pet_info_renderer, "_load_gender_icon", lambda _: b"x")
+    requested: list[tuple[str, str]] = []
+
+    class Images:
+        async def fetch(self, kind: str, key: str, *, fallback: bool) -> bytes:
+            assert fallback is False
+            if kind in {"abnormal", "sign_buff"}:
+                requested.append((kind, key))
+            return _body_png()
+
+    captured: dict[str, Any] = {}
+
+    async def render_html(**kwargs: Any) -> bytes:
+        captured.update(kwargs)
+        return b"rendered"
+
+    await pet_info_renderer.render_published_pet_info(
+        cast("RenderCache", FakeCache()),
+        cast("SeerDataAccess", data),
+        cast("SeerImageSource", Images()),
+        cast("HtmlTemplateRenderer", render_html),
+        1,
+    )
+
+    assert requested == [
+        ("abnormal", "137"),
+        ("sign_buff", "137"),
+        ("sign_buff", "191_2"),
+    ]
+    assert all(effect["icons"] for effect in captured["templates"]["special_effects"])
+
+
+@pytest.mark.asyncio
 async def test_optional_failure_is_retried_before_final_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -324,6 +382,7 @@ async def test_optional_failure_is_retried_before_final_cache(
         "element_type",
         "mintmark",
         "item",
+        "sign_buff",
     ],
 )
 async def test_asset_failure_uses_placeholder_without_caching(
@@ -367,6 +426,8 @@ async def test_asset_failure_uses_placeholder_without_caching(
 
     assert result == b"rendered-with-placeholder"
     assert rendered
+    if missing_kind == "sign_buff":
+        assert rendered[0]["templates"]["special_effects"][0]["icons"] == ()
     if missing_kind == "pet_body":
         body = base64.b64decode(
             rendered[0]["templates"]["pet_body_img"].split(",", 1)[1]
