@@ -75,6 +75,7 @@ class SpecialEffectDict(TypedDict):
     related: bool
     glossary_id: int | None
     status_id: int | None
+    sort_id: int | None
     icons: tuple[str, ...]
     color: NotRequired[str]
 

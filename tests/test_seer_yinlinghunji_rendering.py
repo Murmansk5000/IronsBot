@@ -132,7 +132,7 @@ def test_real_yinlinghunji_skill_soulmark_and_exclusive_effect_rendering(
         ("冥妖之悼", "瑰·极天阴谕"),
         ("幽迹之秘", "瑰·伏心命朽"),
     ):
-        assert not effects[name]["sources"]
+        assert effects[name]["sources"] == ["技能：黄泉妖偈"]
         assert transformed_skill in effects[name]["desc"]
         assert bool(effects[name]["icons"]) == effect_icons_available
     html = (

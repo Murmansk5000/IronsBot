@@ -32,6 +32,7 @@ from ironsbot.services.seer.rendering.pet_info_renderer import render_pet_info_d
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from ironsbot.services.seer.pet_info_views import PetEffectIconReference
     from ironsbot.services.seer.rendering import TemplatePath
 
 EXPECTED_RENDER_WIDTH = 1200
@@ -319,6 +320,101 @@ def test_flat_effect_list_keeps_shared_children_and_cycles_once() -> None:
     for name in ("Parent", "Child", "Loop"):
         assert html.count(f">{name}</span>") == 1
         assert f">{name}</span>" in effect_section
+
+
+def test_main_effects_sort_stably_by_sort_id_within_existing_groups() -> None:
+    snapshot = _snapshot()
+    parent = PetSpecialEffectView(
+        "Parent", None, 80, 234, (), effect_key="p", sort_id=605
+    )
+    related = replace(parent, effect_key="", parent_effect_keys=("p",))
+    facts = (
+        replace(related, name="Related without ID", sort_id=None, glossary_id=1),
+        replace(parent, name="Direct without ID A", sort_id=None, effect_key=""),
+        replace(related, name="Related 20", status_id=2, sort_id=20),
+        replace(parent, name="Branch Z", sort_id=606, effect_key=""),
+        parent,
+        replace(parent, name="Branch A", status_id=None, sort_id=606, effect_key=""),
+        replace(parent, name="First", status_id=None, sort_id=57, effect_key=""),
+        replace(
+            parent,
+            name="Direct without ID B",
+            status_id=None,
+            sort_id=None,
+            glossary_id=2,
+            effect_key="",
+        ),
+        replace(related, name="Related 2", status_id=20, sort_id=2),
+    )
+    snapshot = replace(
+        snapshot, display=replace(snapshot.display, special_effects=facts)
+    )
+    document = present_pet_info(snapshot, _assets())
+    environment = Environment(
+        loader=FileSystemLoader([CUSTOM_PET_INFO_TEMPLATE_PATH, SHARED_TEMPLATE_PATH])
+    )
+    html = environment.get_template(document.template_name).render(document.templates)
+    expected = (
+        "First",
+        "Parent",
+        "Branch Z",
+        "Branch A",
+        "Direct without ID A",
+        "Direct without ID B",
+        "Related 2",
+        "Related 20",
+        "Related without ID",
+    )
+    positions = [html.index(f">{label}</") for label in expected]
+    assert positions == sorted(positions)
+
+
+def test_multiple_icons_deduplicate_by_reference_and_keep_known_sources() -> None:
+    snapshot = _snapshot()
+    icons: tuple[PetEffectIconReference, ...] = (
+        ("sign_buff", "2"),
+        ("sign_buff", "4"),
+        ("sign_buff", "9"),
+        ("sign_buff", "11"),
+    )
+    fact = PetSpecialEffectView(
+        "First",
+        "Description",
+        None,
+        None,
+        ("客户端效果面板", "魂印状态1", "魂印状态2", "技能·技能甲", "技能 7"),
+        icon_references=(*icons, icons[0]),
+    )
+    snapshot = replace(
+        snapshot,
+        display=replace(
+            snapshot.display,
+            special_effects=(fact, replace(fact, name="Second", sources=())),
+        ),
+    )
+    assets = replace(
+        _assets(),
+        special_effect_icons=((icons[0], b"a"), (icons[2], b"a"), (icons[3], b"b")),
+    )
+    context = present_pet_info(snapshot, assets).templates
+    effects = cast("tuple[dict[str, Any], ...]", context["special_effects"])
+    assert [effect["icons"] for effect in effects] == [
+        (
+            "data:image/png;base64,YQ==",
+            "data:image/png;base64,YQ==",
+            "data:image/png;base64,Yg==",
+        ),
+    ] * 2
+    assert [effect["sources"] for effect in effects] == [["魂印", "技能：技能甲"], []]
+    environment = Environment(
+        loader=FileSystemLoader([CUSTOM_PET_INFO_TEMPLATE_PATH, SHARED_TEMPLATE_PATH])
+    )
+    html = environment.get_template("template.html.j2").render(context)
+    assert html.count('<div class="special-effect-icons">') == len(effects)
+    assert html.count('<img class="special-effect-icon"') == sum(
+        len(effect["icons"]) for effect in effects
+    )
+    assert html.count('class="special-effect-sources"') == 1
 
 
 def test_presenter_builds_template_document_from_detached_values() -> None:

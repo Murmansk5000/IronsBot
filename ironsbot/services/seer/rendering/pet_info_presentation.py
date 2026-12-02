@@ -118,7 +118,7 @@ def present_pet_info(
         "base_soulmarks": tuple(base_soulmarks),
         "upgraded_soulmarks": tuple(upgraded_soulmarks),
         "pet_partner": partner,
-        "special_effects": tuple(sorted(special_effects, key=_special_effect_order)),
+        "special_effects": tuple(sorted(special_effects, key=_main_effect_order)),
         "skill_marks": tuple(_skill_mintmark_views(snapshot, assets)),
         "fifth_skills": tuple(reversed(fifth_skills)),
         "advanced_skills": tuple(reversed(advanced_skills)),
@@ -174,8 +174,19 @@ def _asset_data_uri(asset: bytes | None) -> str | None:
     return _data_uri(asset) if asset is not None else None
 
 
-def _special_effect_order(effect: SpecialEffectDict) -> bool:
-    return effect["related"]
+def _main_effect_order(effect: SpecialEffectDict) -> tuple[bool, bool, int]:
+    sort_id = effect["sort_id"]
+    return effect["related"], sort_id is None, 0 if sort_id is None else sort_id
+
+
+def _effect_source_labels(sources: tuple[str, ...]) -> list[str]:
+    labels: dict[str, None] = {}
+    for source in sources:
+        if source.startswith("魂印状态"):
+            labels["魂印"] = None
+        elif source.startswith("技能·"):
+            labels[f"技能：{source.removeprefix('技能·')}"] = None
+    return list(labels)
 
 
 def _special_effect_views(
@@ -186,10 +197,11 @@ def _special_effect_views(
         SpecialEffectDict(
             name=effect.name,
             desc=effect.description,
-            sources=[],
+            sources=_effect_source_labels(effect.sources),
             related=bool(effect.parent_effect_keys),
             glossary_id=effect.glossary_id,
             status_id=effect.status_id,
+            sort_id=effect.sort_id,
             icons=tuple(
                 _data_uri(icons[ref])
                 for ref in dict.fromkeys(effect.icon_references)

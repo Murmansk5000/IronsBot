@@ -164,6 +164,11 @@ def _build_effect_views(
                 if row["status_id"] is not None
                 else None
             ),
+            sort_id=(
+                int(cast("int", sort_id))
+                if (sort_id := row.get("sort_id")) is not None
+                else None
+            ),
             icon_references=tuple(icon_rows.get(str(row["effect_key"]), ())),
             sources=tuple(
                 dict.fromkeys(
