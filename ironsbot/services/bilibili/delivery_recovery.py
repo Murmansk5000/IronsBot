@@ -6,12 +6,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from ironsbot.core.outbound import DeliveryFailureKind
 from ironsbot.core.platform import ConversationRef, Platform
 from ironsbot.core.tasks import run_owned_blocking
+from ironsbot.services.bilibili.delivery_notices import terminal_upload_reason
 from ironsbot.services.bilibili.revisions import delivery_key
 from ironsbot.services.bilibili.target_models import BiliPushTargets
 
@@ -238,7 +240,7 @@ class BiliDeliveryRecovery:
             labels = {
                 "waiting": "等待恢复",
                 "retry": "正在重试",
-                "failed": "永久失败或预算耗尽",
+                "failed": "其他失败",
                 "uncertain": "结果不确定，待确认",
                 "blocked": "前序结果不确定，未继续提交",
                 "success": "已送达",
@@ -247,10 +249,21 @@ class BiliDeliveryRecovery:
             identity = f"动态ID：{source_id}\n"
             if sequence:
                 identity += f"编辑版本：{sequence}\n"
+            if counts.get("failed"):
+                reasons = Counter(
+                    reason
+                    for target, stage, result in ledger.failures(dynamic_id)
+                    if ledger.stage_state(dynamic_id, target, stage) == "failed"
+                    and (reason := terminal_upload_reason(result)) is not None
+                )
+                counts = dict(counts, failed=counts["failed"] - sum(reasons.values()))
+                labels.update({reason: reason for reason in reasons})
+                counts.update(reasons)
             await self.notify(
                 dynamic_id,
                 "B站推送恢复状态\n"
                 + identity
+                + "以下按发送阶段统计：\n"
                 + "\n".join(
                     f"{label}：{counts[key]}"
                     for key, label in labels.items()

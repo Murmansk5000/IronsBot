@@ -3,6 +3,11 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from ironsbot.core.delivery_attempt import (
+    DeliveryProgress,
+    controlled_delivery,
+    delivery_progress,
+)
 from ironsbot.core.outbound import DeliveryFailureKind
 from ironsbot.integrations.qq_official.api_errors import (
     QQOfficialApiError,
@@ -10,8 +15,47 @@ from ironsbot.integrations.qq_official.api_errors import (
     QQOfficialPartialDeliveryError,
     qq_official_exception_result,
 )
+from ironsbot.integrations.qq_official.delivery_diagnostics import delivery_phase
 
 _HTTP_TOO_MANY_REQUESTS_STATUS = 429
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("phase", "code", "already_submitted", "controlled", "expected"),
+    [
+        ("upload_complete", "850027", False, True, DeliveryFailureKind.RETRYABLE),
+        ("upload_complete", "850027", True, True, DeliveryFailureKind.UNCERTAIN),
+        ("upload_complete", "850027", False, False, DeliveryFailureKind.PERMANENT),
+        ("upload_confirm", "850027", False, True, DeliveryFailureKind.PERMANENT),
+        ("message_submit", "850027", False, True, DeliveryFailureKind.PERMANENT),
+        ("upload_complete", "11255", False, True, DeliveryFailureKind.PERMANENT),
+    ],
+)
+async def test_upload_timeout_retries_only_proven_pre_submit(
+    *,
+    phase: str,
+    code: str,
+    already_submitted: bool,
+    controlled: bool,
+    expected: DeliveryFailureKind,
+) -> None:
+    token = controlled_delivery.set(controlled)
+    progress = delivery_progress.set(
+        DeliveryProgress(may_have_submitted=already_submitted)
+    )
+    try:
+        with pytest.raises(RuntimeError) as caught:
+            async with delivery_phase(phase):
+                raise QQOfficialApiError(
+                    http_status=400, api_code=code, message="test", trace_id=None
+                )
+        result = qq_official_exception_result(caught.value)
+        assert result.failure_kind is expected
+        assert result.failure_phase == phase
+    finally:
+        delivery_progress.reset(progress)
+        controlled_delivery.reset(token)
 
 
 @pytest.mark.asyncio
