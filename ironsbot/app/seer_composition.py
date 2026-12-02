@@ -48,6 +48,7 @@ from ironsbot.integrations.seer_data.peak_pool_vote_renderer import (
     render_peak_pool_vote,
 )
 from ironsbot.integrations.seer_data.peak_repository import PublishedPeakRepository
+from ironsbot.integrations.seer_data.pet_body_preparation import PetBodyPreparer
 from ironsbot.integrations.seer_data.pet_flip_repository import (
     PublishedPetFlipRepository,
 )
@@ -305,6 +306,7 @@ def build_seer_components(  # noqa: PLR0913, PLR0915 - explicit composition boun
     render_sessions = replace(
         render_sessions, image_failure_reporter=image_failure_reporter
     )
+    prepare_pet_body = PetBodyPreparer(spawn=task_owner.create)
 
     async def render_pet(
         pet_id: int, *, execution_identity: ExecutionIdentity | None = None
@@ -321,6 +323,7 @@ def build_seer_components(  # noqa: PLR0913, PLR0915 - explicit composition boun
                 render_coordinator.render,
                 pet_id,
                 execution_identity=execution_identity,
+                prepare_body=prepare_pet_body,
             )
 
     @contextmanager
