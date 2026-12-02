@@ -159,6 +159,7 @@ class PetSpecialEffectView:
     icon_references: tuple[PetEffectIconReference, ...] = ()
     effect_key: str = ""
     parent_effect_keys: tuple[str, ...] = ()
+    related_note_only: bool = False
     sort_id: int | None = None
 
 

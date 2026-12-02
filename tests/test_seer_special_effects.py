@@ -8,6 +8,7 @@ from sqlalchemy import text
 from sqlmodel import Session, create_engine
 
 from ironsbot.integrations.seer_data.pet_display_data import (
+    _is_related_note,
     load_pet_derived_display_data,
 )
 from ironsbot.services.seer.pet_info_views import PetSoulmarkSnapshot
@@ -109,6 +110,19 @@ def _create_published_fact_tables(session: Session) -> None:
             """
         )
     )
+
+
+def test_related_note_flag_requires_explicit_supplemental_provenance() -> None:
+    supplemental = {
+        "source_kind": "glossary_link",
+        "resolution_rule": "profile_glossary_enumeration",
+    }
+    assert _is_related_note([supplemental])
+    assert not _is_related_note([])
+    assert not _is_related_note(
+        [{"source_kind": "glossary_link", "resolution_rule": "glossary_link"}]
+    )
+    assert not _is_related_note([supplemental, {"source_kind": "pet_glossary"}])
 
 
 def test_published_effect_facts_keep_sarmon_links_and_prebuilt_icons() -> None:

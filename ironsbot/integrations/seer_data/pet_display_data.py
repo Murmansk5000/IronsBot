@@ -18,7 +18,7 @@ from ironsbot.services.seer.pet_info_views import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping, Sequence
 
     from sqlalchemy.orm import Session
 
@@ -140,6 +140,9 @@ def _build_effect_views(
     return tuple(
         PetSpecialEffectView(
             effect_key=str(row["effect_key"]),
+            related_note_only=_is_related_note(
+                source_rows.get(str(row["effect_key"]), [])
+            ),
             parent_effect_keys=tuple(
                 dict.fromkeys(
                     keys_by_glossary[parent_id]
@@ -178,6 +181,13 @@ def _build_effect_views(
             ),
         )
         for row in rows
+    )
+
+
+def _is_related_note(sources: Sequence[Mapping[str, object]]) -> bool:
+    return all(source["source_kind"] == "glossary_link" for source in sources) and any(
+        source["resolution_rule"] == "profile_glossary_enumeration"
+        for source in sources
     )
 
 

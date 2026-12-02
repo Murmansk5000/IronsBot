@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 
     from ironsbot.services.seer.pet_info_views import PetEffectIconReference
     from ironsbot.services.seer.rendering import TemplatePath
+    from ironsbot.services.seer.rendering.custom_pet_models import SpecialEffectDict
 
 EXPECTED_RENDER_WIDTH = 1200
 
@@ -415,6 +416,146 @@ def test_multiple_icons_deduplicate_by_reference_and_keep_known_sources() -> Non
         len(effect["icons"]) for effect in effects
     )
     assert html.count('class="special-effect-sources"') == 1
+
+
+@pytest.mark.parametrize(
+    ("parent_keys", "note_only", "nested"),
+    [
+        (("g:1",), True, True),
+        (("g:404",), True, False),
+        (("g:1", "g:3"), True, False),
+        (("g:1",), False, False),
+        (("g:2",), True, False),
+    ],
+)
+def test_related_effects_render_once_inside_a_visible_independent_parent(
+    parent_keys: tuple[str, ...], *, note_only: bool, nested: bool
+) -> None:
+    snapshot = _snapshot()
+    long_description = "用于检查报告中长篇相关效果说明能够换行" * 30
+    effects = (
+        PetSpecialEffectView(
+            "主效果", "主说明", 1, 100, (), (("sign_buff", "100"),), effect_key="g:1"
+        ),
+        PetSpecialEffectView(
+            "补充条目",
+            long_description,
+            2,
+            None,
+            (),
+            (("abnormal", "2"),),
+            effect_key="g:2",
+            parent_effect_keys=parent_keys,
+            related_note_only=note_only,
+        ),
+        PetSpecialEffectView("另一效果", None, 3, None, (), effect_key="g:3"),
+    )
+    snapshot = replace(
+        snapshot, display=replace(snapshot.display, special_effects=effects)
+    )
+    assets = replace(
+        _assets(),
+        special_effect_icons=(
+            (("sign_buff", "100"), b"main"),
+            (("abnormal", "2"), b"child"),
+        ),
+    )
+    context = present_pet_info(snapshot, assets).templates
+    environment = Environment(
+        loader=FileSystemLoader([CUSTOM_PET_INFO_TEMPLATE_PATH, SHARED_TEMPLATE_PATH])
+    )
+    html = environment.get_template("template.html.j2").render(context)
+    assert html.count("补充条目") == html.count(long_description) == 1
+    assert html.count('<div class="special-effect">') == (2 if nested else 3)
+    assert ('<div class="related-effects">' in html) is nested
+    assert (
+        '<img class="related-effect-icon" src="data:image/png;base64,Y2hpbGQ="' in html
+    ) is nested
+    if nested:
+        parent = html.split('<div class="special-effect">', 1)[1].split(
+            '<div class="special-effect">', 1
+        )[0]
+        assert (
+            parent.index("主说明") < parent.index("相关效果") < parent.index("补充条目")
+        )
+        assert "overflow-wrap: anywhere" in html
+
+
+def test_related_icons_are_inline_optional_and_sorted_without_changing_main_icon() -> (
+    None
+):
+    snapshot = _snapshot()
+    effects = (
+        PetSpecialEffectView(
+            "Parent", "Main", 1, 50, (), (("sign_buff", "50"),), effect_key="g:1"
+        ),
+        PetSpecialEffectView(
+            "No icon",
+            "Text",
+            2,
+            None,
+            (),
+            (("abnormal", "missing"),),
+            effect_key="g:2",
+            parent_effect_keys=("g:1",),
+            related_note_only=True,
+        ),
+        PetSpecialEffectView(
+            "Later",
+            "Text",
+            3,
+            20,
+            (),
+            (("abnormal", "3"),),
+            effect_key="g:3",
+            parent_effect_keys=("g:1",),
+            related_note_only=True,
+        ),
+        PetSpecialEffectView(
+            "Earlier",
+            "Text",
+            4,
+            10,
+            (),
+            (("abnormal", "4"),),
+            effect_key="g:4",
+            parent_effect_keys=("g:1",),
+            related_note_only=True,
+        ),
+    )
+    snapshot = replace(
+        snapshot, display=replace(snapshot.display, special_effects=effects)
+    )
+    assets = replace(
+        _assets(),
+        special_effect_icons=(
+            (("sign_buff", "50"), b"main"),
+            (("abnormal", "3"), b"later"),
+            (("abnormal", "4"), b"earlier"),
+        ),
+    )
+    context = present_pet_info(snapshot, assets).templates
+    parent = cast("tuple[SpecialEffectDict, ...]", context["special_effects"])[0]
+    assert parent["icons"] == ("data:image/png;base64,bWFpbg==",)
+    assert "related_effects" in parent
+    children = parent["related_effects"]
+    assert [child["name"] for child in children] == [
+        "Earlier",
+        "Later",
+        "No icon",
+    ]
+    assert children[-1]["icons"] == ()
+    environment = Environment(
+        loader=FileSystemLoader([CUSTOM_PET_INFO_TEMPLATE_PATH, SHARED_TEMPLATE_PATH])
+    )
+    html = environment.get_template("template.html.j2").render(context)
+    assert html.count('class="special-effect-icon"') == 1
+    assert html.count('class="related-effect-icon"') == len(effects) - 2
+    assert (
+        ".related-effect-icon {\n            width: 16px;\n            height: 16px;"
+        in html
+    )
+    assert html.index("Earlier") < html.index("Later") < html.index("No icon")
 
 
 def test_presenter_builds_template_document_from_detached_values() -> None:

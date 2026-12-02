@@ -21,6 +21,7 @@ from ironsbot.services.seer.pet_info_views import (
     PetSkillSnapshot,
     PetSoulmarkDisplayAddition,
     PetSoulmarkSnapshot,
+    PetSpecialEffectView,
 )
 
 from .analyze_description import (
@@ -118,7 +119,14 @@ def present_pet_info(
         "base_soulmarks": tuple(base_soulmarks),
         "upgraded_soulmarks": tuple(upgraded_soulmarks),
         "pet_partner": partner,
-        "special_effects": tuple(sorted(special_effects, key=_main_effect_order)),
+        "special_effects": tuple(
+            sorted(
+                _group_related_effects(
+                    snapshot.display.special_effects, special_effects
+                ),
+                key=_main_effect_order,
+            )
+        ),
         "skill_marks": tuple(_skill_mintmark_views(snapshot, assets)),
         "fifth_skills": tuple(reversed(fifth_skills)),
         "advanced_skills": tuple(reversed(advanced_skills)),
@@ -177,6 +185,33 @@ def _asset_data_uri(asset: bytes | None) -> str | None:
 def _main_effect_order(effect: SpecialEffectDict) -> tuple[bool, bool, int]:
     sort_id = effect["sort_id"]
     return effect["related"], sort_id is None, 0 if sort_id is None else sort_id
+
+
+def _child_effect_order(effect: SpecialEffectDict) -> tuple[bool, bool, int]:
+    status_id = effect["status_id"]
+    return effect["related"], status_id is None, 0 if status_id is None else status_id
+
+
+def _group_related_effects(
+    effects: tuple[PetSpecialEffectView, ...], views: list[SpecialEffectDict]
+) -> list[SpecialEffectDict]:
+    parents = {
+        effect.effect_key: view
+        for effect, view in zip(effects, views, strict=True)
+        if effect.effect_key and not effect.related_note_only
+    }
+    top_level: list[SpecialEffectDict] = []
+    for effect, view in zip(effects, views, strict=True):
+        if effect.related_note_only and len(effect.parent_effect_keys) == 1:
+            parent = parents.get(effect.parent_effect_keys[0])
+            if parent is not None:
+                parent.setdefault("related_effects", []).append(view)
+                continue
+        top_level.append(view)
+    for parent in parents.values():
+        if related := parent.get("related_effects"):
+            related.sort(key=_child_effect_order)
+    return top_level
 
 
 def _effect_source_labels(sources: tuple[str, ...]) -> list[str]:
