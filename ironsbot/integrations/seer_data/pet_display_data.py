@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, cast
 
 from sqlalchemy import text
@@ -124,9 +125,10 @@ def _build_effect_views(
     source_rows: dict[str, list[dict[str, object]]],
     icon_rows: dict[str, list[PetEffectIconReference]],
 ) -> tuple[PetSpecialEffectView, ...]:
-    rows = tuple(
+    all_rows = tuple(effect_rows)
+    visible_rows = tuple(
         row
-        for row in effect_rows
+        for row in all_rows
         if require_bool_flag(
             row["display_in_pet_info"],
             field="pet_special_effect.display_in_pet_info",
@@ -134,28 +136,75 @@ def _build_effect_views(
     )
     keys_by_glossary = {
         int(cast("int", row["glossary_id"])): str(row["effect_key"])
-        for row in rows
+        for row in visible_rows
         if row["glossary_id"] is not None
     }
+    visible_keys = {str(row["effect_key"]) for row in visible_rows}
+    all_keys = {str(row["effect_key"]) for row in all_rows}
+    hidden_keys = all_keys - visible_keys
+    title_keys: set[str] = set()
+    for row in visible_rows:
+        for source in source_rows.get(str(row["effect_key"]), []):
+            parent_key = _parent_effect_key(source, keys_by_glossary, all_keys)
+            if parent_key is None or parent_key == str(row["effect_key"]):
+                continue
+            if parent_key in visible_keys:
+                break
+            if (
+                parent_key in hidden_keys
+                and source["source_kind"] == "status_branch_parent"
+                and source["resolution_rule"] == "verified_red_branch_member"
+            ):
+                title_keys.add(parent_key)
+                break
+    visible_row_ids = {id(row) for row in visible_rows}
+    rows = tuple(
+        row
+        for row in all_rows
+        if id(row) in visible_row_ids or str(row["effect_key"]) in title_keys
+    )
     return tuple(
         PetSpecialEffectView(
             effect_key=str(row["effect_key"]),
             related_note_only=_is_related_note(
-                source_rows.get(str(row["effect_key"]), [])
+                []
+                if str(row["effect_key"]) in title_keys
+                else source_rows.get(str(row["effect_key"]), [])
             ),
             parent_effect_keys=tuple(
                 dict.fromkeys(
-                    keys_by_glossary[parent_id]
-                    for source in source_rows.get(str(row["effect_key"]), [])
-                    if source["source_kind"] == "glossary_link"
-                    and (parent_id := int(cast("int", source["source_id"])))
-                    in keys_by_glossary
-                    and keys_by_glossary[parent_id] != str(row["effect_key"])
+                    parent_key
+                    for source in (
+                        []
+                        if str(row["effect_key"]) in title_keys
+                        else source_rows.get(str(row["effect_key"]), [])
+                    )
+                    if (
+                        parent_key := _parent_effect_key(
+                            source, keys_by_glossary, all_keys
+                        )
+                    )
+                    is not None
+                    and parent_key != str(row["effect_key"])
                 )
+            ),
+            parent_variant_values=tuple(
+                (parent_key, value)
+                for source in source_rows.get(str(row["effect_key"]), [])
+                if source["source_kind"] == "status_branch_parent"
+                and source["resolution_rule"] == "verified_red_branch_member"
+                and (
+                    parent_key := _parent_effect_key(source, keys_by_glossary, all_keys)
+                )
+                is not None
+                and (value := _branch_variant_value(source)) is not None
             ),
             name=str(row["name"]),
             description=(
-                str(row["description"]) if row["description"] is not None else None
+                str(row["description"])
+                if row["description"] is not None
+                and str(row["effect_key"]) not in title_keys
+                else None
             ),
             glossary_id=(
                 int(cast("int", row["glossary_id"]))
@@ -167,11 +216,17 @@ def _build_effect_views(
                 if row["status_id"] is not None
                 else None
             ),
-            icon_references=tuple(icon_rows.get(str(row["effect_key"]), ())),
+            icon_references=tuple(icon_rows.get(str(row["effect_key"]), ()))
+            if str(row["effect_key"]) not in title_keys
+            else (),
             sources=tuple(
                 dict.fromkeys(
                     _format_effect_source(source)
-                    for source in source_rows.get(str(row["effect_key"]), [])
+                    for source in (
+                        []
+                        if str(row["effect_key"]) in title_keys
+                        else source_rows.get(str(row["effect_key"]), [])
+                    )
                 )
             ),
         )
@@ -180,10 +235,52 @@ def _build_effect_views(
 
 
 def _is_related_note(sources: Sequence[Mapping[str, object]]) -> bool:
+    if any(
+        source["source_kind"] == "status_branch_parent"
+        and source["resolution_rule"] == "verified_red_branch_member"
+        for source in sources
+    ):
+        return True
     return all(source["source_kind"] == "glossary_link" for source in sources) and any(
         source["resolution_rule"] == "profile_glossary_enumeration"
         for source in sources
     )
+
+
+def _parent_effect_key(
+    source: Mapping[str, object],
+    keys_by_glossary: Mapping[int, str],
+    all_keys: set[str],
+) -> str | None:
+    source_id = int(cast("int", source["source_id"]))
+    if source["source_kind"] == "glossary_link":
+        return keys_by_glossary.get(source_id)
+    if (
+        source["source_kind"] == "status_branch_parent"
+        and source["resolution_rule"] == "verified_red_branch_member"
+    ):
+        try:
+            detail = json.loads(str(source.get("source_detail") or ""))
+        except (ValueError, TypeError):
+            detail = None
+        explicit = detail.get("parent_effect_key") if isinstance(detail, dict) else None
+        if (
+            isinstance(explicit, str)
+            and re.fullmatch(r"[sg]:[0-9]+", explicit)
+            and explicit in all_keys
+        ):
+            return explicit
+        return f"s:{source_id}"
+    return None
+
+
+def _branch_variant_value(source: Mapping[str, object]) -> int | None:
+    try:
+        detail = json.loads(str(source.get("source_detail") or ""))
+    except (ValueError, TypeError):
+        return None
+    value = detail.get("variant_value") if isinstance(detail, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _format_effect_source(source: dict[str, object]) -> str:

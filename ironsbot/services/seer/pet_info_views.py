@@ -160,6 +160,7 @@ class PetSpecialEffectView:
     effect_key: str = ""
     parent_effect_keys: tuple[str, ...] = ()
     related_note_only: bool = False
+    parent_variant_values: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
