@@ -21,7 +21,10 @@ from ironsbot.app.image_collage_composition import build_image_collage_service
 from ironsbot.app.lifecycle import TaskOwner
 from ironsbot.app.messaging_composition import build_messaging_components
 from ironsbot.app.official_address_composition import build_official_addresses
-from ironsbot.app.operations_composition import build_operations_components
+from ironsbot.app.operations_composition import (
+    build_operations_components,
+    start_data_sync_resource,
+)
 from ironsbot.app.private_extensions import (
     load_private_extension_catalog,
 )
@@ -103,8 +106,6 @@ if TYPE_CHECKING:
         ConversationPrincipalMerge,
     )
     from ironsbot.services.official_addresses import OfficialAddressService
-    from ironsbot.services.operations.data_sync import DataSyncService
-    from ironsbot.services.operations.startup import StartupNoticeService
 
 
 async def _report_somua_render_failure(
@@ -112,18 +113,6 @@ async def _report_somua_render_failure(
 ) -> None:
     if (origin := current_message_origin()) is not None:
         await errors.report(origin, RenderFailureError(result))
-
-
-async def _start_data_sync_resource(
-    service: DataSyncService,
-    startup_notice: StartupNoticeService,
-    scheduler: SchedulerFacade,
-) -> None:
-    startup_notice.add(
-        "startup_data_sync",
-        "startup data sync notice",
-        await service.startup(scheduler),
-    )
 
 
 def _register_configured_identity_principals(
@@ -675,10 +664,11 @@ def build_application(settings: Settings) -> Application:  # noqa: PLR0915
         (
             "data_sync",
             partial(
-                _start_data_sync_resource,
+                start_data_sync_resource,
                 service=data_sync,
                 startup_notice=operations.startup_notice,
                 scheduler=scheduler,
+                seer_database=operations.seer_database,
             ),
         ),
     ]

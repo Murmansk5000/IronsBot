@@ -21,6 +21,7 @@ class SyncEntry(NamedTuple):
     local_path: str | None = None
     remote_build: RemoteBuildConfig | None = None
     sync_interval_second: int = 0
+    require_fingerprint: bool = False
 
 
 class VersionInfo(NamedTuple):

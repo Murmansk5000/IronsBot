@@ -45,6 +45,13 @@ from .transport import (
 )
 
 logger = logging.getLogger(__name__)
+MISSING_REQUIRED_FINGERPRINT = "Verified database publication fingerprint is missing"
+
+
+def _require_publication_fingerprint(fingerprint: str | None) -> None:
+    if fingerprint is None:
+        raise ValueError(MISSING_REQUIRED_FINGERPRINT)
+
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -72,7 +79,9 @@ class DatabaseSync:
     _sync_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     _sync_all_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
-    def register(self, name: str, source: DataSourceConfig) -> None:
+    def register(
+        self, name: str, source: DataSourceConfig, *, require_fingerprint: bool = False
+    ) -> None:
         if source.url:
             self.registered_syncs[name] = SyncEntry(
                 sync_url=source.url,
@@ -81,6 +90,7 @@ class DatabaseSync:
                 local_path=source.local_path,
                 remote_build=source.remote_build,
                 sync_interval_second=source.interval_second,
+                require_fingerprint=require_fingerprint,
             )
             return
         self.registered_local_databases[name] = source.local_path
@@ -169,6 +179,8 @@ class DatabaseSync:
                                 else type(error).__name__,
                             )
 
+                    if entry.require_fingerprint:
+                        _require_publication_fingerprint(fingerprint)
                     remote = VersionInfo(
                         fingerprint=fingerprint,
                         timestamp=await _fetch_remote_timestamp(client, entry.sync_url),

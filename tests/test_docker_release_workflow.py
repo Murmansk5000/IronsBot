@@ -96,6 +96,25 @@ def _workflow() -> dict:
     return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
 
 
+def test_docker_v4_pair_is_verified_before_publication() -> None:
+    steps = {step["name"]: step for step in _steps()}
+    names = list(steps)
+    gate = "Verify SeerAPI pair in Linux candidate"
+    fetch = "Fetch checksum-verified SeerAPI v4 release"
+    build = "Build runtime candidate"
+    publish = "Build and Publish"
+    assert names.index(fetch) < names.index(build) < names.index(gate)
+    assert names.index(gate) < names.index("Confirm main has not moved")
+    assert names.index("Confirm main has not moved") < names.index(publish)
+    assert "seerapi-data-v4/" in steps[fetch]["run"]
+    assert "cmp verified.sha256 seerapi-data.sqlite.sha256" in steps[fetch]["run"]
+    assert "sha256sum --check --strict" in steps[fetch]["run"]
+    assert "--network none" in steps[gate]["run"]
+    assert "manager.load_from_file" in steps[gate]["run"]
+    for name in (build, publish):
+        assert "IRONSBOT_PAIRED_SEERAPI=4" in steps[name]["with"]["build-args"]
+
+
 def test_docker_release_requires_behavior_checks_before_build_and_publish() -> None:
     steps = _steps()
     names = [step["name"] for step in steps]
