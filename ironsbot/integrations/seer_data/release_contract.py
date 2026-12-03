@@ -12,7 +12,7 @@ from sqlalchemy import text
 if TYPE_CHECKING:
     from sqlalchemy.engine import Connection, Engine
 
-SEERAPI_SCHEMA_CONTRACT_VERSION = "3"
+SEERAPI_SCHEMA_CONTRACT_VERSION = "5"
 _SCHEMA_CONTRACT_KEY = "seerapi_schema_contract_version"
 _SCHEMA_TABLES_KEY = "seerapi_schema_tables"
 _SCHEMA_FINGERPRINT_KEY = "seerapi_schema_fingerprint"

@@ -138,14 +138,14 @@ jobs:
               run: |
                   python -m uv run --no-sync python scripts/generate_poke_command_introductions.py
 
-            - name: Fetch checksum-verified SeerAPI v4 release
+            - name: Fetch checksum-verified SeerAPI v5 release
               shell: bash
               run: |
                   set -euo pipefail
-                  url=https://github.com/Murmansk-Seer/seerapi/releases/download/seerapi-data-v4/seerapi-data.sqlite
-                  directory="$RUNNER_TEMP/seerapi-v4"
+                  url=https://github.com/Murmansk-Seer/seerapi/releases/download/seerapi-data-v5/seerapi-data.sqlite
+                  directory="$RUNNER_TEMP/seerapi-v5"
                   mkdir -p "$directory"
-                  curl --fail --location --retry 3 --max-time 60 "${url%/*}/seerapi-v4-verified.sha256" -o "$directory/verified.sha256"
+                  curl --fail --location --retry 3 --max-time 60 "${url%/*}/seerapi-v5-verified.sha256" -o "$directory/verified.sha256"
                   curl --fail --location --retry 3 --max-time 120 "$url.sha256" -o "$directory/seerapi-data.sqlite.sha256"
                   curl --fail --location --retry 3 --max-time 120 "$url" -o "$directory/seerapi-data.sqlite"
                   (
@@ -169,7 +169,7 @@ jobs:
                       PYTHON_VERSION=${{ env.PYTHON_VERSION }}
                       IRONSBOT_PROJECT_URL=${{ github.server_url }}/${{ github.repository }}
                       IRONSBOT_RUNTIME_EXTRA=${{ env.IRONSBOT_RUNTIME_EXTRA }}
-                      IRONSBOT_PAIRED_SEERAPI=4
+                      IRONSBOT_PAIRED_SEERAPI=5
                   cache-from: type=gha
                   cache-to: type=gha,mode=max
 
@@ -177,7 +177,7 @@ jobs:
               shell: bash
               run: |
                   docker run --rm --network none --entrypoint python \
-                    -v "$RUNNER_TEMP/seerapi-v4:/verification:ro" \
+                    -v "$RUNNER_TEMP/seerapi-v5:/verification:ro" \
                     "ironsbot-ci:${GITHUB_SHA}" -c '
                   from ironsbot.integrations.db_registry import DatabaseManager
                   from ironsbot.integrations.seer_data.database import SeerDatabase
@@ -186,7 +186,7 @@ jobs:
                   try:
                       manager.load_from_file("seerapi", "/verification/seerapi-data.sqlite")
                       if seerapi.render_asset_snapshot() is None:
-                          raise RuntimeError("SeerAPI v4 release is not ready")
+                          raise RuntimeError("SeerAPI v5 release is not ready")
                       seerapi.update_description()
                   finally:
                       manager.close()
@@ -325,7 +325,7 @@ jobs:
                       PYTHON_VERSION=${{ env.PYTHON_VERSION }}
                       IRONSBOT_PROJECT_URL=${{ github.server_url }}/${{ github.repository }}
                       IRONSBOT_RUNTIME_EXTRA=${{ env.IRONSBOT_RUNTIME_EXTRA }}
-                      IRONSBOT_PAIRED_SEERAPI=4
+                      IRONSBOT_PAIRED_SEERAPI=5
                   cache-from: type=gha
 
             - name: Record published image size
