@@ -8,6 +8,10 @@ on:
             - "v*"
     workflow_dispatch:
 
+concurrency:
+    group: docker-release-${{ github.ref }}
+    cancel-in-progress: false
+
 env:
     PYTHON_VERSION: "3.11"
     DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -134,6 +138,24 @@ jobs:
               run: |
                   python -m uv run --no-sync python scripts/generate_poke_command_introductions.py
 
+            - name: Fetch checksum-verified SeerAPI v4 release
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  url=https://github.com/Murmansk-Seer/seerapi/releases/download/seerapi-data-v4/seerapi-data.sqlite
+                  directory="$RUNNER_TEMP/seerapi-v4"
+                  mkdir -p "$directory"
+                  curl --fail --location --retry 3 --max-time 60 "${url%/*}/seerapi-v4-verified.sha256" -o "$directory/verified.sha256"
+                  curl --fail --location --retry 3 --max-time 120 "$url.sha256" -o "$directory/seerapi-data.sqlite.sha256"
+                  curl --fail --location --retry 3 --max-time 120 "$url" -o "$directory/seerapi-data.sqlite"
+                  (
+                    cd "$directory"
+                    cmp verified.sha256 seerapi-data.sqlite.sha256
+                    read -r checksum _ < seerapi-data.sqlite.sha256
+                    [[ "$checksum" =~ ^[0-9a-f]{64}$ ]]
+                    printf '%s  seerapi-data.sqlite\n' "$checksum" | sha256sum --check --strict
+                  )
+
             - name: Build runtime candidate
               id: candidate
               uses: docker/build-push-action@v7
@@ -147,8 +169,28 @@ jobs:
                       PYTHON_VERSION=${{ env.PYTHON_VERSION }}
                       IRONSBOT_PROJECT_URL=${{ github.server_url }}/${{ github.repository }}
                       IRONSBOT_RUNTIME_EXTRA=${{ env.IRONSBOT_RUNTIME_EXTRA }}
+                      IRONSBOT_PAIRED_SEERAPI=4
                   cache-from: type=gha
                   cache-to: type=gha,mode=max
+
+            - name: Verify SeerAPI pair in Linux candidate
+              shell: bash
+              run: |
+                  docker run --rm --network none --entrypoint python \
+                    -v "$RUNNER_TEMP/seerapi-v4:/verification:ro" \
+                    "ironsbot-ci:${GITHUB_SHA}" -c '
+                  from ironsbot.integrations.db_registry import DatabaseManager
+                  from ironsbot.integrations.seer_data.database import SeerDatabase
+                  manager = DatabaseManager()
+                  seerapi = SeerDatabase(manager, merge_connected_mintmarks=True)
+                  try:
+                      manager.load_from_file("seerapi", "/verification/seerapi-data.sqlite")
+                      if seerapi.render_asset_snapshot() is None:
+                          raise RuntimeError("SeerAPI v4 release is not ready")
+                      seerapi.update_description()
+                  finally:
+                      manager.close()
+                  '
 
             - name: Smoke test runtime candidate
               shell: bash
@@ -263,6 +305,14 @@ jobs:
                   path: ${{ runner.temp }}/ironsbot-candidate-image-growth.txt
                   if-no-files-found: warn
 
+            - name: Confirm main has not moved
+              if: github.ref == 'refs/heads/main'
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  read -r upstream_ref _ < <(git ls-remote --exit-code origin refs/heads/main)
+                  test "$upstream_ref" = "$GITHUB_SHA"
+
             - name: Build and Publish
               id: build
               uses: docker/build-push-action@v7
@@ -275,6 +325,7 @@ jobs:
                       PYTHON_VERSION=${{ env.PYTHON_VERSION }}
                       IRONSBOT_PROJECT_URL=${{ github.server_url }}/${{ github.repository }}
                       IRONSBOT_RUNTIME_EXTRA=${{ env.IRONSBOT_RUNTIME_EXTRA }}
+                      IRONSBOT_PAIRED_SEERAPI=4
                   cache-from: type=gha
 
             - name: Record published image size
