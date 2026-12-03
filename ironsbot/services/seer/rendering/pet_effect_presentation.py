@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import re
+from collections import Counter
 from typing import TYPE_CHECKING
 
-from ironsbot.services.ai.analysis_parser import AnalyzeDescParser
+from .analyze_description import parse_official_description
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -13,6 +15,7 @@ if TYPE_CHECKING:
     from .custom_pet_models import SpecialEffectDict
 
 DEFAULT_EFFECT_COLOR = "#f35555"
+_LIST_SEPARATOR = re.compile(r"[/、，,；;]")
 
 
 def assign_special_effect_colors(
@@ -24,16 +27,40 @@ def assign_special_effect_colors(
     The repository supplies all source text before this function runs, keeping
     presentation independent of ORM objects and lazy relationships.
     """
-    colors_by_name: dict[str, str] = {}
-    names = {effect["name"] for effect in effects}
-    if names:
+    name_counts = Counter(effect["name"] for effect in effects)
+    colors_by_effect: dict[int, str] = {}
+    colors_by_id: dict[int, str] = {}
+    if name_counts:
         for description in rich_texts:
-            for segment in AnalyzeDescParser(description).segments:
+            for segment in parse_official_description(
+                description, merge_segments=False
+            ).segments:
                 if not segment.colors:
                     continue
-                for name in names:
-                    if name in segment.text and name not in colors_by_name:
-                        colors_by_name[name] = segment.colors[-1]
+                text = segment.text.strip()
+                terms = (
+                    {text}
+                    if segment.id is not None or text in name_counts
+                    else {part.strip() for part in _LIST_SEPARATOR.split(text)}
+                )
+                matches = [
+                    index
+                    for index, effect in enumerate(effects)
+                    if effect["name"] in terms
+                    and (
+                        effect.get("glossary_id") == segment.id
+                        if segment.id is not None
+                        else name_counts[effect["name"]] == 1
+                    )
+                ]
+                if segment.id is None or len(matches) == 1:
+                    for index in matches:
+                        colors = (
+                            colors_by_effect if segment.id is None else colors_by_id
+                        )
+                        colors.setdefault(index, segment.colors[-1])
 
-    for effect in effects:
-        effect["color"] = colors_by_name.get(effect["name"], DEFAULT_EFFECT_COLOR)
+    for index, effect in enumerate(effects):
+        effect["color"] = colors_by_id.get(
+            index, colors_by_effect.get(index, DEFAULT_EFFECT_COLOR)
+        )

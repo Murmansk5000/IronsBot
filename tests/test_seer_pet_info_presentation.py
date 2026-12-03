@@ -423,7 +423,7 @@ def test_multiple_icons_deduplicate_by_reference_and_keep_known_sources() -> Non
     [
         (("g:1",), True, True),
         (("g:404",), True, False),
-        (("g:1", "g:3"), True, False),
+        (("g:1", "g:3"), True, True),
         (("g:1",), False, False),
         (("g:2",), True, False),
     ],
@@ -467,7 +467,7 @@ def test_related_effects_render_once_inside_a_visible_independent_parent(
     html = environment.get_template("template.html.j2").render(context)
     assert html.count("补充条目") == html.count(long_description) == 1
     assert html.count('<div class="special-effect">') == (2 if nested else 3)
-    assert ('<div class="related-effects">' in html) is nested
+    assert ('<div class="related-effects has-icons">' in html) is nested
     assert (
         '<img class="related-effect-icon" src="data:image/png;base64,Y2hpbGQ="' in html
     ) is nested
@@ -481,9 +481,58 @@ def test_related_effects_render_once_inside_a_visible_independent_parent(
         assert "overflow-wrap: anywhere" in html
 
 
-def test_related_icons_are_inline_optional_and_sorted_without_changing_main_icon() -> (
-    None
-):
+def test_branch_order_and_missing_parent_keep_each_fact_once() -> None:
+    snapshot = _snapshot()
+    parent = PetSpecialEffectView(
+        "State", None, None, 20, (), effect_key="s:20", sort_id=100
+    )
+    first = replace(parent, name="First", effect_key="first", sort_id=1)
+    late = PetSpecialEffectView(
+        "Same",
+        "Late",
+        1,
+        None,
+        (),
+        effect_key="g:1",
+        parent_effect_keys=("s:missing", "s:20"),
+        related_note_only=True,
+        parent_variant_values=(("s:20", 3),),
+        sort_id=1,
+    )
+    early = replace(
+        late,
+        effect_key="g:2",
+        description="Early",
+        parent_variant_values=(("s:20", 1),),
+        sort_id=2,
+    )
+    orphan = replace(
+        late, effect_key="g:3", description="Orphan", parent_effect_keys=("s:hidden",)
+    )
+    snapshot = replace(
+        snapshot,
+        display=replace(
+            snapshot.display, special_effects=(parent, late, early, orphan, first)
+        ),
+    )
+    context = present_pet_info(snapshot, _assets()).templates
+    effects = cast("tuple[SpecialEffectDict, ...]", context["special_effects"])
+    assert effects[0]["name"] == "First"
+    grouped = next(effect for effect in effects if effect["name"] == "State")
+    assert grouped["desc"] is None
+    assert "related_effects" in grouped
+    assert [item["desc"] for item in grouped["related_effects"]] == ["Early", "Late"]
+    assert sum(effect["desc"] == "Orphan" for effect in effects) == 1
+    environment = Environment(
+        loader=FileSystemLoader([CUSTOM_PET_INFO_TEMPLATE_PATH, SHARED_TEMPLATE_PATH])
+    )
+    html = environment.get_template("template.html.j2").render(context)
+    assert html.count("Early") == html.count("Late") == html.count("Orphan") == 1
+    assert '<div class="related-effects has-icons">' not in html
+    assert '<div class="related-effect-icons">' not in html
+
+
+def test_related_icons_are_left_of_bar_and_sorted_without_changing_main_icon() -> None:
     snapshot = _snapshot()
     effects = (
         PetSpecialEffectView(
@@ -552,10 +601,30 @@ def test_related_icons_are_inline_optional_and_sorted_without_changing_main_icon
     assert html.count('class="special-effect-icon"') == 1
     assert html.count('class="related-effect-icon"') == len(effects) - 2
     assert (
-        ".related-effect-icon {\n            width: 16px;\n            height: 16px;"
-        in html
+        ".related-effect-icon {\n            display: block;\n"
+        "            width: 24px;\n            height: 24px;" in html
+    )
+    assert ".related-effects.has-icons::before {\n            left: 32px;" in html
+    assert ".related-effect-name {\n            font-size: 17px;" in html
+    related_css = html.split(".related-effect {", 1)[1].split("}", 1)[0]
+    assert "display: flex;" in related_css
+    assert "display: grid;" not in related_css
+    assert ".related-effect-icons {\n            flex: 0 0 24px;" in html
+    assert "font-size: 15.5px;" in html
+    assert "font-size: 14px;" in html
+    row = html.split('<div class="related-effect">', 1)[1]
+    assert row.index('class="related-effect-icons"') < row.index(
+        'class="related-effect-body"'
     )
     assert html.index("Earlier") < html.index("Later") < html.index("No icon")
+    text_assets = replace(
+        assets, special_effect_icons=((("sign_buff", "50"), b"main"),)
+    )
+    text_html = environment.get_template("template.html.j2").render(
+        present_pet_info(snapshot, text_assets).templates
+    )
+    assert '<div class="related-effects">' in text_html
+    assert '<div class="related-effect-icons">' not in text_html
 
 
 def test_presenter_builds_template_document_from_detached_values() -> None:

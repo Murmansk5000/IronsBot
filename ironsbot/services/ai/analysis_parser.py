@@ -84,7 +84,7 @@ class DescLine:
         return "".join(parts)
 
 
-def _parse_desc_line(raw: str) -> DescLine:
+def _parse_desc_line(raw: str, *, merge_segments: bool) -> DescLine:
     stripped = raw.lstrip()
     indent = len(raw) - len(stripped)
     line = DescLine(indent=indent)
@@ -109,14 +109,15 @@ def _parse_desc_line(raw: str) -> DescLine:
         elif m.group(3) is not None:
             last_batch = current_opens
             current_opens = 0
-            cur = tuple(set(color_stack))
+            cur = tuple(color_stack)
             text = m.group(3)
             seg_id: int | None = None
             if id_match := _ID_SUFFIX_RE.search(text):
                 seg_id = int(id_match.group(1))
                 text = text[: id_match.start()]
             can_merge = (
-                line.segments
+                merge_segments
+                and line.segments
                 and line.segments[-1].colors == cur
                 and line.segments[-1].id is None
                 and seg_id is None
@@ -136,9 +137,12 @@ class AnalyzeDescParser:
     解析为结构化的 :class:`DescLine` 列表。行之间以 ``|`` 分隔。
     """
 
-    def __init__(self, desc: str) -> None:
+    def __init__(self, desc: str, *, merge_segments: bool = True) -> None:
         self.desc = desc
-        self.lines: list[DescLine] = [_parse_desc_line(raw) for raw in desc.split("|")]
+        self.lines: list[DescLine] = [
+            _parse_desc_line(raw, merge_segments=merge_segments)
+            for raw in desc.split("|")
+        ]
 
     def lines_by_sprite(self, sprite: str) -> list[DescLine]:
         """返回所有匹配指定 sprite 名称的行"""

@@ -304,30 +304,69 @@
 
         .related-effects {
             margin-top: 10px;
-            padding: 6px 0 0 12px;
+            position: relative;
+            padding-top: 6px;
+        }
+
+        .related-effects::before {
+            content: "";
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            left: 0;
             border-left: 2px solid #6089b0;
+        }
+
+        .related-effects.has-icons::before {
+            left: 32px;
         }
 
         .related-effects-title {
             color: #a8c9ed;
-            font-size: 13px;
+            font-size: 14px;
             font-weight: bold;
+            margin-left: 14px;
+        }
+
+        .related-effects.has-icons .related-effects-title {
+            margin-left: 46px;
         }
 
         .related-effect {
             margin-top: 6px;
             color: #e0f0ff;
-            font-size: 15px;
+            font-size: 15.5px;
             line-height: 1.5;
             overflow-wrap: anywhere;
             white-space: pre-line;
+            display: flex;
+            align-items: flex-start;
+        }
+
+        .related-effect-icons {
+            flex: 0 0 24px;
+            margin-right: 8px;
+        }
+
+        .related-effect-body {
+            padding-left: 14px;
+            min-width: 0;
+            flex: 1;
+        }
+
+        .related-effect-name {
+            font-size: 17px;
         }
 
         .related-effect-icon {
-            width: 16px;
-            height: 16px;
+            display: block;
+            width: 24px;
+            height: 24px;
             object-fit: contain;
-            vertical-align: middle;
+        }
+
+        .related-effect-icon + .related-effect-icon {
+            margin-top: 4px;
         }
 
         /* ========== 刻印卡片 ========== */
@@ -664,10 +703,10 @@
                                 <div class="special-effect-desc">{{ effect.desc }}</div>
                                 {% endif %}
                                 {% if effect.related_effects %}
-                                <div class="related-effects">
+                                <div class="related-effects{% if effect.related_effects | selectattr('icons') | list %} has-icons{% endif %}">
                                     <div class="related-effects-title">相关效果</div>
                                     {% for related in effect.related_effects %}
-                                    <div class="related-effect">{% for icon in related.icons %}<img class="related-effect-icon" src="{{ icon }}" /> {% endfor %}<strong style="color: {{ related.color | default('#f35555') }}">{{ related.name }}</strong>{% if related.desc %}：{{ related.desc }}{% endif %}</div>
+                                    <div class="related-effect">{% if effect.related_effects | selectattr('icons') | list %}<div class="related-effect-icons">{% for icon in related.icons %}<img class="related-effect-icon" src="{{ icon }}" />{% endfor %}</div>{% endif %}<div class="related-effect-body"><strong class="related-effect-name" style="color: {{ related.color | default('#f35555') }}">{{ related.name }}</strong>{% if related.desc %}：{{ related.desc }}{% endif %}</div></div>
                                     {% endfor %}
                                 </div>
                                 {% endif %}

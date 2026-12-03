@@ -14,6 +14,8 @@ from ironsbot.services.seer.render_paths import SEER_RENDERING_PATH
 def test_final_cache_version_tracks_all_public_seer_render_adapters() -> None:
     assert SEER_RENDERING_PATH in FINAL_RENDER_CACHE_INPUTS
     assert SEER_DATA_RENDERERS_PATH in FINAL_RENDER_CACHE_INPUTS
+    assert any(path.name == "analysis_parser.py" for path in FINAL_RENDER_CACHE_INPUTS)
+    assert any(path.name == "pet_info_views.py" for path in FINAL_RENDER_CACHE_INPUTS)
 
 
 def test_render_cache_version_tracks_data_and_rendering_inputs(tmp_path: Path) -> None:
