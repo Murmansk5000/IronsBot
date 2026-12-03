@@ -121,7 +121,7 @@ def _create_release(source: Path, scopes: tuple[str, ...]) -> tuple[Engine, date
         session.execute(
             text(
                 "INSERT INTO seerapi_metadata (key, value) VALUES "
-                "('seerapi_schema_contract_version', '3'), "
+                "('seerapi_schema_contract_version', '5'), "
                 "('pet_effect_association_contract', '3'), "
                 "('seerapi_schema_tables', :schema_tables), "
                 "('seerapi_schema_fingerprint', :schema_fingerprint), "
@@ -365,7 +365,7 @@ def test_publication_lifetime_and_cached_reads(tmp_path: Path) -> None:
     with engine.begin() as connection:
         connection.execute(
             text(
-                "UPDATE seerapi_metadata SET value='3' "
+                "UPDATE seerapi_metadata SET value='5' "
                 "WHERE key='seerapi_schema_contract_version'"
             )
         )
@@ -471,18 +471,28 @@ async def test_read_snapshot_keeps_publication_and_data_across_await(
         engine.dispose()
 
 
-def test_seer_database_rejects_release_without_schema_contract(
-    tmp_path: Path,
+@pytest.mark.parametrize("version", [None, "3", "4"])
+def test_seer_database_rejects_missing_or_other_schema_contract(
+    tmp_path: Path, version: str | None
 ) -> None:
     source = tmp_path / "seerapi.sqlite"
     engine, _ = _create_release(source, ("pet_info",))
     with engine.begin() as connection:
-        connection.execute(
-            text(
-                "DELETE FROM seerapi_metadata "
-                "WHERE key='seerapi_schema_contract_version'"
+        if version is None:
+            connection.execute(
+                text(
+                    "DELETE FROM seerapi_metadata "
+                    "WHERE key='seerapi_schema_contract_version'"
+                )
             )
-        )
+        else:
+            connection.execute(
+                text(
+                    "UPDATE seerapi_metadata SET value=:version "
+                    "WHERE key='seerapi_schema_contract_version'"
+                ),
+                {"version": version},
+            )
     engine.dispose()
 
     databases = DatabaseManager()
