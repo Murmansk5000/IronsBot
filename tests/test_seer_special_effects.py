@@ -22,8 +22,6 @@ from ironsbot.services.seer.rendering.pet_info_presentation import (
     _format_soulmark_description,
 )
 
-EXPECTED_LIUMANGZHEN_HIGHLIGHT_COUNT = 2
-
 SARMON_PET_ID = 3549
 SARMON_STATUS_ID = 188
 BASE_SOULMARK_ID = 9
@@ -343,14 +341,28 @@ def test_malformed_published_soulmark_tags_are_not_treated_as_empty() -> None:
 
 def test_presentation_formats_plain_mentions_and_unity_soulmark_markup() -> None:
     rendered = format_analyze_description(
-        "六芒阵与八方圻，六芒阵再次出现",
+        "六芒阵与八方圻，附加六芒阵，施加八方圻",
         {"六芒阵": "#f35555", "八方圻": "#f35555"},
     )
-    assert (
-        rendered.count('style="color:#f35555">六芒阵</b>')
-        == EXPECTED_LIUMANGZHEN_HIGHLIGHT_COUNT
-    )
+    assert rendered.startswith("六芒阵与八方圻，")
+    assert rendered.count('style="color:#f35555">六芒阵</b>') == 1
     assert rendered.count('style="color:#f35555">八方圻</b>') == 1
+
+    mixed = format_analyze_description(
+        "附加A&B，[color=#123AbC]A&B <unknown>[/color] 未知",
+        {"A&B": "#f35555"},
+    )
+    assert mixed == (
+        '附加<b style="color:#f35555">A&amp;B</b>，'
+        '<b style="color:#123AbC">A&amp;B &lt;unknown&gt;</b> 未知'
+    )
+    assert format_analyze_description(
+        "[color=#f35555]红[color=#57c975]绿[/color]红[/color]"
+    ) == (
+        '<b style="color:#f35555">红</b>'
+        '<b style="color:#f35555"><b style="color:#57c975">绿</b></b>'
+        '<b style="color:#f35555">红</b>'
+    )
 
     soulmark = PetSoulmarkSnapshot(
         id=2,
@@ -374,3 +386,82 @@ def test_presentation_formats_plain_mentions_and_unity_soulmark_markup() -> None
     assert 'style="color:#64F9FA">恢复</b>' in description
     assert "<indent=" not in description
     assert "<sprite=" not in description
+
+
+def test_unknown_official_angle_red_term_is_kept_and_escaped() -> None:
+    assert format_analyze_description("<COLOR=#F35555>未知<script></color>") == (
+        '<b style="color:#f35555">未知&lt;script&gt;</b>'
+    )
+
+
+def test_only_complete_official_names_color_effect_titles() -> None:
+    effects: list[dict[str, Any]] = [
+        {"name": "合"},
+        {"name": "重名", "glossary_id": 1},
+        {"name": "重名", "glossary_id": 2},
+        {"name": "驱逐"},
+    ]
+    assign_special_effect_colors(
+        effects,  # type: ignore[arg-type]
+        (
+            "[color=#52a5f2]回合类效果[/color]",
+            "[color=#f35555]起/承/转/合[/color]",
+            "[color=#52a5f2]重名[/color]",
+            "[color=#52a5f2]重名(9)[/color]",
+            "<color=#57c975>重名(2)</color>",
+            "[color=#52a5f2]驱逐[/color][color=#52a5f2]对手[/color]",
+        ),
+    )
+    assert [effect["color"] for effect in effects] == [
+        "#f35555",
+        "#f35555",
+        "#57c975",
+        "#52a5f2",
+    ]
+
+
+def test_supplemental_color_matches_the_occurrence_not_other_mentions() -> None:
+    rendered = format_analyze_description(
+        "[color=#f35555]起/承/转/合[/color]每转化1次，"
+        "[color=#52a5f2]当回合[/color]获得圣剑重铸；附加英雄之诫。英雄之诫有说明",
+        {"转": "#f35555", "圣剑": "#f35555", "英雄之诫": "#f35555"},
+    )
+    assert rendered == (
+        '<b style="color:#f35555">起/承/转/合</b>每转化1次，'
+        '<b style="color:#52a5f2">当回合</b>获得圣剑重铸；'
+        '附加<b style="color:#f35555">英雄之诫</b>。英雄之诫有说明'
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "name", "expected"),
+    [
+        ("自身获得1层封邪之嶂且为对手", "封邪之嶂", True),
+        ("若本回合处于极速形态，则附加伤害", "极速形态", True),
+        ("2.极速形态（出场开启，可切换）:先制额外+1", "极速形态", True),
+        ("体力完全恢复了；神耀能量得到了凝聚", "神耀能量", True),
+        ("切换为极速形态测试样例", "极速形态", False),
+        ("处于转化状态", "转", False),
+        ("对手每有1只留魂之蛊额外附加5%", "留魂之蛊", True),
+        ("自身每有1层逆命之威为对手附加1层荒古之慑", "逆命之威", True),
+        ("自身每有1层逆命之威为对手附加1层荒古之慑", "荒古之慑", True),
+        ("对手每有1层荒古之慑增加45点体力", "荒古之慑", True),
+        ("若对手不处于异常状态则为其施加诡符", "诡符", True),
+        ("自身受到攻击伤害后50%触发幻象迭起：令对手速度-3", "幻象迭起", True),
+        ("若自身为圣念，下一回合攻击先制+1", "圣念", True),
+        ("对手拥有回合类效果时，转化为体力恢复", "合", False),
+        ("附加合[color=#52a5f2]体[/color]", "合", False),
+        ("[color=#52a5f2]附加[/color]英雄之诫", "英雄之诫", True),
+        ("消耗50点算力[color=#52a5f2]以[/color]触发算力乱流", "算力", True),
+        ("若自身为圣念状态则造成伤害", "圣念", True),
+        ("随机进入圣念、邪念2种状态之一", "邪念", True),
+        ("自身拥有的光辉能量高于上回合结束后", "光辉能量", True),
+        ("己方使用技能时赛博共振器关闭", "赛博共振器", True),
+        ("若对手处于回命状态则免疫固伤", "命", False),
+    ],
+)
+def test_complete_references_in_common_client_phrasings(
+    raw: str, name: str, *, expected: bool
+) -> None:
+    rendered = format_analyze_description(raw, {name: "#f35555"})
+    assert (f'<b style="color:#f35555">{name}</b>' in rendered) is expected

@@ -29,8 +29,10 @@ from ironsbot.services.seer.render_pipeline import RenderRequest, mark_render_de
 
 FINAL_RENDER_CACHE_INPUTS = (
     Path(__file__),
+    Path(__file__).resolve().parents[1] / "services" / "ai" / "analysis_parser.py",
     SEER_RENDERING_PATH.parent / "render_assets.py",
     SEER_RENDERING_PATH.parent / "render_pipeline.py",
+    SEER_RENDERING_PATH.parent / "pet_info_views.py",
     SEER_RENDERING_PATH.parent / "render_coordinator.py",
     SEER_RENDERING_PATH,
     SEER_RENDERING_PATH.parent / "type_calc.py",

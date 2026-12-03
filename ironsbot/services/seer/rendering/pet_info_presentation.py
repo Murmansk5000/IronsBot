@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import re
+from collections import Counter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
@@ -58,10 +59,13 @@ def present_pet_info(
         item.id: _item_view(item, item_icons) for item in snapshot.activation_items
     }
     special_effects = _special_effect_views(snapshot, effect_icons)
+    # A same-name conflict cannot be resolved by unmarked prose.
+    name_counts = Counter(effect["name"] for effect in special_effects)
     effect_colors = {
         effect["name"]: color
         for effect in special_effects
-        if (color := effect.get("color")) is not None
+        if name_counts[effect["name"]] == 1
+        and (color := effect.get("color")) is not None
     }
     soulmarks = _soulmark_views(snapshot, effect_colors, assets.soulmark_icon_by_id)
     soulmarks.extend(
@@ -201,16 +205,30 @@ def _group_related_effects(
         if effect.effect_key and not effect.related_note_only
     }
     top_level: list[SpecialEffectDict] = []
+    variants: dict[int, int] = {}
     for effect, view in zip(effects, views, strict=True):
-        if effect.related_note_only and len(effect.parent_effect_keys) == 1:
-            parent = parents.get(effect.parent_effect_keys[0])
-            if parent is not None:
-                parent.setdefault("related_effects", []).append(view)
-                continue
+        if effect.related_note_only:
+            for parent_key in effect.parent_effect_keys:
+                parent = parents.get(parent_key)
+                if parent is not None:
+                    parent.setdefault("related_effects", []).append(view)
+                    value = dict(effect.parent_variant_values).get(parent_key)
+                    if value is not None:
+                        variants[id(view)] = value
+                    break
+            else:
+                top_level.append(view)
+            continue
         top_level.append(view)
     for parent in parents.values():
         if related := parent.get("related_effects"):
-            related.sort(key=_child_effect_order)
+            related.sort(
+                key=lambda view: (
+                    id(view) not in variants,
+                    variants.get(id(view), 0),
+                    _child_effect_order(view),
+                )
+            )
     return top_level
 
 
