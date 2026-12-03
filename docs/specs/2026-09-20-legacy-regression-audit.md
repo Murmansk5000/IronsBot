@@ -33,7 +33,7 @@ Scope: `legacy/napcat-main-2026-09-16` 与当前公开 `main`
 | --- | --- | --- |
 | 巅峰池有效期、历史位置、变化箭头和大师池 | `services/seer/peak.py`、纯 `rendering/peak_pool.py`、`integrations/seer_data/peak_pool_renderer.py`；池查询及渲染专项测试 | 行为已迁移；当前使用观测时间并按发布事实显示有效期，是比旧生成时间更准确的实现 |
 | 玩家巅峰分项与榜单未确认状态 | `player_peak_formatting.py`、统一 rank summary/cache；玩家格式和榜单专项测试 | 已迁移；未把个人分数是否存在错误绑定到榜单名次是否命中 |
-| 魂印词条与伙伴强化 | `integrations/seer_data/pet_display_data.py` 与不可变 pet render snapshot | 使用发布事实读取；精灵专属效果卡片不属于当前展示 |
+| 魂印词条、专属效果与伙伴强化 | `integrations/seer_data/pet_display_data.py` 与不可变 pet render snapshot；special-effects 测试 | 已迁移到发布事实读取，不恢复旧 renderer 内的运行时猜测 |
 | B站正文补全、图片、摘要和不确定投递 | `services/bilibili/hydration.py`、`content.py`、`outbound_delivery.py`；hydration/dedup/delivery 测试 | 原版相关修复已由平台无关投递路径吸收；不确定发送不会盲目重试 |
 | 菜单抢占、快速回复、引用和旧会话关闭 | 通用 `PortableQuerySessionStore` 与 OneBot/QQ Official adapter；portable session 与 OneBot 集成测试 | 已迁移；不恢复旧 matcher 状态字典和专用 fallback |
 | 推送订阅、并发与失败分类 | `ProactiveMessageDelivery`、统一订阅状态和平台送达结果；proactive delivery 测试 | 已迁移；平台适配器不再各自实现重试 |
