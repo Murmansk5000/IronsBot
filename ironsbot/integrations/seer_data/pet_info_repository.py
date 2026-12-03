@@ -98,6 +98,7 @@ class PetInfoRepository:
             partner=partner,
             skill_mintmarks=skill_mintmarks,
             display=derived_display,
+            rich_texts=_collect_rich_texts(skills, soulmarks),
         )
 
 
@@ -194,6 +195,27 @@ def _snapshot_soulmark(soulmark: Any) -> PetSoulmarkSnapshot:
         ),
         tags=tuple(str(tag.name) for tag in soulmark.tag),
     )
+
+
+def _collect_rich_texts(
+    skills: Sequence[PetSkillSnapshot],
+    soulmarks: Sequence[PetSoulmarkSnapshot],
+) -> tuple[str, ...]:
+    texts: list[str] = []
+    for skill in skills:
+        if skill.info:
+            texts.append(skill.info)
+        texts.extend(
+            description
+            for effect in (*skill.effects, *skill.friend_effects)
+            if (description := effect.analyze_info or effect.info)
+        )
+        if skill.hide_effect_description:
+            texts.append(skill.hide_effect_description)
+    texts.extend(
+        soulmark.analyze_desc for soulmark in soulmarks if soulmark.analyze_desc
+    )
+    return tuple(texts)
 
 
 def _load_activation_items(
