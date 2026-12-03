@@ -231,11 +231,103 @@
             object-fit: contain;
         }
 
+        .special-effects {
+            display: grid;
+            gap: 8px;
+        }
+
+        .special-effect {
+            background-color: #2a5a9a;
+            padding: 15px;
+            border-left: 4px solid #ffffff;
+            border-radius: 0 4px 4px 0;
+            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
+            display: flex;
+            align-items: flex-start;
+        }
+
+        .special-effect-icons {
+            flex: 0 0 32px;
+            margin-right: 12px;
+        }
+
+        .special-effect-icon {
+            display: block;
+            width: 32px;
+            height: 32px;
+            object-fit: contain;
+        }
+
+        .special-effect-icon + .special-effect-icon {
+            margin-top: 4px;
+        }
+
+        .special-effect-body {
+            min-width: 0;
+            flex: 1;
+        }
+
         .sm-upgrade-title {
             color: #60e0ff;
             font-size: 20px;
             font-weight: bold;
             margin-bottom: 10px;
+        }
+
+        .special-effect-head {
+            display: flex;
+            align-items: baseline;
+            flex-wrap: wrap;
+        }
+
+        .special-effect-head .special-effect-sources {
+            margin-left: 8px;
+        }
+
+        .special-effect-name {
+            font-size: 18px;
+            font-weight: bold;
+        }
+
+        .special-effect-sources {
+            color: #a8c9ed;
+            font-size: 13px;
+        }
+
+        .special-effect-desc {
+            margin-top: 4px;
+            color: #e0f0ff;
+            font-size: 16px;
+            line-height: 1.55;
+            white-space: pre-line;
+        }
+
+        .related-effects {
+            margin-top: 10px;
+            padding: 6px 0 0 12px;
+            border-left: 2px solid #6089b0;
+        }
+
+        .related-effects-title {
+            color: #a8c9ed;
+            font-size: 13px;
+            font-weight: bold;
+        }
+
+        .related-effect {
+            margin-top: 6px;
+            color: #e0f0ff;
+            font-size: 15px;
+            line-height: 1.5;
+            overflow-wrap: anywhere;
+            white-space: pre-line;
+        }
+
+        .related-effect-icon {
+            width: 16px;
+            height: 16px;
+            object-fit: contain;
+            vertical-align: middle;
         }
 
         /* ========== 刻印卡片 ========== */
@@ -545,6 +637,44 @@
                             {% endif %}
                         </div>
                         {% endfor %}
+                    </div>
+                    {% endif %}
+
+                    {% if special_effects %}
+                    <div class="section">
+                        <div class="sec-title">专属效果</div>
+                        <div class="special-effects">
+                            {% for effect in special_effects %}
+                            <div class="special-effect">
+                                {% if effect.icons %}
+                                <div class="special-effect-icons">
+                                    {% for icon in effect.icons %}
+                                    <img class="special-effect-icon" src="{{ icon }}" />
+                                    {% endfor %}
+                                </div>
+                                {% endif %}
+                                <div class="special-effect-body">
+                                <div class="special-effect-head">
+                                    <span class="special-effect-name" style="color: {{ effect.color | default('#f35555') }}">{{ effect.name }}</span>
+                                    {% if effect.sources %}
+                                    <span class="special-effect-sources">{{ effect.sources | join("、") }}</span>
+                                    {% endif %}
+                                </div>
+                                {% if effect.desc %}
+                                <div class="special-effect-desc">{{ effect.desc }}</div>
+                                {% endif %}
+                                {% if effect.related_effects %}
+                                <div class="related-effects">
+                                    <div class="related-effects-title">相关效果</div>
+                                    {% for related in effect.related_effects %}
+                                    <div class="related-effect">{% for icon in related.icons %}<img class="related-effect-icon" src="{{ icon }}" /> {% endfor %}<strong style="color: {{ related.color | default('#f35555') }}">{{ related.name }}</strong>{% if related.desc %}：{{ related.desc }}{% endif %}</div>
+                                    {% endfor %}
+                                </div>
+                                {% endif %}
+                                </div>
+                            </div>
+                            {% endfor %}
+                        </div>
                     </div>
                     {% endif %}
 

@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, TypeAlias
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+CLIENT_EFFECT_PANEL_LABEL = "客户端效果面板"
+PetEffectIconReference: TypeAlias = tuple[Literal["abnormal", "sign_buff"], str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +148,21 @@ class PetPartnerSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class PetSpecialEffectView:
+    """One published special effect ready for presentation."""
+
+    name: str
+    description: str | None
+    glossary_id: int | None
+    status_id: int | None
+    sources: tuple[str, ...]
+    icon_references: tuple[PetEffectIconReference, ...] = ()
+    effect_key: str = ""
+    parent_effect_keys: tuple[str, ...] = ()
+    related_note_only: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class SoulmarkIconAsset:
     """A soulmark icon ID and its optional published Flash PNG fallback."""
 
@@ -157,6 +175,7 @@ class SoulmarkIconAsset:
 class PetDerivedDisplayData:
     """Published facts consumed without renderer-side inference."""
 
+    special_effects: tuple[PetSpecialEffectView, ...]
     soulmark_display_order: tuple[tuple[int, int], ...]
     soulmark_icons: tuple[tuple[int, SoulmarkIconAsset], ...]
     soulmark_display_additions: tuple[PetSoulmarkDisplayAddition, ...] = ()
@@ -188,6 +207,7 @@ class PetInfoSnapshot:
     partner: PetPartnerSnapshot | None
     skill_mintmarks: tuple[PetMintmarkSnapshot, ...]
     display: PetDerivedDisplayData
+    rich_texts: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +220,7 @@ class PetInfoAssets:
     type_icons: tuple[tuple[int | str, bytes], ...]
     mintmark_icons: tuple[tuple[int, bytes], ...]
     item_icons: tuple[tuple[int, bytes], ...]
+    special_effect_icons: tuple[tuple[tuple[str, str], bytes], ...]
     soulmark_icons: tuple[tuple[int, bytes], ...] = ()
 
     @property
@@ -213,6 +234,10 @@ class PetInfoAssets:
     @property
     def item_icon_by_id(self) -> Mapping[int, bytes]:
         return dict(self.item_icons)
+
+    @property
+    def special_effect_icon_by_key(self) -> Mapping[tuple[str, str], bytes]:
+        return dict(self.special_effect_icons)
 
     @property
     def soulmark_icon_by_id(self) -> Mapping[int, bytes]:

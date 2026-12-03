@@ -28,10 +28,7 @@ from ironsbot.integrations.seer_data.new_content_repository import (
 from ironsbot.integrations.seer_data.player_lineup_entries import (
     PublishedPlayerLineupEntryResolver,
 )
-from ironsbot.integrations.seer_data.release_contract import (
-    SEERAPI_SCHEMA_CONTRACT_VERSION,
-    SeerApiReleaseContractError,
-)
+from ironsbot.integrations.seer_data.release_contract import SeerApiReleaseContractError
 from ironsbot.integrations.storage.render_cache import FileRenderCache
 from ironsbot.integrations.storage.render_cache_version import RenderCacheVersion
 from ironsbot.integrations.storage.seer_assets import (
@@ -62,18 +59,32 @@ def _create_release(source: Path, scopes: tuple[str, ...]) -> tuple[Engine, date
     SQLModel.metadata.create_all(engine)
     generated_at = datetime(2026, 8, 13, 12, 0, tzinfo=timezone.utc)
     with Session(engine) as session:
-        effect_tables = (
+        effect_columns = {
+            row[1]
+            for row in session.execute(text("PRAGMA table_info(pet_special_effect)"))
+        }
+        if "display_in_pet_info" not in effect_columns:
             session.execute(
                 text(
-                    "SELECT name FROM sqlite_master WHERE type='table' "
-                    "AND name LIKE 'pet_special_effect%'"
+                    "ALTER TABLE pet_special_effect "
+                    "ADD COLUMN display_in_pet_info INTEGER NOT NULL DEFAULT 1"
                 )
             )
-            .scalars()
-            .all()
+        session.execute(
+            text("""
+            CREATE TABLE IF NOT EXISTS pet_special_effect_icon (
+                pet_id INTEGER, effect_key TEXT, icon_kind TEXT, icon_asset_key TEXT,
+                status_id INTEGER, variant_value INTEGER
+            )
+        """)
         )
-        for table in effect_tables:
-            session.execute(text(f'DROP TABLE "{table}"'))
+        session.execute(
+            text("""
+            CREATE TABLE pet_special_effect_icon_candidate (
+                pet_id INTEGER, effect_key TEXT, status_id INTEGER, icon_asset_key TEXT
+            )
+        """)
+        )
         session.execute(
             text(
                 "CREATE TABLE skin_ticket_rule (ticket_id INTEGER PRIMARY KEY, "
@@ -110,7 +121,8 @@ def _create_release(source: Path, scopes: tuple[str, ...]) -> tuple[Engine, date
         session.execute(
             text(
                 "INSERT INTO seerapi_metadata (key, value) VALUES "
-                "('seerapi_schema_contract_version', :schema_contract), "
+                "('seerapi_schema_contract_version', '5'), "
+                "('pet_effect_association_contract', '3'), "
                 "('seerapi_schema_tables', :schema_tables), "
                 "('seerapi_schema_fingerprint', :schema_fingerprint), "
                 "('render_asset_manifest_revision', 'assets-v1'), "
@@ -119,7 +131,6 @@ def _create_release(source: Path, scopes: tuple[str, ...]) -> tuple[Engine, date
                 "('render_asset_manifest_repositories', :repositories)"
             ),
             {
-                "schema_contract": SEERAPI_SCHEMA_CONTRACT_VERSION,
                 "scopes": json.dumps(scopes),
                 "repositories": json.dumps(
                     {
@@ -152,34 +163,6 @@ def _create_release(source: Path, scopes: tuple[str, ...]) -> tuple[Engine, date
         session.commit()
 
     return engine, generated_at
-
-
-def test_effectless_release_validates_without_effect_metadata(tmp_path: Path) -> None:
-    from ironsbot.integrations.seer_data.release_contract import (
-        validate_published_seerapi_release,
-    )
-
-    engine, _ = _create_release(tmp_path / "effectless.sqlite", ("pet_info",))
-    try:
-        with engine.connect() as connection:
-            names = set(
-                connection.execute(
-                    text("SELECT name FROM sqlite_master WHERE type='table'")
-                ).scalars()
-            )
-            assert not any(name.startswith("pet_special_effect") for name in names)
-            assert (
-                connection.execute(
-                    text(
-                        "SELECT value FROM seerapi_metadata "
-                        "WHERE key='pet_effect_association_contract'"
-                    )
-                ).first()
-                is None
-            )
-        validate_published_seerapi_release(engine)
-    finally:
-        engine.dispose()
 
 
 def test_peak_season_unloaded_database_is_not_an_absent_season() -> None:
@@ -369,7 +352,7 @@ def test_publication_lifetime_and_cached_reads(tmp_path: Path) -> None:
     with engine.begin() as connection:
         connection.execute(
             text(
-                "UPDATE seerapi_metadata SET value='3' "
+                "UPDATE seerapi_metadata SET value='2' "
                 "WHERE key='seerapi_schema_contract_version'"
             )
         )
@@ -382,10 +365,9 @@ def test_publication_lifetime_and_cached_reads(tmp_path: Path) -> None:
     with engine.begin() as connection:
         connection.execute(
             text(
-                "UPDATE seerapi_metadata SET value=:schema_contract "
+                "UPDATE seerapi_metadata SET value='5' "
                 "WHERE key='seerapi_schema_contract_version'"
-            ),
-            {"schema_contract": SEERAPI_SCHEMA_CONTRACT_VERSION},
+            )
         )
         connection.execute(
             text(
@@ -489,18 +471,28 @@ async def test_read_snapshot_keeps_publication_and_data_across_await(
         engine.dispose()
 
 
-def test_seer_database_rejects_release_without_schema_contract(
-    tmp_path: Path,
+@pytest.mark.parametrize("version", [None, "3", "4"])
+def test_seer_database_rejects_missing_or_other_schema_contract(
+    tmp_path: Path, version: str | None
 ) -> None:
     source = tmp_path / "seerapi.sqlite"
     engine, _ = _create_release(source, ("pet_info",))
     with engine.begin() as connection:
-        connection.execute(
-            text(
-                "DELETE FROM seerapi_metadata "
-                "WHERE key='seerapi_schema_contract_version'"
+        if version is None:
+            connection.execute(
+                text(
+                    "DELETE FROM seerapi_metadata "
+                    "WHERE key='seerapi_schema_contract_version'"
+                )
             )
-        )
+        else:
+            connection.execute(
+                text(
+                    "UPDATE seerapi_metadata SET value=:version "
+                    "WHERE key='seerapi_schema_contract_version'"
+                ),
+                {"version": version},
+            )
     engine.dispose()
 
     databases = DatabaseManager()
@@ -561,6 +553,11 @@ def test_seer_release_accepts_optional_ticket_rule_schema(
 @pytest.mark.parametrize(
     ("metadata_key", "metadata_value", "error_field"),
     [
+        (
+            "pet_effect_association_contract",
+            "2",
+            "pet_effect_association_contract",
+        ),
         (
             "render_asset_manifest_complete_scopes",
             "not-json",
