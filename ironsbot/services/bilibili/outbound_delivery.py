@@ -24,7 +24,16 @@ from ironsbot.core.outbound import (
 )
 from ironsbot.core.platform import ConversationRef, Platform, reference_digest
 from ironsbot.services.bilibili import delivery_logging as diagnostics
-from ironsbot.services.bilibili import delivery_notices, image_messages
+from ironsbot.services.bilibili import delivery_notices
+from ironsbot.services.bilibili.content_messages import (
+    prepare_dynamic_content_messages as prepare_dynamic_content_messages,  # noqa: PLC0414 - public helper export
+)
+from ironsbot.services.bilibili.content_messages import (
+    render_dynamic_content_message as render_dynamic_content_message,  # noqa: PLC0414 - public helper export
+)
+from ironsbot.services.bilibili.content_messages import (
+    render_dynamic_text_message as render_dynamic_text_message,  # noqa: PLC0414 - public helper export
+)
 from ironsbot.services.bilibili.conversation_queue import (
     dispatch_entry,
     settle_turn,
@@ -59,7 +68,6 @@ from ironsbot.services.bilibili.media_preparation import prepare_shared_media
 from ironsbot.services.bilibili.parser import (
     dynamic_body_hydration_reason,
     dynamic_content,
-    dynamic_delivery_content,
     item_author_name,
 )
 from ironsbot.services.bilibili.preferences import (
@@ -789,48 +797,3 @@ class BilibiliDynamicOutboundSender:
         ):
             result = append_outbound_text_once(result, BILI_PUSH_ADMIN_HINT)
         return result
-
-
-def render_dynamic_text_message(
-    item: dict[str, Any],
-    content_override: str | None = None,
-) -> OutboundMessage | None:
-    """Render dynamic body text independently from source images."""
-
-    try:
-        content = (content_override or dynamic_delivery_content(item)).strip()
-    except (TypeError, ValueError, KeyError):
-        _LOGGER.exception("failed to render Bilibili dynamic text")
-        return None
-    return OutboundMessage.from_text(content) if content else None
-
-
-def render_dynamic_content_message(
-    item: dict[str, Any],
-    content_override: str | None = None,
-) -> OutboundMessage | None:
-    """Render the complete portable body used by interactive history queries."""
-
-    text = render_dynamic_text_message(item, content_override)
-    images = image_messages.render_dynamic_image_message(item)
-    parts = (
-        *(text.parts if text is not None else ()),
-        *(images.parts if images is not None else ()),
-    )
-    return OutboundMessage(parts) if parts else None
-
-
-async def prepare_dynamic_content_messages(
-    item: dict[str, Any],
-    content_override: str | None,
-    collage: ImageCollageService | None,
-    *,
-    combine_images: bool = True,
-) -> tuple[OutboundMessage, ...]:
-    text = render_dynamic_text_message(item, content_override)
-    images = await prepare_dynamic_image_message(
-        item,
-        collage,
-        combine_images=combine_images,
-    )
-    return tuple(part for part in (text, images) if part is not None)
