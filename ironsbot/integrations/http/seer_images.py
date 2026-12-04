@@ -243,28 +243,30 @@ class HttpSeerImageSource:
         ):
             return await fetch()
 
-        async def primary() -> bytes:
-            return await fetch()
+        async def read(operation: Callable[[], Awaitable[bytes]]) -> bytes | None:
+            try:
+                return await operation()
+            except ImageSourceError:
+                return None
 
-        attempts = [asyncio.create_task(primary())]
-        try:
-            done, _ = await asyncio.wait(attempts, timeout=_PET_INFO_BLOB_HEDGE_SECONDS)
-            if done and attempts[0].exception() is None:
-                return attempts[0].result()
-            attempts.append(
-                asyncio.create_task(self._fetch_published_blob(key, digest))
+        async with asyncio.TaskGroup() as group:
+            primary = group.create_task(read(fetch))
+            done, _ = await asyncio.wait(
+                [primary], timeout=_PET_INFO_BLOB_HEDGE_SECONDS
             )
-            for attempt in asyncio.as_completed(attempts):
-                try:
-                    return await attempt
-                except ImageSourceError:  # noqa: PERF203 - at most two routes
-                    continue
-            raise ImageSourceError("立绘各来源均未返回可用素材")
-        finally:
-            for task in attempts:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*attempts, return_exceptions=True)
+            if done and (result := primary.result()) is not None:
+                return result
+            backup = group.create_task(
+                read(partial(self._fetch_published_blob, key, digest))
+            )
+            try:
+                for attempt in asyncio.as_completed((primary, backup)):
+                    if (result := await attempt) is not None:
+                        return result
+            finally:
+                primary.cancel()
+                backup.cancel()
+        raise ImageSourceError("立绘各来源均未返回可用素材")
 
     async def _fetch_published_blob(self, key: str, digest: str) -> bytes:
         url = f"https://api.github.com/repos/{_AUDITED_PRIMARY_REPOSITORY}/git/blobs/{digest}"
