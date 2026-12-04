@@ -27,6 +27,9 @@ from ironsbot.services.seer.new_content import (
     NewContentSnapshotChangedError,
     NewContentWeekExpiredError,
 )
+from ironsbot.services.seer.new_content_details import (
+    format_new_content_revision_detail,
+)
 from ironsbot.services.seer.query_result import QueryReply
 from ironsbot.services.seer.render_pipeline import (
     RenderFailureError,
@@ -54,7 +57,10 @@ class _Details:
         **_kwargs: object,
     ) -> QueryReply | str:
         if item.category == "pet":
-            return QueryReply(text=f"精灵详情:{item.entity_id}")
+            return QueryReply(
+                text=f"精灵详情:{item.entity_id}",
+                image=b"detail-image" if item.change_kind == "modified" else None,
+            )
         return f"成就详情:{item.entity_id}"
 
 
@@ -216,6 +222,100 @@ async def test_failed_weekly_image_keeps_same_menu_navigation(
     assert _text(detail) == "精灵详情:4927"
     parent = await sessions.select("0", context)
     assert "新增精灵" in _text(parent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", [Platform.ONEBOT, Platform.QQ_OFFICIAL])
+async def test_modified_detail_shows_published_change_after_text_menu(
+    platform: Platform,
+) -> None:
+    sessions = PortableQuerySessions()
+    original = _context()
+    actor = ActorRef(platform, "123456789")
+    context = replace(
+        original,
+        message=replace(
+            original.message,
+            platform=platform,
+            actor=actor,
+            conversation=ConversationRef(platform, "private", actor.id),
+        ),
+    )
+    snapshot = _snapshot()
+    item = replace(
+        snapshot.items[0],
+        change_kind="modified",
+        payload={
+            "field_changes_version": 1,
+            "field_changes": [
+                {
+                    "path": ["payload", "description"],
+                    "old_exists": True,
+                    "new_exists": True,
+                    "old": "旧说明",
+                    "new": "新说明",
+                }
+            ],
+        },
+    )
+    operations = build_portable_new_content_operations(
+        _resources(replace(snapshot, items=(item,)), _FailedMenuRenderer()),
+        sessions,
+        FeatureService(
+            group_features={},
+            actor_features={actor: frozenset({"seer_data", "seer_pet"})},
+            superusers=frozenset(),
+        ),
+        preview_max_items=0,
+    )
+    root = cast(
+        "OutboundMessage",
+        await operations["seer.data.new_content"]("新增内容", context),
+    )
+    assert "文字菜单" in _text(root)
+    await sessions.select("a", context)
+    detail = await sessions.select("1", context)
+    assert detail is not None
+    assert detail.parts[0] == BinaryImagePart(b"detail-image", "image/png")
+    text = _text(detail)
+    assert "精灵详情:4927" in text
+    assert "旧说明 → 新说明" in text
+
+
+def test_revision_detail_reports_unavailable_history() -> None:
+    item = replace(_snapshot().items[0], change_kind="modified")
+    assert (
+        format_new_content_revision_detail(item) == "【本周变更】\n旧值未提供，无法对比"
+    )
+
+
+def test_chip_revision_skips_only_changes_already_in_native_detail() -> None:
+    item = NewContentItem(
+        "autocard_chip",
+        100,
+        "示例芯片",
+        100,
+        {
+            "description": "新效果",
+            "previous_description": "旧效果",
+            "field_changes_version": 1,
+            "field_changes": [
+                {
+                    "path": ["payload", key],
+                    "old_exists": True,
+                    "new_exists": True,
+                    "old": old,
+                    "new": new,
+                }
+                for key, old, new in (
+                    ("description", "旧效果", "新效果"),
+                    ("health", 10, 20),
+                )
+            ],
+        },
+        change_kind="modified",
+    )
+    assert format_new_content_revision_detail(item) == "【本周变更】\n生命值：10 → 20"
 
 
 @pytest.mark.asyncio
