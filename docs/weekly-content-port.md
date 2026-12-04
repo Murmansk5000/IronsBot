@@ -38,7 +38,25 @@ passes SQLite quick check but contains none of `new_content_release`,
 `new_content_item`, or `new_content_category_state`. An upstream release
 containing the weekly contract or a separately configured v5 publication
 is a prerequisite. Existing Seer queries must keep their existing source.
+Set `WEEKLY_CONTENT_LOCAL_PATH` to a compatible published SQLite snapshot,
+or leave it unset when the normal release provides the tables. A configured
+weekly path is opened read-only; failures are reported without falling back
+to a different publication.
 
 The extracted index and menu can read v5 version `20261204165006`;
 the root replay produced one pet and five skills, and the focused
 menus held six pet rows and twelve skill rows.
+
+## Local verification
+
+- The target branch's locked requirements install without changing its lock.
+  On 2026-12-04 all 72 tests and targeted Ruff, BasedPyright, compileall and
+  whitespace checks passed.
+- Loaded the upstream plugins locally and replayed the compatible release
+  through HTMLKit (880 × 468 PNG, offline assets) and through the adapter's
+  forced text fallback. Checked the root, child, return and item selection.
+- The upstream port has its own category allowlist and uses the upstream
+  prompt lifecycle; it does not add the fork's cross-user reply-anchor
+  transport or copy the wider permission architecture. Selected details use
+  verified release payloads and field diffs. Additional native detail-card
+  reuse and independently versioned asset coverage are not yet verified.
