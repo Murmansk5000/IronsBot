@@ -172,6 +172,7 @@ ironsbot/custom_plugins/bilibili_monitor/last_dynamic_time.txt
 /.test-tmp/
 
 # Local scratch files and generated inspection assets
+/LOCAL_APPDATA_FONTCONFIG_CACHE/
 /抓包/
 /.tmp/
 /tmp/
