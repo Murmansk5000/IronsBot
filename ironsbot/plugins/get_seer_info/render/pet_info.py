@@ -579,10 +579,11 @@ class PetInfoRenderer:
             "level_skills": skill_groups.level_skills,
         }
 
-    async def render(self) -> bytes:
-        cached = render_cache.get("pet_info", str(self.pet.id))
-        if cached is not None:
-            return cached
+    async def render(self, *, use_cache: bool = True) -> bytes:
+        if use_cache:
+            cached = render_cache.get("pet_info", str(self.pet.id))
+            if cached is not None:
+                return cached
 
         base_stats = self.pet.base_stats.to_model().round()
         stats = base_stats.model_dump()
@@ -613,10 +614,11 @@ class PetInfoRenderer:
             max_width=1200,
             allow_refit=False,
         )
-        render_cache.put("pet_info", str(self.pet.id), result)
+        if use_cache:
+            render_cache.put("pet_info", str(self.pet.id), result)
         return result
 
 
-async def render_pet_info(pet: PetORM) -> bytes:
+async def render_pet_info(pet: PetORM, *, use_cache: bool = True) -> bytes:
     """渲染精灵信息卡片图片，返回 PNG 图片字节"""
-    return await PetInfoRenderer(pet).render()
+    return await PetInfoRenderer(pet).render(use_cache=use_cache)

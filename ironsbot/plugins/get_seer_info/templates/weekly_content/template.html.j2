@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { margin: 0; background: #122032; color: #edf3f9; }
+    .page { padding: 22px 26px; }
+    h1 { margin: 0 0 6px; font-size: 26px; }
+    .version, footer { color: #a7bbcf; }
+    table { width: 100%; border-collapse: collapse; margin: 18px 0; }
+    td { padding: 9px 12px; border-bottom: 1px solid #344c63; }
+    .key { width: 48px; color: #75d6db; font-weight: bold; }
+    .detail { color: #c4d4e4; overflow-wrap: anywhere; }
+    .art { width: 42px; height: 42px; object-fit: contain; vertical-align: middle; }
+    .excerpt, .diff { white-space: pre-wrap; font-size: 15px; }
+    .deleted { color: #ff9691; text-decoration: line-through; }
+    .inserted { color: #a9e99c; }
+    .pool { font-size: 14px; margin: 4px 0; }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <h1>{{ title | e }}</h1>
+    <div class="version">{{ version | e }}</div>
+    <table>
+      {% for entry in entries %}
+      {% set item = entry.choice.action.item %}
+      {% set pool = pool_previews.get(entry.choice.action.category) %}
+      <tr>
+        <td class="key">{{ entry.key | e }}</td>
+        <td>
+          {% if item and visuals.get((item.category, item.entity_id)) %}
+          <img class="art" src="{{ visuals[(item.category, item.entity_id)] | e }}" alt="">
+          {% endif %}
+          {{ entry.choice.name | e }}
+        </td>
+        <td class="detail">
+          {{ entry.choice.description | e }}
+          {% if item and entry.key.isdecimal() %}
+          <div class="excerpt">{{ detail(item) | e }}</div>
+          {% set fields, notice = changes(item) %}
+          {% for field in fields %}
+          <div class="diff">{{ field.label | e }}：{% for chunk in field.fragments %}<span class="{{ {'delete': 'deleted', 'insert': 'inserted'}.get(chunk.kind, '') }}">{{ chunk.text | e }}</span>{% endfor %}</div>
+          {% endfor %}
+          {% if notice %}<div>{{ notice | e }}</div>{% endif %}
+          {% endif %}
+          {% if pool %}
+            {% if pool.matrix_rows %}
+            <table class="pool">
+              <tr><th>原 → 新</th>{% for heading in pool.headers %}<th>{{ heading | e }}</th>{% endfor %}</tr>
+              {% for row in pool.matrix_rows %}
+              <tr><th>{{ row.label | e }}</th>{% for cell in row.cells %}<td>{% for pet in cell %}{% if pet.image %}<img class="art" src="{{ pet.image | e }}" alt="">{% endif %}{{ pet.entity_id }}{% if not loop.last %}、{% endif %}{% endfor %}</td>{% endfor %}</tr>
+              {% endfor %}
+            </table>
+            {% endif %}
+            {% for row in pool.direction_rows + pool.other_rows %}
+            <div class="pool">{{ row.direction | e }}：{% for pet in row.pets %}{% if pet.image %}<img class="art" src="{{ pet.image | e }}" alt="">{% endif %}{{ pet.entity_id }}{% if not loop.last %}、{% endif %}{% endfor %}</div>
+            {% endfor %}
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </table>
+    <footer>{{ footer | e }}</footer>
+  </div>
+</body>
+</html>

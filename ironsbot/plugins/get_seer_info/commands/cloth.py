@@ -46,7 +46,7 @@ EQUIP_PART_TYPE_MAP = {
 }
 
 
-async def _build_suit_message(suit: SuitORM) -> MessageFactory:
+async def build_suit_message(suit: SuitORM) -> MessageFactory:
     msg = MessageFactory()
     msg += await SuitImageGetter.get(str(suit.id))
     msg += f"【{suit.name}】\n"
@@ -79,7 +79,7 @@ async def handle_suit(
         raise FinishedException
 
     if len(suits) == 1:
-        msg = await _build_suit_message(suits[0])
+        msg = await build_suit_message(suits[0])
         await msg.finish()
 
     elif len(suits) > PROMPT_MAX_ITEMS:
@@ -97,7 +97,7 @@ async def handle_suit(
         event,
         state,
         prompt,
-        simple_prompt_resolver(SuitDataGetter, _build_suit_message, "套装"),
+        simple_prompt_resolver(SuitDataGetter, build_suit_message, "套装"),
     )
 
 
@@ -106,7 +106,7 @@ equip_matcher = matcher_group.on_message(
 )
 
 
-async def _build_equip_message(equip: EquipORM) -> MessageFactory:
+async def build_equip_message(equip: EquipORM) -> MessageFactory:
     msg = MessageFactory()
     msg += await EquipImageGetter.get(str(equip.id))
     msg += f"【{equip.name}】\n"
@@ -130,7 +130,7 @@ async def handle_equip(
         raise FinishedException
 
     if len(equips) == 1:
-        msg = await _build_equip_message(equips[0])
+        msg = await build_equip_message(equips[0])
         await msg.finish()
 
     elif len(equips) > PROMPT_MAX_ITEMS:
@@ -148,7 +148,7 @@ async def handle_equip(
         event,
         state,
         prompt,
-        simple_prompt_resolver(EquipDataGetter, _build_equip_message, "装备部件"),
+        simple_prompt_resolver(EquipDataGetter, build_equip_message, "装备部件"),
     )
 
 
