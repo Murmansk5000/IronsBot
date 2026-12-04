@@ -410,14 +410,7 @@ def format_new_content_item_description(item: NewContentItem) -> str:  # noqa: P
         pet_name = str(item.payload.get("pet_name", ""))
         return f"{change}｜{item.entity_id}｜{pet_name or '未关联精灵'}"
     if item.category in PEAK_POOL_NEW_CONTENT_CATEGORIES:
-        formatter = (
-            _format_peak_master_cost
-            if item.category == "peak_master_pool"
-            else _format_peak_pool_limit
-        )
-        previous_limit = formatter(item.payload.get("previous_limit"))
-        current_limit = formatter(item.payload.get("current_limit"))
-        return f"修改｜{item.entity_id}｜{previous_limit} → {current_limit}"
+        return f"修改｜{item.entity_id}｜{format_new_content_pool_transition(item)}"
     if item.category == "skill":
         pets = item.payload.get("pets", [])
         names = (
@@ -452,6 +445,17 @@ def format_new_content_item_description(item: NewContentItem) -> str:  # noqa: P
         phase = "基础圣域" if unlock_round == 0 else f"第 {unlock_round} 回合祝印"
         return f"{change}｜{sanctuary}{pet}｜{phase}"
     return f"{change}｜{item.entity_id}"
+
+
+def format_new_content_pool_transition(item: NewContentItem) -> str:
+    formatter = (
+        _format_peak_master_cost
+        if item.category == "peak_master_pool"
+        else _format_peak_pool_limit
+    )
+    previous = formatter(item.payload.get("previous_limit"))
+    current = formatter(item.payload.get("current_limit"))
+    return f"{previous} → {current}"
 
 
 def _format_peak_pool_limit(value: object) -> str:

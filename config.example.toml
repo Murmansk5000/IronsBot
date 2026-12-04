@@ -1440,13 +1440,21 @@ rank_keys = ["图鉴积分", "成就点数", "精灵图鉴", "皮肤图鉴", "�
 refresh_stale_after_hours = 336
 
 [seer.new_content]
-# Default: []
-# EN: Root-menu categories to expand in addition to the default skill preview.
-# The pet preview shows only additions; the skill preview shows only new skills
-# linked to existing pets. Focused menus still show all additions and corrections.
-# ZH: 除默认展开的技能外，根菜单还要展开的分类。精灵预览只列新增精灵，
-# 技能预览只列旧精灵新增的技能；分类详情仍显示全部新增和修改。
-expanded_categories = []
+# Default: the list below. An explicit [] collapses all categories.
+# EN: Expand only the selected categories. Peak pools show change summaries.
+# ZH: 仅展开列出的分类；显式写 [] 全部折叠。巅峰池展开时显示变化摘要。
+# 精灵只预览新增项，技能只预览旧精灵的新技能；子菜单仍显示全部新增和修改。
+# Other keys / 其他可选分类: mintmark, suit, equip, mount,
+# autocard_card, autocard_role, autocard_sanctuary_effect, autocard_chip.
+expanded_categories = [
+    "pet",
+    "pet_skin",
+    "skill",
+    "achievement",
+    "peak_pool",
+    "peak_expert_pool",
+    "peak_master_pool",
+]
 # Default: 5
 # EN: Maximum additions shown for each root-menu preview; 0 disables previews.
 # ZH: 每个根菜单分类最多预览的新增项目数；设为 0 关闭预览。

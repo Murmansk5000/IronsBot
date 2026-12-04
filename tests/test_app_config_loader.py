@@ -254,7 +254,15 @@ def _assert_example_bili_category_subscriptions(config: Settings) -> None:
 
 
 def _assert_example_new_content(config: Settings) -> None:
-    assert config.seer.new_content.expanded_categories == []
+    assert config.seer.new_content.expanded_categories == [
+        "pet",
+        "pet_skin",
+        "skill",
+        "achievement",
+        "peak_pool",
+        "peak_expert_pool",
+        "peak_master_pool",
+    ]
     assert (
         config.seer.new_content.auto_expand_max_items
         == DEFAULT_NEW_CONTENT_AUTO_EXPAND_MAX_ITEMS

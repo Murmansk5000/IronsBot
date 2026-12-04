@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 
+from ironsbot.config.models.seer import NewContentConfig
 from ironsbot.integrations.seer_data.new_content_snapshot import _fallback_details
 from ironsbot.services.seer.new_content import (
     AUTOCARD_NEW_CONTENT_CATEGORIES,
@@ -49,7 +50,9 @@ def _snapshot(*categories: NewContentCategory) -> NewContentSnapshot:
 
 def test_plan_filters_unavailable_and_empty_categories() -> None:
     snapshot = _snapshot("pet", "skill")
-    layout = plan_new_content_menu(snapshot, ("skill", "achievement"))
+    layout = plan_new_content_menu(
+        snapshot, ("skill", "achievement"), expanded_categories=frozenset({"skill"})
+    )
 
     assert isinstance(layout, NewContentMenuLayout)
     assert layout.display_categories == ("skill",)
@@ -60,7 +63,7 @@ def test_plan_filters_unavailable_and_empty_categories() -> None:
     with pytest.raises(ValueError, match="not available"):
         focus_new_content_category(layout, "pet")
 
-    folded = plan_new_content_menu(snapshot, ("skill",), preview_max_items=0)
+    folded = plan_new_content_menu(snapshot, ("skill",))
     assert isinstance(folded, NewContentMenuLayout)
     assert not folded.expanded_categories
 
@@ -140,7 +143,39 @@ def test_pool_categories_never_expand_as_ordinary_item_previews() -> None:
         snapshot, categories, expanded_categories=frozenset(categories)
     )
     assert isinstance(layout, NewContentMenuLayout)
+    assert layout.expanded_categories == frozenset(categories)
+    menu = build_new_content_menu(snapshot, layout)
+    assert [choice.key for choice in menu.choices] == ["a", "b", "c"]
+    assert all("→" in choice.description for choice in menu.choices)
+    folded = plan_new_content_menu(
+        snapshot,
+        categories,
+        expanded_categories=frozenset(categories),
+        preview_max_items=0,
+    )
+    assert isinstance(folded, NewContentMenuLayout)
+    assert not folded.expanded_categories
+    assert all(
+        "→" not in choice.description
+        for choice in build_new_content_menu(snapshot, folded).choices
+    )
+
+
+def test_default_menu_does_not_expand_any_galaxy_category() -> None:
+    categories = AUTOCARD_NEW_CONTENT_CATEGORIES
+    layout = plan_new_content_menu(
+        _snapshot(*categories),
+        categories,
+        categories,
+        expanded_categories=frozenset(NewContentConfig().expanded_categories),
+    )
+    assert isinstance(layout, NewContentMenuLayout)
+    assert layout.display_categories == categories
     assert not layout.expanded_categories
+
+
+def test_explicit_empty_expansion_overrides_defaults() -> None:
+    assert not NewContentConfig(expanded_categories=[]).expanded_categories
 
 
 def test_stale_week_notice_preserves_permission_denial() -> None:

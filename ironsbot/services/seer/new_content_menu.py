@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -15,6 +16,7 @@ from .new_content import (
     NewContentItem,
     NewContentSnapshot,
     format_new_content_item_description,
+    format_new_content_pool_transition,
     new_content_category_preview_items,
     new_content_category_unavailable_message,
     new_content_root_category_items,
@@ -93,16 +95,14 @@ def plan_new_content_menu(
         expanded_categories=frozenset(
             category
             for category in visible
-            if new_content_category_preview_items(
-                snapshot,
-                category,
-                preview_max_items,
-            )
+            if category in expanded_categories
+            and preview_max_items > 0
             and (
-                category in expanded_categories
-                or (requested is None and category == "skill")
+                category in PEAK_POOL_NEW_CONTENT_CATEGORIES
+                or new_content_category_preview_items(
+                    snapshot, category, preview_max_items
+                )
             )
-            and category not in PEAK_POOL_NEW_CONTENT_CATEGORIES
         ),
         preview_max_items=preview_max_items,
     )
@@ -160,15 +160,25 @@ def build_new_content_menu(
     for index, category in enumerate(layout.display_categories):
         code = chr(ord("a") + index)
         items = new_content_root_category_items(snapshot, category)
+        description = f"{len(items)} 项"
+        is_pool = category in PEAK_POOL_NEW_CONTENT_CATEGORIES
+        expanded = category in layout.expanded_categories
+        if is_pool and expanded:
+            transitions = Counter(
+                format_new_content_pool_transition(item) for item in items
+            )
+            description += "｜" + "；".join(
+                f"{transition}：{count} 只" for transition, count in transitions.items()
+            )
         choices.append(
             NewContentChoice(
                 name=f"▶ {CATEGORY_NAMES[category]}",
-                description=f"{len(items)} 项",
+                description=description,
                 action=NewContentAction("category", category),
                 key=code,
             )
         )
-        if category in layout.expanded_categories:
+        if expanded and not is_pool:
             choices.extend(
                 _item_choice(item, key=f"{code}{item_index}")
                 for item_index, item in enumerate(
