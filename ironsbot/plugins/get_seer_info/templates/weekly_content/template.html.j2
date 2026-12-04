@@ -49,12 +49,12 @@
             <table class="pool">
               <tr><th>原 → 新</th>{% for heading in pool.headers %}<th>{{ heading | e }}</th>{% endfor %}</tr>
               {% for row in pool.matrix_rows %}
-              <tr><th>{{ row.label | e }}</th>{% for cell in row.cells %}<td>{% for pet in cell %}{{ pet.entity_id }}{% if not loop.last %}、{% endif %}{% endfor %}</td>{% endfor %}</tr>
+              <tr><th>{{ row.label | e }}</th>{% for cell in row.cells %}<td>{% for pet in cell %}{% if pet.image %}<img class="art" src="{{ pet.image | e }}" alt="">{% endif %}{{ pet.entity_id }}{% if not loop.last %}、{% endif %}{% endfor %}</td>{% endfor %}</tr>
               {% endfor %}
             </table>
             {% endif %}
             {% for row in pool.direction_rows + pool.other_rows %}
-            <div class="pool">{{ row.direction | e }}：{% for pet in row.pets %}{{ pet.entity_id }}{% if not loop.last %}、{% endif %}{% endfor %}</div>
+            <div class="pool">{{ row.direction | e }}：{% for pet in row.pets %}{% if pet.image %}<img class="art" src="{{ pet.image | e }}" alt="">{% endif %}{{ pet.entity_id }}{% if not loop.last %}、{% endif %}{% endfor %}</div>
             {% endfor %}
           {% endif %}
         </td>

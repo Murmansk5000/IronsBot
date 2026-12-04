@@ -21,6 +21,7 @@ from ironsbot.utils.matcher import (
     reject_with_rule,
 )
 from ironsbot.utils.rule import no_reply
+from ironsbot.weekly_content.assets import thumbnail_key
 from ironsbot.weekly_content.commands import (
     REQUESTED_CATEGORIES,
     format_menu,
@@ -47,13 +48,16 @@ from ironsbot.weekly_content.menu import (
     focus_new_content_category,
     plan_new_content_menu,
 )
-from ironsbot.weekly_content.repository import load_new_content_index
+from ironsbot.weekly_content.repository import (
+    load_new_content_index,
+    load_weekly_thumbnails,
+)
 
 from ..config import plugin_config
 from ..group import matcher_group
 from ..prompt import PromptItem
 from ..render.pet_info import render_pet_info
-from ..render.weekly_content import render_weekly_content
+from ..render.weekly_content import render_weekly_content, weekly_thumbnail_items
 from .cloth import build_equip_message, build_suit_message
 from .mintmark import build_mintmark_message
 from .pet import build_pet_image_message
@@ -132,7 +136,19 @@ async def _display(
     entries = menu_entries(menu)
     footer = "0.【返回上级】" if can_return else "0.【退出】"
     try:
-        image = await render_weekly_content(snapshot, menu, footer)
+        keys = {
+            key
+            for item in weekly_thumbnail_items(snapshot, menu)
+            if (key := thumbnail_key(item)) is not None
+        }
+        with _repository.session() as session:
+            NewContentService(_SessionIndex(session)).require_snapshot(snapshot)
+            thumbnails = load_weekly_thumbnails(session, keys)
+        image = await render_weekly_content(
+            snapshot, menu, footer, thumbnails=thumbnails
+        )
+    except (NewContentIndexUnavailableError, NewContentSnapshotChangedError):
+        await matcher.finish("数据已更新或暂不可用，请重新发送指令查看。")
     except Exception as error:  # noqa: BLE001 - HTMLKit has no common render error.
         logger.warning(f"周更菜单出图失败：{type(error).__name__}")
         await matcher.send(format_menu(menu, entries, footer))

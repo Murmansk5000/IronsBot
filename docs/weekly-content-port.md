@@ -69,7 +69,13 @@ menus held six pet rows and twelve skill rows.
   contains no weekly mintmark/equipment rows, so this smoke did not exercise
   those selections on live weekly data. Missing rows retain the published
   text detail.
-- GitHub returned the manifest's exact blob IDs for pet head 4973 and skin
-  body 1400895 at the publication revision. That verifies availability of
-  those two files, not full asset coverage or revision pinning in the
-  upstream runtime adapter.
+- Menu thumbnails and pool portraits use the publication's Git commit and
+  verify its SHA-256 or Git blob digest. If a manifest is present, missing,
+  invalid or slow assets are omitted without retrying a mutable source.
+  The previous upstream image path is used only for legacy publications
+  without a manifest.
+- Downloaded pet head 4973 and skin body 1400895 at the registered Git
+  revision, verified both PNGs against the manifest with the candidate's
+  HTTP code, and generated a real-avatar 880 × 490 root menu. The full
+  upstream branch suite then passed 81 tests. This is a menu smoke; native
+  detail-card renderers still follow their upstream asset policies.

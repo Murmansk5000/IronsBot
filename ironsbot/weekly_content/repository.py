@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy.exc import SQLAlchemyError
 
 from ._values import require_bool_flag, require_int
+from .assets import PinnedThumbnail
 from .index import (
     NewContentIndex,
     NewContentIndexCategoryState,
@@ -18,6 +19,32 @@ from .index import (
 
 if TYPE_CHECKING:
     from sqlmodel import Session
+
+
+def load_weekly_thumbnails(
+    session: Session,
+    keys: set[tuple[str, str]],
+) -> dict[tuple[str, str], PinnedThumbnail] | None:
+    """Return None only for a legacy publication with no manifest."""
+    connection = session.connection()
+    found = connection.exec_driver_sql(
+        "SELECT 1 FROM sqlite_master "
+        "WHERE type='table' AND name='render_asset_manifest'"
+    ).first()
+    if found is None:
+        return None
+    thumbnails = {}
+    for kind, key in sorted(keys):
+        row = connection.exec_driver_sql(
+            "SELECT source, sha256 FROM render_asset_manifest "
+            "WHERE asset_kind = ? AND asset_key = ? AND available = 1",
+            (kind, key),
+        ).first()
+        if row is not None:
+            thumbnail = PinnedThumbnail.from_manifest(str(row[0]), str(row[1] or ""))
+            if thumbnail is not None:
+                thumbnails[kind, key] = thumbnail
+    return thumbnails
 
 
 def load_new_content_index(session: Session) -> NewContentIndex:
