@@ -52,7 +52,7 @@ def subscription_confirmation(
             actor=selected.message.actor,
             accepted=accepted,
         )
-        return OutboundMessage.from_text(result or "该订阅建议已失效，请重新查询。")
+        return result or OutboundMessage.from_text("该订阅建议已失效，请重新查询。")
 
     return sessions.offer_menu(
         context,

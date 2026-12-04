@@ -18,12 +18,18 @@ from ironsbot.config.models.messaging import (
 from ironsbot.config.models.operations import HeadlessConfig, HeadlessNoticeConfig
 from ironsbot.config.models.seer import TeamResourceConfig
 from ironsbot.core.command_catalog import CommandCatalog, CommandContext
-from ironsbot.core.outbound import SendResult
+from ironsbot.core.outbound import MentionPart, SendResult, TextPart
 from ironsbot.core.platform import ActorRef, ConversationRef, Platform
 from ironsbot.core.plugin_install import PluginContribution
 from ironsbot.integrations.headless_seer.client import ClientManager
+from ironsbot.integrations.qq_official.message_rendering import (
+    QQOfficialTextPayload,
+    render_qq_official_outbound_message,
+)
 from ironsbot.integrations.storage.team_resources import TeamResourceSubscriptionStore
 from ironsbot.services.ai.input_routing import AiInputRoutingService
+from ironsbot.services.identity_link_store import OfficialIdentity
+from ironsbot.services.identity_principals import IdentityPrincipalService
 from ironsbot.services.messaging.addressed_input import AddressedInputHintService
 from ironsbot.services.messaging.command_cooldown import CommandCooldownService
 from ironsbot.services.operations.headless import HeadlessService
@@ -548,3 +554,93 @@ async def test_default_mentions_do_not_cross_platforms(
     )
 
     assert store.list_conversation(conversation)[0].mention_actors == ()
+
+
+@pytest.mark.asyncio
+async def test_official_subscription_receipt_prefers_verified_qq(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    group = ConversationRef(Platform.QQ_OFFICIAL, "group", "group", account_id="app")
+    operator = ActorRef(Platform.QQ_OFFICIAL, "operator", "member", group.id, "app")
+    linked = ActorRef(Platform.QQ_OFFICIAL, "linked", "member", group.id, "app")
+    unlinked = ActorRef(Platform.QQ_OFFICIAL, "unlinked", "member", group.id, "app")
+    mismatched = ActorRef(Platform.QQ_OFFICIAL, "mismatched", "member", "other", "app")
+    other_account = ActorRef(
+        Platform.QQ_OFFICIAL, "other-account", "member", group.id, "other-app"
+    )
+    principals = IdentityPrincipalService()
+    principals.register_official_link(
+        onebot_qq_id="12345678",
+        official=OfficialIdentity("app", "member", linked.id, group.id),
+    )
+    principals.register_official_link(
+        onebot_qq_id="12345679",
+        official=OfficialIdentity("app", "member", mismatched.id, "other"),
+    )
+    principals.register_official_link(
+        onebot_qq_id="12345680",
+        official=OfficialIdentity("other-app", "member", other_account.id, group.id),
+    )
+    store = TeamResourceSubscriptionStore(tmp_path / "qq_state.sqlite")
+    service = TeamResourceService(
+        TeamResourceConfig(),
+        store,
+        HEADLESS,
+        TEST_RUNTIME.features,
+        FakeTeamResourceNoticeSender(),
+        _onebot_actor=principals.onebot_actor,
+    )
+    monkeypatch.setattr(
+        TeamResourceService,
+        "query",
+        AsyncMock(return_value=TeamResourceResult(TEAM_ID, "示例战队", "", 500)),
+    )
+    actors = (linked, unlinked, mismatched, other_account)
+    target = TeamResourceSubscriptionTarget(group, actors)
+
+    receipt = await service.add_target_subscription(
+        target=target, team_id=TEAM_ID, threshold=3000, operator=operator
+    )
+
+    assert receipt.parts == (
+        MentionPart(unlinked),
+        TextPart(
+            f"已订阅本群战队：示例战队（{TEAM_ID}）。\n"
+            "资源阈值：3000\n提醒对象：上方 @ 的成员、12345678、暂无法显示、暂无法显示"
+        ),
+    )
+    (payload,) = render_qq_official_outbound_message(receipt, conversation=group)
+    assert isinstance(payload, QQOfficialTextPayload)
+    assert payload.markdown
+    assert payload.content.count("<qqbot-at-user") == 1
+    assert '<qqbot-at-user id="unlinked" />' in payload.content
+    assert "mismatched" not in payload.content
+    assert "other-account" not in payload.content
+    listing = service.subscriptions_message(target)
+    assert "｜提醒 12345678、暂无法显示、暂无法显示、暂无法显示" in listing
+    assert all(actor.id not in listing for actor in (*actors, operator))
+    assert store.list_conversation(group)[0].mention_actors == actors
+
+
+@pytest.mark.asyncio
+async def test_onebot_subscription_receipt_uses_target_qq_without_ping(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    service = _service(TeamResourceConfig(), tmp_path / "qq_state.sqlite")
+    monkeypatch.setattr(
+        TeamResourceService,
+        "query",
+        AsyncMock(return_value=TeamResourceResult(TEAM_ID, "示例战队", "", 500)),
+    )
+    target = TeamResourceSubscriptionTarget(_group(), (_actor(234),))
+
+    receipt = await service.add_target_subscription(
+        target=target, team_id=TEAM_ID, threshold=None, operator=_actor(OWNER_ID)
+    )
+
+    assert len(receipt.parts) == 1
+    assert isinstance(receipt.parts[0], TextPart)
+    assert receipt.parts[0].text.endswith("提醒对象：234")
+    assert "｜提醒 234" in service.subscriptions_message(target)
