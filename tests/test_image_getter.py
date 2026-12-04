@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from ironsbot.app.lifecycle import TaskOwner
+from ironsbot.integrations.http import seer_images
 from ironsbot.integrations.http.clients import HttpClients
 from ironsbot.integrations.http.seer_images import HttpSeerImageSource
 from ironsbot.integrations.seer_data.pet_image_assets import load_pet_image_assets
@@ -17,6 +18,7 @@ from ironsbot.integrations.storage.seer_assets import (
     SeerAssetStore,
     SeerAssetStoreLimits,
 )
+from ironsbot.services.seer.asset_diagnostics import pet_info_portrait_fetch
 from ironsbot.services.seer.images import (
     ImageKind,
     ImageSourceError,
@@ -217,6 +219,36 @@ def test_battle_effect_image_uses_the_published_asset_revision() -> None:
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"
         "newseer/assets/art/ui/assets/battleeffect/abnormal/19.png"
     ]
+
+
+@pytest.mark.asyncio
+async def test_pet_info_portrait_tries_cdn_on_raw_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(seer_images, "_PET_INFO_SOURCE_TIMEOUT_SECONDS", 0.02)
+    hosts: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if request.url.host == "raw.githubusercontent.com":
+            await asyncio.Event().wait()
+        return httpx.Response(HTTP_OK, content=PNG_DATA)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        source = HttpSeerImageSource(
+            HttpClients(cache=client, origin=client),
+            asset_snapshot_getter=_asset_snapshot,
+        )
+        token = pet_info_portrait_fetch.set(True)
+        try:
+            async with asyncio.timeout(1):
+                assert (
+                    await source.fetch("pet_body", "4800", fallback=False) == PNG_DATA
+                )
+        finally:
+            pet_info_portrait_fetch.reset(token)
+
+    assert hosts == ["raw.githubusercontent.com", "cdn.jsdelivr.net"]
 
 
 @pytest.mark.asyncio
@@ -642,6 +674,51 @@ async def test_strict_render_assets_retry_failure_without_caching_placeholder(
             == recovered
         )
         assert len(urls) == request_count
+
+
+@pytest.mark.asyncio
+async def test_timed_out_portrait_waiter_leaves_shared_download_cacheable(
+    tmp_path: Path,
+) -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+    requests = 0
+
+    async def respond(_request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        started.set()
+        await release.wait()
+        return httpx.Response(HTTP_OK, content=PNG_DATA)
+
+    owner = TaskOwner()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        store = SeerAssetStore(
+            HttpSeerImageSource(
+                HttpClients(cache=client, origin=client),
+                asset_snapshot_getter=_asset_snapshot,
+            ),
+            tmp_path,
+            SeerAssetStoreLimits(1024, 1024 * 1024, 1, 0),
+            spawn=owner.create,
+        )
+        token = pet_info_portrait_fetch.set(True)
+        try:
+            first = asyncio.create_task(store.fetch("pet_body", "4800", fallback=False))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            second = asyncio.create_task(
+                store.fetch("pet_body", "4800", fallback=False)
+            )
+            release.set()
+            assert await asyncio.wait_for(second, timeout=2) == PNG_DATA
+            assert await store.fetch("pet_body", "4800", fallback=False) == PNG_DATA
+            assert requests == 1
+        finally:
+            release.set()
+            pet_info_portrait_fetch.reset(token)
+            await owner.cancel_all()
 
 
 @pytest.mark.asyncio
