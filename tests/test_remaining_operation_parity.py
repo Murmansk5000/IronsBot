@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from ironsbot.config.models.ai import AiConfig
 from ironsbot.core.message_input import MessageInputContext
-from ironsbot.core.outbound import OutboundMessage, SendResult
+from ironsbot.core.outbound import MentionPart, OutboundMessage, SendResult, TextPart
 from ironsbot.core.platform import (
     ActorRef,
     ConversationRef,
@@ -129,11 +129,15 @@ async def test_shared_ai_only_returns_final_response(platform: Platform) -> None
 @pytest.mark.asyncio
 @pytest.mark.parametrize("platform", [Platform.ONEBOT, Platform.QQ_OFFICIAL])
 async def test_subscription_execution_rechecks_role(platform: Platform) -> None:
+    admin = _context(platform, "admin")
+    receipt = OutboundMessage(
+        (MentionPart(admin.message.actor), TextPart("subscribed"))
+    )
     service = Mock(
         allows_target=Mock(return_value=True),
         is_superuser=Mock(return_value=False),
         parse_manage=parse_team_resource_manage_command,
-        add_target_subscription=AsyncMock(return_value="subscribed"),
+        add_target_subscription=AsyncMock(return_value=receipt),
     )
     operations = build_portable_team_resource_operations(
         service, Mock(), Mock(), PortableQuerySessions()
@@ -143,8 +147,8 @@ async def test_subscription_execution_rechecks_role(platform: Platform) -> None:
     assert isinstance(denied, OutboundMessage)
     assert not denied.request_succeeded
     service.add_target_subscription.assert_not_awaited()
-    admin = _context(platform, "admin")
-    await operations["team_resource.subscribe"](admin.text, admin)
+    accepted = await operations["team_resource.subscribe"](admin.text, admin)
+    assert accepted is receipt
     service.add_target_subscription.assert_awaited_once()
 
 

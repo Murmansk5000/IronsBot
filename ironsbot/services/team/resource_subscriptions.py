@@ -5,12 +5,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
+from typing import Literal, NamedTuple, Protocol
 
 from ironsbot.core.platform import ActorRef, ConversationRef
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
 
 _ADD_PREFIXES = ("订阅战队", "添加战队", "战队订阅")
 _REMOVE_PREFIXES = ("取消订阅战队", "删除订阅战队", "战队取消订阅")
@@ -185,7 +182,3 @@ def parse_team_resource_manage_command(
                 manual_mention,
             )
     return None
-
-
-def format_subscription_actors(actors: Sequence[ActorRef]) -> str:
-    return "、".join(actor.id for actor in actors) if actors else "无"

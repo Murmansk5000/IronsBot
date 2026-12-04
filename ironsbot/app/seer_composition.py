@@ -279,6 +279,7 @@ def build_seer_components(  # noqa: PLR0913, PLR0915 - explicit composition boun
             settings.seer.team_resource,
             settings.qq_references,
         ),
+        _onebot_actor=identity_principals.onebot_actor,
     )
     rank = RankService(
         settings.seer.rank,

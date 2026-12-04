@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 from ironsbot.core.commands import command_text_matches
+from ironsbot.core.outbound import MentionPart, OutboundMessage, TextPart
+from ironsbot.core.platform import Platform
 from ironsbot.core.time import scheduled_clock_time
 from ironsbot.services.operations.headless_errors import (
     DisconnectedError,
@@ -27,12 +29,11 @@ from ironsbot.services.team.resource_subscriptions import (
     TeamResourceSubscriptionPrompt,
     TeamResourceSubscriptionTarget,
     TeamResourceSubscriptionUpdate,
-    format_subscription_actors,
     parse_team_resource_manage_command,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from ironsbot.config.models.seer import TeamResourceConfig
     from ironsbot.core.feature_policy import FeatureService
@@ -90,6 +91,7 @@ class TeamResourceService:
     _features: FeatureService
     _sender: TeamResourceNoticeSender
     _default_mention_actors: tuple[ActorRef, ...] = ()
+    _onebot_actor: Callable[[ActorRef], ActorRef | None] | None = None
 
     @property
     def enabled(self) -> bool:
@@ -191,9 +193,11 @@ class TeamResourceService:
             )
             line = f"{index}. {label}｜阈值 {subscription.threshold}"
             if isinstance(subscription, TeamResourceSubscription):
-                line += (
-                    f"｜提醒 {format_subscription_actors(subscription.mention_actors)}"
+                labels = (
+                    self._reminder_qq(actor, target.conversation) or "暂无法显示"
+                    for actor in subscription.mention_actors
                 )
+                line += f"｜提醒 {'、'.join(labels) or '无'}"
             lines.append(line)
         lines.extend(("", *self._manage_usage_lines(target)))
         return "\n".join(lines)
@@ -220,13 +224,13 @@ class TeamResourceService:
         team_id: int,
         threshold: int | None,
         operator: ActorRef,
-    ) -> str:
+    ) -> OutboundMessage:
         if not is_valid_team_id(team_id):
-            return TEAM_ID_ERROR_MESSAGE
+            return OutboundMessage.from_text(TEAM_ID_ERROR_MESSAGE)
         try:
             result = await self.query(team_id)
         except TeamResourceQueryError as error:
-            return str(error)
+            return OutboundMessage.from_text(str(error))
 
         effective_threshold = threshold or self._config.default_threshold
         mention_actors = (
@@ -242,13 +246,72 @@ class TeamResourceService:
             operator=operator,
         )
         prefix = "已订阅本群战队" if target.is_group else "已订阅战队"
-        reminder = (
-            format_subscription_actors(mention_actors) if target.is_group else "你"
-        )
-        return (
+        return self._subscription_receipt(
             f"{prefix}：{result.team_name}（{result.team_id}）。\n"
-            f"资源阈值：{effective_threshold}\n"
-            f"提醒对象：{reminder}"
+            f"资源阈值：{effective_threshold}\n",
+            TeamResourceSubscriptionTarget(target.recipient, mention_actors),
+        )
+
+    @staticmethod
+    def _is_official_group_member(
+        actor: ActorRef, conversation: ConversationRef | None
+    ) -> bool:
+        return (
+            conversation is not None
+            and conversation.platform is Platform.QQ_OFFICIAL
+            and conversation.kind == "group"
+            and conversation.account_id is not None
+            and actor.platform is conversation.platform
+            and actor.kind == "member"
+            and actor.account_id == conversation.account_id
+            and actor.scope_id == conversation.id
+        )
+
+    def _reminder_qq(
+        self, actor: ActorRef, conversation: ConversationRef | None
+    ) -> str | None:
+        if (
+            actor.platform is Platform.QQ_OFFICIAL
+            and not self._is_official_group_member(actor, conversation)
+        ):
+            return None
+        qq_actor = (
+            actor
+            if actor.platform is Platform.ONEBOT
+            else self._onebot_actor(actor)
+            if self._onebot_actor is not None
+            else None
+        )
+        if (
+            qq_actor is not None
+            and qq_actor.platform is Platform.ONEBOT
+            and qq_actor.id.isascii()
+            and qq_actor.id.isdecimal()
+        ):
+            return qq_actor.id
+        return None
+
+    def _subscription_receipt(
+        self, text: str, target: TeamResourceSubscriptionTarget, *, suffix: str = ""
+    ) -> OutboundMessage:
+        if not target.is_group:
+            return OutboundMessage.from_text(f"{text}提醒对象：你{suffix}")
+
+        conversation = target.conversation
+        mentions: list[MentionPart] = []
+        labels: list[str] = []
+        for actor in target.mention_actors:
+            if (qq := self._reminder_qq(actor, conversation)) is not None:
+                labels.append(qq)
+            elif self._is_official_group_member(actor, conversation):
+                mentions.append(MentionPart(actor))
+            else:
+                labels.append("暂无法显示")
+        if mentions:
+            labels.insert(0, "上方 @ 的成员")
+        reminder = "、".join(labels) or "无"
+        return OutboundMessage(
+            (*mentions, TextPart(f"{text}提醒对象：{reminder}{suffix}"))
         )
 
     def answer_prompt(
@@ -257,7 +320,7 @@ class TeamResourceService:
         conversation: ConversationRef,
         actor: ActorRef,
         accepted: bool,
-    ) -> str | None:
+    ) -> OutboundMessage | None:
         prompt = self._store.get_pending_prompt(conversation)
         if prompt is None or prompt.prompted_by != actor:
             return None
@@ -267,7 +330,7 @@ class TeamResourceService:
             accepted=accepted,
         )
         if not accepted:
-            return (
+            return OutboundMessage.from_text(
                 "已跳过本群战队订阅提示。以后需要时，群主/管理员仍可发送"
                 "“订阅战队123456”添加。"
             )
@@ -281,7 +344,9 @@ class TeamResourceService:
             item.team_id == prompt.team_id
             for item in self._subscriptions_for_target(target)
         ):
-            return f"本群已订阅战队 {prompt.team_id}，保留现有订阅设置。"
+            return OutboundMessage.from_text(
+                f"本群已订阅战队 {prompt.team_id}，保留现有订阅设置。"
+            )
         self._save_target_subscription(
             target=target,
             result=result,
@@ -289,12 +354,11 @@ class TeamResourceService:
             operator=actor,
         )
         label = prompt.team_name or str(prompt.team_id)
-        return (
+        return self._subscription_receipt(
             f"已订阅本群战队：{label}（{prompt.team_id}）。\n"
-            f"资源阈值：{self._config.default_threshold}\n"
-            "提醒对象："
-            f"{format_subscription_actors(self.default_mention_actors)}\n"
-            "还可以继续发送“订阅战队123456”添加更多战队。"
+            f"资源阈值：{self._config.default_threshold}\n",
+            target,
+            suffix="\n还可以继续发送“订阅战队123456”添加更多战队。",
         )
 
     async def query_overview(
