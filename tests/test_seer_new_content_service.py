@@ -1,5 +1,6 @@
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -13,6 +14,7 @@ from ironsbot.integrations.seer_data.new_content_repository import (
 from ironsbot.services.seer.new_content import (
     NEW_CONTENT_CATEGORIES,
     NewContentCategory,
+    NewContentCategoryState,
     NewContentIndex,
     NewContentIndexItem,
     NewContentIndexUnavailableError,
@@ -368,6 +370,13 @@ def test_root_preview_keeps_additions_and_skips_new_pet_skills() -> None:
         {"pets": [{"id": 200, "name": "旧精灵"}]},
         "modified",
     )
+    unlinked_skill = NewContentItem(
+        "skill",
+        5,
+        "无有效精灵关联",
+        5,
+        {"pets": [{"name": "旧精灵"}, {"id": -1}, {"id": True}]},
+    )
     snapshot = NewContentSnapshot(
         baseline_established=True,
         config_version="20260911",
@@ -378,6 +387,10 @@ def test_root_preview_keeps_additions_and_skips_new_pet_skills() -> None:
             existing_pet_skill,
             shared_skill,
             modified_skill,
+            unlinked_skill,
+        ),
+        category_states=(
+            NewContentCategoryState("pet", comparison_ready=True, reason="ready"),
         ),
     )
 
@@ -389,6 +402,12 @@ def test_root_preview_keeps_additions_and_skips_new_pet_skills() -> None:
         existing_pet_skill,
     )
     assert new_content_category_preview_items(snapshot, "skill", 0) == ()
+    assert (
+        new_content_category_preview_items(
+            replace(snapshot, category_states=()), "skill", 5
+        )
+        == ()
+    )
 
 
 def test_missing_index_is_explicitly_unavailable(tmp_path: Path) -> None:
