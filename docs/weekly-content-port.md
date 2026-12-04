@@ -79,3 +79,8 @@ menus held six pet rows and twelve skill rows.
   HTTP code, and generated a real-avatar 880 × 490 root menu. The full
   upstream branch suite then passed 81 tests. This is a menu smoke; native
   detail-card renderers still follow their upstream asset policies.
+- A framework-dispatch regression feeds OneBot events through the registered
+  command and actual temporary matchers. With a local SQLite fixture and
+  no transport calls, it checks the shared preview keys, focused numeric
+  selection, return and exit, other-user isolation, group restrictions, and
+  invalidation when the publication changes. The full suite passed 82 tests.
