@@ -225,7 +225,7 @@ def _new_content_category_preview_additions(
     snapshot: NewContentSnapshot,
     category: NewContentCategory,
 ) -> tuple[NewContentItem, ...]:
-    if category != "skill":
+    if category not in {"pet", "skill"}:
         return snapshot.items_for(category)
     additions = tuple(
         item for item in snapshot.items_for(category) if item.change_kind == "added"
@@ -239,22 +239,21 @@ def _existing_pet_skill_additions(
     snapshot: NewContentSnapshot,
     skills: tuple[NewContentItem, ...],
 ) -> tuple[NewContentItem, ...]:
-    new_pets = tuple(
-        item for item in snapshot.items_for("pet") if item.change_kind == "added"
-    )
-    new_pet_ids = {item.entity_id for item in new_pets}
-    new_pet_names = {item.name.strip() for item in new_pets if item.name.strip()}
+    if not snapshot.is_category_comparable("pet"):
+        return ()
+    new_pet_ids = {
+        item.entity_id
+        for item in snapshot.items_for("pet")
+        if item.change_kind == "added"
+    }
     return tuple(
-        skill
-        for skill in skills
-        if _skill_belongs_to_existing_pet(skill, new_pet_ids, new_pet_names)
+        skill for skill in skills if _skill_belongs_to_existing_pet(skill, new_pet_ids)
     )
 
 
 def _skill_belongs_to_existing_pet(
     skill: NewContentItem,
     new_pet_ids: set[int],
-    new_pet_names: set[str],
 ) -> bool:
     pets = skill.payload.get("pets")
     if not isinstance(pets, list) or not pets:
@@ -263,17 +262,23 @@ def _skill_belongs_to_existing_pet(
         if not isinstance(pet, dict):
             continue
         raw_id = pet.get("id")
-        pet_id = (
-            raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else 0
-        )
-        pet_name = str(pet.get("name", "")).strip()
-        if pet_id:
-            if pet_id not in new_pet_ids:
-                return True
-            continue
-        if pet_name and pet_name not in new_pet_names:
+        if (
+            isinstance(raw_id, int)
+            and not isinstance(raw_id, bool)
+            and raw_id > 0
+            and raw_id not in new_pet_ids
+        ):
             return True
     return False
+
+
+def new_content_root_category_items(
+    snapshot: NewContentSnapshot, category: NewContentCategory
+) -> tuple[NewContentItem, ...]:
+    """Return the items counted by the root category heading."""
+    if category == "pet":
+        return _new_content_category_preview_additions(snapshot, category)
+    return snapshot.items_for(category)
 
 
 def format_new_content_category_count(

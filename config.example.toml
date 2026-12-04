@@ -1441,11 +1441,11 @@ refresh_stale_after_hours = 336
 
 [seer.new_content]
 # Default: []
-# EN: Root-menu categories that may preview newly added entries even when the
-# category has more entries than auto_expand_max_items. Focused category menus
-# still show every addition and correction.
-# ZH: 根菜单中允许预览新增项目的分类；即使该分类项目总数超过自动展开上限也可预览。
-# 分类详情仍显示全部新增和修改。技能预览会排除本周新增精灵自带的技能。
+# EN: Root-menu categories to expand in addition to the default skill preview.
+# The pet preview shows only additions; the skill preview shows only new skills
+# linked to existing pets. Focused menus still show all additions and corrections.
+# ZH: 除默认展开的技能外，根菜单还要展开的分类。精灵预览只列新增精灵，
+# 技能预览只列旧精灵新增的技能；分类详情仍显示全部新增和修改。
 expanded_categories = []
 # Default: 5
 # EN: Maximum additions shown for each root-menu preview; 0 disables previews.

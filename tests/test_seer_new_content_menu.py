@@ -49,9 +49,7 @@ def _snapshot(*categories: NewContentCategory) -> NewContentSnapshot:
 
 def test_plan_filters_unavailable_and_empty_categories() -> None:
     snapshot = _snapshot("pet", "skill")
-    layout = plan_new_content_menu(
-        snapshot, ("skill", "achievement"), expanded_categories=frozenset({"skill"})
-    )
+    layout = plan_new_content_menu(snapshot, ("skill", "achievement"))
 
     assert isinstance(layout, NewContentMenuLayout)
     assert layout.display_categories == ("skill",)
@@ -61,6 +59,10 @@ def test_plan_filters_unavailable_and_empty_categories() -> None:
     assert menu.choices[1].action.item == snapshot.items[1]
     with pytest.raises(ValueError, match="not available"):
         focus_new_content_category(layout, "pet")
+
+    folded = plan_new_content_menu(snapshot, ("skill",), preview_max_items=0)
+    assert isinstance(folded, NewContentMenuLayout)
+    assert not folded.expanded_categories
 
 
 def test_chip_modifications_preview_five_and_join_autocard_menu() -> None:
@@ -227,13 +229,26 @@ def test_explicit_preview_is_bounded_and_keeps_corrections_folded() -> None:
         snapshot,
         ("pet",),
         expanded_categories=frozenset({"pet"}),
-        preview_max_items=2,
+        preview_max_items=20,
     )
 
     assert isinstance(layout, NewContentMenuLayout)
     assert layout.expanded_categories == frozenset({"pet"})
     menu = build_new_content_menu(snapshot, layout)
-    assert [choice.action.item for choice in menu.choices[1:]] == list(items[:2])
+    assert menu.choices[0].description == "6 项"
+    assert [choice.action.item for choice in menu.choices[1:]] == list(items[:5])
+    focused = build_new_content_menu(
+        snapshot, focus_new_content_category(layout, "pet")
+    )
+    assert [choice.action.item for choice in focused.choices] == list(items)
+
+    corrections = replace(snapshot, items=items[-1:])
+    folded = plan_new_content_menu(
+        corrections, ("pet",), expanded_categories=frozenset({"pet"})
+    )
+    assert isinstance(folded, NewContentMenuLayout)
+    assert not folded.expanded_categories
+    assert len(build_new_content_menu(corrections, folded).choices) == 1
 
 
 def test_incomparable_category_is_not_reported_as_no_changes() -> None:
