@@ -66,3 +66,25 @@ def test_skill_detail_uses_release_payload_and_strips_game_markup() -> None:
     assert "已渲染" in detail
     assert "示例精灵（125）" in detail
     assert "[color" not in detail
+
+
+def test_published_pet_fallback_keeps_skill_order_without_duplicate_names() -> None:
+    item = NewContentItem(
+        "pet",
+        42,
+        "示例精灵",
+        42,
+        {"skills": [{"name": "第一项"}, {"name": "第二项"}, {"name": "第一项"}, {}]},
+    )
+    assert "技能：第一项、第二项" in format_detail(item)
+
+
+def test_card_and_role_details_use_their_published_fields() -> None:
+    card = NewContentItem(
+        "autocard_card", 3, "卡牌", 3, {"cost": 0, "health": 4, "cardTxt": "攻击时触发"}
+    )
+    role = NewContentItem(
+        "autocard_role", 8, "角色", 8, {"skillName": "技能名称", "skillTxt": "技能效果"}
+    )
+    assert "费用：0\n生命：4\n攻击时触发" in format_detail(card)
+    assert "技能名称\n技能效果" in format_detail(role)

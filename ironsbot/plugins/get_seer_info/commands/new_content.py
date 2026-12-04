@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Serve published weekly content through the existing OneBot query plugin."""
 
+import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+
 from nonebot import logger
 from nonebot.adapters import Event
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent, MessageSegment
 from nonebot.matcher import Matcher
+from seerapi_models import PetORM
 from sqlmodel import Session, create_engine
 
 from ironsbot.plugins.db_sync.manager import db_manager
@@ -23,6 +29,7 @@ from ironsbot.weekly_content.detail_text import format_detail
 from ironsbot.weekly_content.diff import present_field_changes
 from ironsbot.weekly_content.index import (
     NEW_CONTENT_CATEGORIES,
+    PEAK_POOL_NEW_CONTENT_CATEGORIES,
     NewContentCategory,
     NewContentIndex,
     NewContentIndexRepositoryError,
@@ -30,6 +37,7 @@ from ironsbot.weekly_content.index import (
     NewContentItem,
     NewContentService,
     NewContentSnapshot,
+    NewContentSnapshotChangedError,
     new_content_unavailable_message,
 )
 from ironsbot.weekly_content.menu import (
@@ -42,28 +50,44 @@ from ironsbot.weekly_content.repository import load_new_content_index
 
 from ..config import plugin_config
 from ..group import matcher_group
+from ..render.pet_info import render_pet_info
 from ..render.weekly_content import render_weekly_content
+
+
+@dataclass(frozen=True)
+class _SessionIndex:
+    session: Session
+
+    def load(self) -> NewContentIndex:
+        return load_new_content_index(self.session)
 
 
 class _Repository:
     def load(self) -> NewContentIndex:
+        with self.session() as session:
+            return load_new_content_index(session)
+
+    @contextmanager
+    def session(self) -> Iterator[Session]:
         path = plugin_config.weekly_content_local_path
         if path is None:
             engine = db_manager.get_engine("seerapi")
             if engine is None:
                 raise NewContentIndexRepositoryError
             with Session(engine) as session:
-                return load_new_content_index(session)
+                yield session
+            return
 
         engine = create_engine(f"sqlite:///{path.resolve().as_uri()}?mode=ro&uri=true")
         try:
             with Session(engine) as session:
-                return load_new_content_index(session)
+                yield session
         finally:
             engine.dispose()
 
 
-_service = NewContentService(_Repository())
+_repository = _Repository()
+_service = NewContentService(_repository)
 _command = matcher_group.on_fullmatch(tuple(REQUESTED_CATEGORIES), rule=no_reply())
 
 
@@ -157,7 +181,7 @@ async def _open_selection(
                 layout = focus_new_content_category(root or start, action.category)
                 await _display(matcher, snapshot, layout, can_return=root is not None)
             elif action.item is not None:
-                await matcher.send(_detail(action.item))
+                await _send_detail(matcher, snapshot, action.item)
         await reject_with_rule(matcher, rule)
 
     await _display(matcher, snapshot, layout, can_return=False)
@@ -181,3 +205,34 @@ def _detail(item: NewContentItem) -> str:
         new = "".join(x.text for x in field.fragments if x.kind != "delete")
         lines.append(f"{field.label}：{old} → {new}")
     return "\n".join(lines)
+
+
+async def _send_detail(
+    matcher: Matcher, snapshot: NewContentSnapshot, item: NewContentItem
+) -> None:
+    text = _detail(item)
+    if item.category not in {"pet", *PEAK_POOL_NEW_CONTENT_CATEGORIES}:
+        await matcher.send(text)
+        return
+    try:
+        image = await asyncio.wait_for(
+            _pet_card(snapshot, item.entity_id), timeout=12.0
+        )
+    except (NewContentIndexUnavailableError, NewContentSnapshotChangedError):
+        await matcher.finish("数据已更新或暂不可用，请重新发送指令查看。")
+    except Exception as error:  # noqa: BLE001 - HTMLKit has no common render error.
+        logger.warning(f"周更精灵详情图生成失败：{type(error).__name__}")
+        image = None
+    if image is not None:
+        await matcher.send(MessageSegment.image(image))
+    if image is None or item.category != "pet" or item.change_kind == "modified":
+        await matcher.send(text)
+
+
+async def _pet_card(snapshot: NewContentSnapshot, pet_id: int) -> bytes | None:
+    with _repository.session() as session:
+        NewContentService(_SessionIndex(session)).require_snapshot(snapshot)
+        pet = session.get(PetORM, pet_id)
+        if pet is None:
+            return None
+        return await render_pet_info(pet, use_cache=False)

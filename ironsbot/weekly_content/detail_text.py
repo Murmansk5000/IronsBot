@@ -48,6 +48,10 @@ def format_detail(item: NewContentItem) -> str:
             text = format_new_content_autocard_chip_detail(item)
         case "autocard_sanctuary_effect":
             text = format_new_content_autocard_sanctuary_effect_detail(item)
+        case "autocard_card" | "autocard_role":
+            text = _autocard_detail(item)
+        case "pet":
+            text = _pet_detail(item)
         case _:
             details = format_new_content_item_description(item)
             description = item.payload.get("description") or item.payload.get("desc")
@@ -55,6 +59,36 @@ def format_detail(item: NewContentItem) -> str:
             if isinstance(description, str) and description:
                 text += f"\n{description}"
     return plain_weekly_text(text)
+
+
+def _autocard_detail(item: NewContentItem) -> str:
+    payload = item.payload
+    lines = [item.name, format_new_content_item_description(item)]
+    labels = {"cost": "费用", "attack": "攻击", "health": "生命"}
+    for key, label in labels.items():
+        if type(value := payload.get(key)) is int:
+            lines.append(f"{label}：{value}")
+    lines.extend(
+        value.strip()
+        for key in ("cardTxt", "skillName", "skillTxt", "skillUpgrade", "des", "desc")
+        if isinstance(value := payload.get(key), str) and value.strip()
+    )
+    return "\n".join(lines)
+
+
+def _pet_detail(item: NewContentItem) -> str:
+    lines = [item.name, format_new_content_item_description(item)]
+    if isinstance(skills := item.payload.get("skills"), list):
+        names = [
+            name
+            for skill in skills
+            if isinstance(skill, dict)
+            and isinstance(name := skill.get("name"), str)
+            and name
+        ]
+        if names:
+            lines.append("技能：" + "、".join(dict.fromkeys(names)))
+    return "\n".join(lines)
 
 
 def format_new_content_achievement_detail(item: NewContentItem) -> str:

@@ -58,5 +58,9 @@ menus held six pet rows and twelve skill rows.
 - The upstream port has its own category allowlist and uses the upstream
   prompt lifecycle; it does not add the fork's cross-user reply-anchor
   transport or copy the wider permission architecture. Selected details use
-  verified release payloads and field diffs. Additional native detail-card
-  reuse and independently versioned asset coverage are not yet verified.
+  verified release payloads and field diffs.
+- Pet and pool selections reuse the upstream native pet card with data from
+  the same weekly snapshot, bypassing the ordinary pet render cache. Produced
+  a 1200 × 3812 PNG for pet 4973 from v5 using offline image fixtures, and
+  verified that a stale snapshot was rejected. This does not verify online
+  assets or feature parity for the remaining native detail-card renderers.
