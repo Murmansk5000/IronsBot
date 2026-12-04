@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
+import asyncio
 import base64
 from contextlib import contextmanager
 from dataclasses import replace
@@ -375,29 +376,37 @@ async def test_optional_failure_is_retried_before_final_cache(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "missing_kind",
+    ("missing_kind", "hangs"),
     [
-        "pet_head",
-        "pet_body",
-        "element_type",
-        "mintmark",
-        "item",
-        "sign_buff",
+        ("pet_head", False),
+        ("pet_body", False),
+        ("element_type", False),
+        ("mintmark", False),
+        ("item", False),
+        ("sign_buff", False),
+        ("pet_body", True),
+        ("sign_buff", True),
     ],
 )
 async def test_asset_failure_uses_placeholder_without_caching(
     monkeypatch: pytest.MonkeyPatch,
     missing_kind: str,
+    *,
+    hangs: bool,
 ) -> None:
     data, cache = FakeData(), FakeCache()
     monkeypatch.setattr(
         pet_info_renderer, "load_pet_info_snapshot", lambda *_: _snapshot()
     )
+    if hangs:
+        monkeypatch.setattr(pet_info_renderer, "_PET_INFO_ASSET_TIMEOUT_SECONDS", 0.15)
 
     class Images:
         async def fetch(self, kind: str, _key: str, *, fallback: bool) -> bytes:
             assert fallback is False
             if kind == missing_kind:
+                if hangs:
+                    await asyncio.Event().wait()
                 raise ImageSourceError
             return _body_png()
 
@@ -433,6 +442,7 @@ async def test_asset_failure_uses_placeholder_without_caching(
             rendered[0]["templates"]["pet_body_img"].split(",", 1)[1]
         )
         assert body == pet_info_renderer.placeholder_image("pet_body")
+        assert rendered[0]["templates"]["special_effects"][0]["icons"]
     assert reported and reported[0][0] == missing_kind
     assert not cache.values
 

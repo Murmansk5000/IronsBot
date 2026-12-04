@@ -101,7 +101,9 @@ class SeerAssetStore:
             key,
         )
         try:
-            return await self._get_or_fetch(cache_key, request.fetch)
+            return await self._get_or_fetch(
+                cache_key, request.fetch, request.flight_policy
+            )
         except ImageSourceError:
             if request.fallback is None:
                 raise
@@ -111,6 +113,7 @@ class SeerAssetStore:
         self,
         cache_key: str,
         fetch: Callable[[], Awaitable[bytes]],
+        flight_policy: str,
     ) -> bytes:
         if (asset := self._memory.get(cache_key)) is not None:
             logger.debug("Seer asset memory hit: asset=%s", cache_key[:12])
@@ -118,14 +121,16 @@ class SeerAssetStore:
         if self._is_negative(cache_key):
             asset_stage("缺失缓存")
             raise ImageSourceStatusError(404, "cached missing image")
-        return await self._await_shared_fetch(cache_key, fetch)
+        return await self._await_shared_fetch(cache_key, fetch, flight_policy)
 
     async def _await_shared_fetch(
         self,
         cache_key: str,
         fetch: Callable[[], Awaitable[bytes]],
+        flight_policy: str,
     ) -> bytes:
-        shared = self._inflight.get(cache_key)
+        flight_key = f"{cache_key}:{flight_policy}" if flight_policy else cache_key
+        shared = self._inflight.get(flight_key)
         if shared is None:
             progress = AssetProgress(cache_key[:12])
             token = shared_asset_progress.set(progress)
@@ -139,8 +144,8 @@ class SeerAssetStore:
                 asset_wait.reset(waiter_token)
                 shared_asset_progress.reset(token)
             shared = _SharedAsset(task, progress)
-            self._inflight[cache_key] = shared
-            task.add_done_callback(lambda done: self._finish_fetch(cache_key, done))
+            self._inflight[flight_key] = shared
+            task.add_done_callback(lambda done: self._finish_fetch(flight_key, done))
         if (waiter := asset_wait.get()) is not None:
             waiter.progress = shared.progress
             waiter.task = shared.task

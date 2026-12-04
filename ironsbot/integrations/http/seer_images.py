@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -23,6 +24,8 @@ from ironsbot.services.seer.asset_diagnostics import (
     AssetAttempt,
     asset_stage,
     current_asset_progress,
+    pet_info_portrait_fetch,
+    safe_asset_identity,
 )
 from ironsbot.services.seer.images import (
     ImageSourceError,
@@ -140,6 +143,7 @@ _CNB_FALLBACK_PATHS: dict[ImageKind, tuple[str, str, str]] = {
     ),
 }
 _LOGGER = logging.getLogger(__name__)
+_PET_INFO_SOURCE_TIMEOUT_SECONDS = 10.0
 
 
 class HttpSeerImageSource:
@@ -184,35 +188,48 @@ class HttpSeerImageSource:
             raise ImageSourceError("当前数据版本缺少已验证的渲染素材清单")
         urls = self._urls_for(kind, key, snapshot)
         cnb_url = self._cnb_url_for(kind, key, snapshot)
+        bounded = kind == "pet_body" and pet_info_portrait_fetch.get()
         return PreparedImageRequest(
             identity=snapshot.cache_identity,
-            fetch=partial(self._fetch_urls, kind, key, snapshot, urls, cnb_url),
+            fetch=partial(
+                self._fetch_urls, kind, key, snapshot, urls, cnb_url, bounded=bounded
+            ),
             fallback=partial(placeholder_image, kind) if fallback else None,
+            flight_policy="pet-info" if bounded else "",
         )
 
-    async def _fetch_urls(
+    async def _fetch_urls(  # noqa: PLR0913 - immutable request inputs
         self,
         kind: ImageKind,
         key: str,
         snapshot: PublishedRenderAssetSnapshot,
         urls: tuple[str, ...],
         cnb_url: str | None,
+        *,
+        bounded: bool,
     ) -> bytes:
         last_error: ImageSourceError | None = None
         non_missing_error: ImageSourceError | None = None
-        for url in urls:
+        timeout = _PET_INFO_SOURCE_TIMEOUT_SECONDS if bounded else None
+        for index, url in enumerate(urls):
             try:
                 with _asset_attempt(
                     "github-raw"
                     if url.startswith(_PINNED_ASSET_ROOTS[0].split("{")[0])
                     else "jsdelivr"
                 ):
-                    with render_step("素材请求"):
-                        data = await self._get(self._clients.cache, url)
+                    async with asyncio.timeout(timeout):
+                        with render_step("素材请求"):
+                            data = await self._get(self._clients.cache, url)
                     asset_stage("校验与解码")
                     with render_step("素材校验与解码"):
                         validate_image_data(data)
-            except (HTTPStatusError, RequestError, ImageSourceError) as error:  # noqa: PERF203
+            except (  # noqa: PERF203 - alternate upstream after any failed source
+                HTTPStatusError,
+                RequestError,
+                ImageSourceError,
+                TimeoutError,
+            ) as error:
                 last_error = (
                     error
                     if isinstance(error, ImageSourceError)
@@ -224,6 +241,8 @@ class HttpSeerImageSource:
                 ):
                     non_missing_error = last_error
             else:
+                if bounded and index:
+                    _log_portrait_fallback(kind, key, "jsdelivr")
                 return data
         if (
             non_missing_error is not None
@@ -233,15 +252,23 @@ class HttpSeerImageSource:
         ):
             try:
                 with _asset_attempt("cnb"):
-                    data = await self._fetch_cnb(kind, cnb_url, expected_blob)
+                    async with asyncio.timeout(timeout):
+                        data = await self._fetch_cnb(kind, cnb_url, expected_blob)
                     validate_image_data(data)
-            except (HTTPStatusError, RequestError, ImageSourceError) as error:
+            except (
+                HTTPStatusError,
+                RequestError,
+                ImageSourceError,
+                TimeoutError,
+            ) as error:
                 _LOGGER.debug(
                     "CNB image fallback failed: kind=%s error_type=%s",
                     kind,
                     type(error).__name__,
                 )
             else:
+                if bounded:
+                    _log_portrait_fallback(kind, key, "cnb")
                 return data
         error = (
             non_missing_error
@@ -358,8 +385,18 @@ class HttpSeerImageSource:
         return response.content
 
 
+def _log_portrait_fallback(kind: ImageKind, key: str, source: str) -> None:
+    progress = current_asset_progress()
+    _LOGGER.info(
+        "Pet info portrait recovered: kind=%s key=%s source=%s progress=%s",
+        *safe_asset_identity(kind, key),
+        source,
+        progress.describe(monotonic()) if progress is not None else "unavailable",
+    )
+
+
 def _image_source_error(
-    error: HTTPStatusError | RequestError,
+    error: HTTPStatusError | RequestError | TimeoutError,
 ) -> ImageSourceError:
     if isinstance(error, HTTPStatusError):
         return ImageSourceStatusError(
@@ -376,6 +413,8 @@ def _attempt_outcome(error: BaseException) -> str:
         return "连接超时"
     if isinstance(error, ReadTimeout):
         return "读取超时"
+    if isinstance(error, TimeoutError):
+        return "单路时限耗尽"
     if isinstance(error, ImageSourceError):
         return "校验失败"
     return type(error).__name__

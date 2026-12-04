@@ -87,6 +87,9 @@ class AssetWait:
 
 
 asset_wait: ContextVar[AssetWait | None] = ContextVar("asset_wait", default=None)
+pet_info_portrait_fetch: ContextVar[bool] = ContextVar(
+    "pet_info_portrait_fetch", default=False
+)
 shared_asset_progress: ContextVar[AssetProgress | None] = ContextVar(
     "shared_asset_progress", default=None
 )

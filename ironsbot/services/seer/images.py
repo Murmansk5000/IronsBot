@@ -168,6 +168,7 @@ class PreparedImageRequest:
     fetch: Callable[[], Awaitable[bytes]]
     # Presentation-only fallback; its bytes must never enter the asset cache.
     fallback: Callable[[], bytes] | None = None
+    flight_policy: str = ""
 
 
 class SeerImageRequestSource(Protocol):
