@@ -17,6 +17,7 @@ from .new_content import (
     format_new_content_item_description,
     new_content_category_preview_items,
     new_content_category_unavailable_message,
+    new_content_root_category_items,
     new_content_stale_week_message,
 )
 
@@ -97,7 +98,10 @@ def plan_new_content_menu(
                 category,
                 preview_max_items,
             )
-            and category in expanded_categories
+            and (
+                category in expanded_categories
+                or (requested is None and category == "skill")
+            )
             and category not in PEAK_POOL_NEW_CONTENT_CATEGORIES
         ),
         preview_max_items=preview_max_items,
@@ -155,7 +159,7 @@ def build_new_content_menu(
     choices: list[NewContentChoice] = []
     for index, category in enumerate(layout.display_categories):
         code = chr(ord("a") + index)
-        items = snapshot.items_for(category)
+        items = new_content_root_category_items(snapshot, category)
         choices.append(
             NewContentChoice(
                 name=f"▶ {CATEGORY_NAMES[category]}",

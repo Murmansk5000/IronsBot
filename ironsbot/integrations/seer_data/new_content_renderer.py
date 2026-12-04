@@ -24,6 +24,7 @@ from ironsbot.services.seer.new_content import (
     NewContentSnapshot,
     format_new_content_category_count,
     new_content_category_preview_items,
+    new_content_root_category_items,
 )
 from ironsbot.services.seer.new_content_diff import (
     compared_text_values,
@@ -206,7 +207,7 @@ def _cache_key(  # noqa: PLR0913
     auto_expand_max_items: int,
 ) -> str:
     return render_request_cache_key(
-        "new_content_revision_v5_boss_tokens_pet_rows",
+        "new_content_revision_v6_root_pet_and_skill_previews",
         (
             snapshot,
             display_categories,
@@ -243,7 +244,7 @@ def _initial_rows(  # noqa: PLR0913 - the render inputs remain explicit
                 code=code,
                 name=CATEGORY_NAMES[category],
                 description=format_new_content_category_count(
-                    snapshot.items_for(category)
+                    new_content_root_category_items(snapshot, category)
                 ),
                 metadata="",
                 side_title="",
