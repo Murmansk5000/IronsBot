@@ -38,7 +38,7 @@ from ironsbot.services.seer.images import (
 from ironsbot.services.seer.render_pipeline import render_step
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Awaitable, Callable, Iterator
 
     from ironsbot.integrations.http.clients import HttpClients
     from ironsbot.services.seer.images import (
@@ -109,6 +109,7 @@ _CNB_INVALID_LFS_URL_MESSAGE = "CNB 立绘 LFS 下载地址无效"
 _CNB_INVALID_LFS_HOST_MESSAGE = "CNB 立绘 LFS 下载域名无效"
 _CNB_LFS_CHECKSUM_MESSAGE = "CNB 立绘 LFS 校验失败"
 _CNB_BLOB_MISMATCH_MESSAGE = "CNB 素材与当前发布版本不一致"
+_PUBLISHED_BLOB_MISMATCH_MESSAGE = "立绘与发布 Git blob 不一致"
 _CNB_FALLBACK_PATHS: dict[ImageKind, tuple[str, str, str]] = {
     "battle_effect": (
         _CNB_SUIT_REPOSITORY,
@@ -144,6 +145,9 @@ _CNB_FALLBACK_PATHS: dict[ImageKind, tuple[str, str, str]] = {
 }
 _LOGGER = logging.getLogger(__name__)
 _PET_INFO_SOURCE_TIMEOUT_SECONDS = 10.0
+_PET_INFO_BLOB_HEDGE_SECONDS = 2.0
+_PET_INFO_BLOB_TIMEOUT_SECONDS = 25.0
+_PET_INFO_BLOB_MAX_BYTES = 12 * 1024 * 1024
 
 
 class HttpSeerImageSource:
@@ -189,14 +193,82 @@ class HttpSeerImageSource:
         urls = self._urls_for(kind, key, snapshot)
         cnb_url = self._cnb_url_for(kind, key, snapshot)
         bounded = kind == "pet_body" and pet_info_portrait_fetch.get()
+        fetch = partial(
+            self._fetch_urls, kind, key, snapshot, urls, cnb_url, bounded=bounded
+        )
         return PreparedImageRequest(
             identity=snapshot.cache_identity,
-            fetch=partial(
-                self._fetch_urls, kind, key, snapshot, urls, cnb_url, bounded=bounded
-            ),
+            fetch=partial(self._fetch_pet_info_portrait, key, snapshot, fetch)
+            if bounded and cnb_url is not None
+            else fetch,
             fallback=partial(placeholder_image, kind) if fallback else None,
             flight_policy="pet-info" if bounded else "",
         )
+
+    async def _fetch_pet_info_portrait(
+        self,
+        key: str,
+        snapshot: PublishedRenderAssetSnapshot,
+        fetch: Callable[[], Awaitable[bytes]],
+    ) -> bytes:
+        if (
+            self._asset_blob_getter is None
+            or not (digest := self._asset_blob_getter("pet_body", key, snapshot))
+            or not re.fullmatch(r"[0-9a-f]{40}", digest)
+        ):
+            return await fetch()
+
+        async def primary() -> bytes:
+            return await fetch()
+
+        attempts = [asyncio.create_task(primary())]
+        try:
+            done, _ = await asyncio.wait(attempts, timeout=_PET_INFO_BLOB_HEDGE_SECONDS)
+            if done and attempts[0].exception() is None:
+                return attempts[0].result()
+            attempts.append(
+                asyncio.create_task(self._fetch_published_blob(key, digest))
+            )
+            for attempt in asyncio.as_completed(attempts):
+                try:
+                    return await attempt
+                except ImageSourceError:  # noqa: PERF203 - at most two routes
+                    continue
+            raise ImageSourceError("立绘各来源均未返回可用素材")
+        finally:
+            for task in attempts:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*attempts, return_exceptions=True)
+
+    async def _fetch_published_blob(self, key: str, digest: str) -> bytes:
+        url = f"https://api.github.com/repos/{_AUDITED_PRIMARY_REPOSITORY}/git/blobs/{digest}"
+        try:
+            with _asset_attempt("github-blob"):
+                async with (
+                    asyncio.timeout(_PET_INFO_BLOB_TIMEOUT_SECONDS),
+                    self._clients.seer_blob_slots,
+                    self._clients.cache.stream(
+                        "GET",
+                        url,
+                        headers={"Accept": "application/vnd.github.raw+json"},
+                        follow_redirects=False,
+                    ) as response,
+                ):
+                    response.raise_for_status()
+                    data = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(data) + len(chunk) > _PET_INFO_BLOB_MAX_BYTES:
+                            raise ImageSourceError("发布立绘超过下载大小限制")
+                        data.extend(chunk)
+                image = bytes(data)
+                if not image.startswith(_PNG_SIGNATURE) or _git_blob(image) != digest:
+                    raise ImageSourceError(_PUBLISHED_BLOB_MISMATCH_MESSAGE)
+                validate_image_data(image)
+        except (HTTPStatusError, RequestError, TimeoutError) as error:
+            raise _image_source_error(error) from None
+        _log_portrait_fallback("pet_body", key, "github-blob")
+        return image
 
     async def _fetch_urls(  # noqa: PLR0913 - immutable request inputs
         self,

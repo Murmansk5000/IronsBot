@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
+import asyncio
 import logging
 import ssl
 from dataclasses import dataclass, field
@@ -28,6 +29,9 @@ def _origin_client() -> AsyncClient:
 class HttpClients:
     cache: AsyncClient = field(default_factory=_cache_client)
     origin: AsyncClient = field(default_factory=_origin_client)
+    seer_blob_slots: asyncio.Semaphore = field(
+        default_factory=lambda: asyncio.Semaphore(2), init=False
+    )
 
     async def close(self) -> None:
         for client in (self.cache, self.origin):

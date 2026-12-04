@@ -252,6 +252,77 @@ async def test_pet_info_portrait_tries_cdn_on_raw_deadline(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("matches", [True, False])
+async def test_pet_info_blob_hedge_checks_published_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    matches: bool,
+) -> None:
+    monkeypatch.setattr(seer_images, "_PET_INFO_BLOB_HEDGE_SECONDS", 0.01)
+    monkeypatch.setattr(seer_images, "_PET_INFO_SOURCE_TIMEOUT_SECONDS", 0.09)
+    published = _png("published-pet-body")
+    digest = _git_blob(published)
+    urls: list[str] = []
+    primary_cancelled = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        urls.append(request.url.host)
+        if request.url.host == "api.github.com":
+            assert request.url.path.endswith(f"/git/blobs/{digest}")
+            assert request.headers["Accept"] == "application/vnd.github.raw+json"
+            return httpx.Response(HTTP_OK, content=published if matches else PNG_DATA)
+        if request.url.host == "raw.githubusercontent.com":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                primary_cancelled.set()
+        return httpx.Response(503)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        source = HttpSeerImageSource(
+            HttpClients(cache=client, origin=client),
+            asset_snapshot_getter=_asset_snapshot,
+            asset_blob_getter=lambda *_: digest,
+        )
+        token = pet_info_portrait_fetch.set(True)
+        try:
+            if matches:
+                assert (
+                    await source.fetch("pet_body", "4444", fallback=False) == published
+                )
+                assert urls == ["raw.githubusercontent.com", "api.github.com"]
+            else:
+                with pytest.raises(ImageSourceError):
+                    await source.fetch("pet_body", "4444", fallback=False)
+                assert "cnb.cool" in urls
+        finally:
+            pet_info_portrait_fetch.reset(token)
+    assert primary_cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_pet_info_fast_primary_does_not_use_blob_api() -> None:
+    hosts: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        return httpx.Response(HTTP_OK, content=PNG_DATA)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        source = HttpSeerImageSource(
+            HttpClients(cache=client, origin=client),
+            asset_snapshot_getter=_asset_snapshot,
+            asset_blob_getter=lambda *_: _git_blob(PNG_DATA),
+        )
+        token = pet_info_portrait_fetch.set(True)
+        try:
+            assert await source.fetch("pet_body", "4444", fallback=False) == PNG_DATA
+        finally:
+            pet_info_portrait_fetch.reset(token)
+    assert hosts == ["raw.githubusercontent.com"]
+
+
+@pytest.mark.asyncio
 async def test_pinned_asset_retries_same_revision_through_cdn() -> None:
     urls: list[str] = []
 
