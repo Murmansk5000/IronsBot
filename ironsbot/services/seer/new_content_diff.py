@@ -96,6 +96,7 @@ class DiffFragment:
 class FieldDiff:
     label: str
     fragments: tuple[DiffFragment, ...]
+    path: tuple[str, ...] = ()
 
 
 def _text(value: object) -> str:
@@ -208,7 +209,7 @@ def present_field_changes(item: NewContentItem) -> tuple[tuple[FieldDiff, ...], 
             if path and path[-1] in _PARAMETER_FIELDS
             else _lines(old, new)
         )
-        fields.append(FieldDiff(label or "内容", fragments))
+        fields.append(FieldDiff(label or "内容", fragments, tuple(path)))
     notices = []
     if incomplete:
         notices.append("部分旧值未提供，无法完整对比")

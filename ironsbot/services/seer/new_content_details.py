@@ -10,6 +10,8 @@ from ironsbot.core.value_coercion import require_bool_flag
 
 from .autocard import AutocardEntry, AutocardPromptValue
 from .new_content import NewContentSnapshotChangedError
+from .new_content_diff import present_field_changes
+from .new_content_text import plain_weekly_text
 from .pet_query import PetImageSelection
 from .query_result import QueryReply
 
@@ -175,6 +177,35 @@ def format_new_content_autocard_chip_detail(item: NewContentItem) -> str:
         lines.append(f"原效果：{previous}")
     lines.append(f"当前效果：{str(payload.get('description', '')).strip()}")
     return "\n".join(lines)
+
+
+def format_new_content_revision_detail(item: NewContentItem) -> str:
+    fields, notice = present_field_changes(item)
+    lines = [notice] if notice else []
+    covered_chip_effect = (
+        (
+            plain_weekly_text(
+                str(item.payload.get("previous_description", "")).strip()
+            ),
+            plain_weekly_text(str(item.payload.get("description", "")).strip()),
+        )
+        if item.category == "autocard_chip"
+        else None
+    )
+    for field in fields:
+        old = "".join(part.text for part in field.fragments if part.kind != "insert")
+        new = "".join(part.text for part in field.fragments if part.kind != "delete")
+        if (
+            field.path in {("description",), ("payload", "description")}
+            and (
+                old,
+                new,
+            )
+            == covered_chip_effect
+        ):
+            continue
+        lines.append(f"{field.label}：{old} → {new}")
+    return "\n".join(["【本周变更】", *lines]) if lines else ""
 
 
 def _skill_stat_lines(payload: dict[str, Any]) -> list[str]:
