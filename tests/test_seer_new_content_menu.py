@@ -174,8 +174,28 @@ def test_default_menu_does_not_expand_any_galaxy_category() -> None:
     assert not layout.expanded_categories
 
 
-def test_explicit_empty_expansion_overrides_defaults() -> None:
-    assert not NewContentConfig(expanded_categories=[]).expanded_categories
+@pytest.mark.parametrize(
+    "config", [NewContentConfig(), NewContentConfig(expanded_categories=[])]
+)
+def test_missing_or_empty_expansion_folds_every_category(
+    config: NewContentConfig,
+) -> None:
+    categories: tuple[NewContentCategory, ...] = (
+        "pet",
+        "skill",
+        "peak_pool",
+        "autocard_card",
+    )
+    snapshot = _snapshot(*categories)
+    layout = plan_new_content_menu(
+        snapshot, categories, expanded_categories=frozenset(config.expanded_categories)
+    )
+
+    assert isinstance(layout, NewContentMenuLayout)
+    assert not layout.expanded_categories
+    assert [
+        choice.key for choice in build_new_content_menu(snapshot, layout).choices
+    ] == ["a", "b", "c", "d"]
 
 
 def test_stale_week_notice_preserves_permission_denial() -> None:

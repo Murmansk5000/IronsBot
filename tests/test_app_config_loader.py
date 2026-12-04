@@ -269,6 +269,26 @@ def _assert_example_new_content(config: Settings) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("toml_settings", "expected"),
+    [
+        ("", []),
+        ("expanded_categories = []", []),
+        ('expanded_categories = ["pet"]', ["pet"]),
+    ],
+)
+def test_weekly_expansion_is_empty_unless_configured(
+    tmp_path: Path, toml_settings: str, expected: list[str]
+) -> None:
+    path = tmp_path / "ironsbot.toml"
+    path.write_text(f"[seer.new_content]\n{toml_settings}\n", encoding="utf-8")
+
+    config = load_settings(path, env={}).seer.new_content
+
+    assert config.expanded_categories == expected
+    assert config.auto_expand_max_items == DEFAULT_NEW_CONTENT_AUTO_EXPAND_MAX_ITEMS
+
+
 def _assert_example_identities(config: Settings) -> None:
     assert config.identities.groups["group_a"].qq == EXAMPLE_GROUP_A_ID
     assert config.identities.groups["group_b"].qq == EXAMPLE_GROUP_B_ID
