@@ -5,12 +5,13 @@ import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from nonebot import logger
 from nonebot.adapters import Event
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent, MessageSegment
-from nonebot.matcher import Matcher
-from seerapi_models import PetORM
+from nonebot.matcher import Matcher, current_bot
+from seerapi_models import EquipORM, MintmarkORM, PetORM, PetSkinORM, SuitORM
 from sqlmodel import Session, create_engine
 
 from ironsbot.plugins.db_sync.manager import db_manager
@@ -50,8 +51,16 @@ from ironsbot.weekly_content.repository import load_new_content_index
 
 from ..config import plugin_config
 from ..group import matcher_group
+from ..prompt import PromptItem
 from ..render.pet_info import render_pet_info
 from ..render.weekly_content import render_weekly_content
+from .cloth import build_equip_message, build_suit_message
+from .mintmark import build_mintmark_message
+from .pet import build_pet_image_message
+
+if TYPE_CHECKING:
+    from nonebot.adapters import Message
+    from nonebot_plugin_saa import MessageFactory
 
 
 @dataclass(frozen=True)
@@ -89,6 +98,17 @@ class _Repository:
 _repository = _Repository()
 _service = NewContentService(_repository)
 _command = matcher_group.on_fullmatch(tuple(REQUESTED_CATEGORIES), rule=no_reply())
+_NATIVE_DETAILS = frozenset(
+    {
+        "pet",
+        "pet_skin",
+        "mintmark",
+        "suit",
+        "equip",
+        "mount",
+        *PEAK_POOL_NEW_CONTENT_CATEGORIES,
+    }
+)
 
 
 def _available(event: MessageEvent) -> tuple[NewContentCategory, ...]:
@@ -211,28 +231,64 @@ async def _send_detail(
     matcher: Matcher, snapshot: NewContentSnapshot, item: NewContentItem
 ) -> None:
     text = _detail(item)
-    if item.category not in {"pet", *PEAK_POOL_NEW_CONTENT_CATEGORIES}:
+    if item.category not in _NATIVE_DETAILS:
         await matcher.send(text)
         return
     try:
-        image = await asyncio.wait_for(
-            _pet_card(snapshot, item.entity_id), timeout=12.0
-        )
+        content = await asyncio.wait_for(_native_detail(snapshot, item), timeout=12.0)
     except (NewContentIndexUnavailableError, NewContentSnapshotChangedError):
         await matcher.finish("数据已更新或暂不可用，请重新发送指令查看。")
     except Exception as error:  # noqa: BLE001 - HTMLKit has no common render error.
-        logger.warning(f"周更精灵详情图生成失败：{type(error).__name__}")
-        image = None
-    if image is not None:
-        await matcher.send(MessageSegment.image(image))
-    if image is None or item.category != "pet" or item.change_kind == "modified":
+        logger.warning(f"周更详情生成失败（{item.category}）：{type(error).__name__}")
+        content = None
+    if content is not None:
+        await matcher.send(content)
+    if (
+        content is None
+        or item.category in PEAK_POOL_NEW_CONTENT_CATEGORIES
+        or item.change_kind == "modified"
+    ):
         await matcher.send(text)
 
 
-async def _pet_card(snapshot: NewContentSnapshot, pet_id: int) -> bytes | None:
+async def _native_detail(
+    snapshot: NewContentSnapshot, item: NewContentItem
+) -> "Message | MessageSegment | None":
     with _repository.session() as session:
         NewContentService(_SessionIndex(session)).require_snapshot(snapshot)
-        pet = session.get(PetORM, pet_id)
-        if pet is None:
-            return None
-        return await render_pet_info(pet, use_cache=False)
+        if item.category in {"pet", *PEAK_POOL_NEW_CONTENT_CATEGORIES}:
+            pet = session.get(PetORM, item.entity_id)
+            if pet is None:
+                return None
+            return MessageSegment.image(await render_pet_info(pet, use_cache=False))
+        factory = await _native_message(session, item)
+        return await factory.build(current_bot.get()) if factory is not None else None
+
+
+async def _native_message(
+    session: Session, item: NewContentItem
+) -> "MessageFactory | None":
+    entity_id = item.entity_id
+    match item.category:
+        case "pet_skin":
+            skin = session.get(PetSkinORM, entity_id)
+            if (
+                skin is not None
+                and skin.resource_id == item.payload.get("resource_id")
+                and skin.pet_id == item.payload.get("pet_id")
+            ):
+                prompt = PromptItem(item.name, "", skin.resource_id)
+                return await build_pet_image_message(prompt, session)
+        case "mintmark":
+            mark = session.get(MintmarkORM, entity_id)
+            if mark is not None:
+                return await build_mintmark_message(mark)
+        case "suit":
+            suit = session.get(SuitORM, entity_id)
+            if suit is not None:
+                return await build_suit_message(suit)
+        case "equip" | "mount":
+            equip = session.get(EquipORM, entity_id)
+            if equip is not None:
+                return await build_equip_message(equip)
+    return None

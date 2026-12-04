@@ -62,5 +62,14 @@ menus held six pet rows and twelve skill rows.
 - Pet and pool selections reuse the upstream native pet card with data from
   the same weekly snapshot, bypassing the ordinary pet render cache. Produced
   a 1200 × 3812 PNG for pet 4973 from v5 using offline image fixtures, and
-  verified that a stale snapshot was rejected. This does not verify online
-  assets or feature parity for the remaining native detail-card renderers.
+  verified that a stale snapshot was rejected.
+- Skin, mintmark, suit, equipment and mount selections call existing upstream
+  builders with ORM records from the weekly session. Skin 895 resolved to
+  image resource 1400895 in a OneBot message with offline assets. The sample
+  contains no weekly mintmark/equipment rows, so this smoke did not exercise
+  those selections on live weekly data. Missing rows retain the published
+  text detail.
+- GitHub returned the manifest's exact blob IDs for pet head 4973 and skin
+  body 1400895 at the publication revision. That verifies availability of
+  those two files, not full asset coverage or revision pinning in the
+  upstream runtime adapter.
