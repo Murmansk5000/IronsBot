@@ -6,7 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from ironsbot.core.outbound import BinaryImagePart, OutboundMessage
+from ironsbot.core.outbound import BinaryImagePart, OutboundMessage, TextPart
 from ironsbot.services.portable_menu_navigation import menu_parent
 from ironsbot.services.portable_query_sessions import PortableMenuSpec
 from ironsbot.services.seer.autocard import AutocardEntry
@@ -25,6 +25,9 @@ from ironsbot.services.seer.new_content import (
     NewContentWeekExpiredError,
     new_content_stale_week_message,
     new_content_unavailable_message,
+)
+from ironsbot.services.seer.new_content_details import (
+    format_new_content_revision_detail,
 )
 from ironsbot.services.seer.new_content_menu import (
     NewContentAction,
@@ -271,12 +274,16 @@ class _PortableNewContentOperations:
             return OutboundMessage.from_text(DATABASE_UNAVAILABLE_MESSAGE)
 
         if isinstance(detail, QueryReply):
-            return detail.to_outbound()
-        if isinstance(detail, AutocardEntry):
-            return await self.resources.autocard_media.outbound(
+            reply = detail.to_outbound()
+        elif isinstance(detail, AutocardEntry):
+            reply = await self.resources.autocard_media.outbound(
                 detail,
                 include_additional_images=False,
             )
-        if isinstance(detail, str) and detail:
-            return OutboundMessage.from_text(detail)
-        return OutboundMessage.from_text("当前新增内容没有可展示的详情。")
+        elif isinstance(detail, str) and detail:
+            reply = OutboundMessage.from_text(detail)
+        else:
+            reply = OutboundMessage.from_text("当前新增内容没有可展示的详情。")
+        if revision := format_new_content_revision_detail(item):
+            return replace(reply, parts=(*reply.parts, TextPart(f"\n\n{revision}")))
+        return reply
