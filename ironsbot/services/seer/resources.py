@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from ironsbot.services.seer.mintmark import MintmarkQueryService
     from ironsbot.services.seer.new_content import (
         NewContentCategory,
+        NewContentItem,
         NewContentSnapshot,
     )
     from ironsbot.services.seer.new_content_details import NewContentDetailService
@@ -46,6 +47,8 @@ class NewContentMenuRenderer(Protocol):
         expanded_categories: frozenset[NewContentCategory],
         auto_expand_max_items: int,
         navigation_label: str = "退出",
+        *,
+        detail_item: NewContentItem | None = None,
     ) -> bytes: ...
 
 

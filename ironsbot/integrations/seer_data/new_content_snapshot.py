@@ -25,6 +25,7 @@ from ironsbot.services.seer.data import (
     DataUnavailableError,
     PublishedDataIncompleteError,
 )
+from ironsbot.services.seer.new_content import format_new_content_skill_owner_names
 from ironsbot.services.seer.new_content_diff import compared_text_values
 
 from .new_content_details import (
@@ -89,9 +90,23 @@ class NewContentSnapshotBuilder:
             return ()
         return tuple(self.prepare_item(item) for item in snapshot.items_for(category))
 
-    def prepare_item(self, item: NewContentItem) -> NewContentPreparedItem:
+    def prepare_item(
+        self, item: NewContentItem, *, preview: bool = False
+    ) -> NewContentPreparedItem:
         """Resolve every database and service value before the renderer awaits."""
 
+        if preview and item.category == "skill":
+            return NewContentPreparedItem(
+                item,
+                NewContentItemDetails(
+                    metadata="",
+                    description="",
+                    related_pets=format_new_content_skill_owner_names(
+                        item.payload.get("pets")
+                    ),
+                ),
+                None,
+            )
         try:
             autocard_entry = self._autocard_entry(item)
             details = self._item_details(item, autocard_entry)

@@ -52,6 +52,7 @@ class NewContentMenuItem:
     diff_notice: str = ""
     preview: bool = False
     change_label: str = ""
+    related_pets: str = ""
 
 
 @dataclass(frozen=True, slots=True)

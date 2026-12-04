@@ -233,3 +233,26 @@ def test_new_content_template_renders_pool_change_previews() -> None:
     assert "item.pool_preview.matrix_rows" in template
     assert "item.pool_preview.direction_rows" in template
     assert "发送字母查看分类或完整池图片" in template
+
+
+def test_root_skill_owner_and_compact_missing_thumbnail_are_in_the_heading() -> None:
+    item = replace(
+        _item(),
+        preview=True,
+        related_pets="示例精灵",
+        change_label="新增",
+        image_notice="官方图片暂未上线",
+    )
+    document = present_new_content_menu("2026-12-04", [item], {})
+    environment = Environment(
+        loader=FileSystemLoader([NEW_CONTENT_TEMPLATE_PATH, SHARED_TEMPLATE_PATH]),
+        autoescape=True,
+    )
+
+    html = environment.get_template("template.html.j2").render(document.templates)
+
+    assert '<div class="thumbnail-notice">暂无<br>图片</div>' in html
+    assert (
+        'class="change-label">新增</span><span class="skill-owner">关联精灵：' in html
+    )
+    assert "官方图片暂未上线" not in html

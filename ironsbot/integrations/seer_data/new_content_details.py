@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from seerapi_models import PetORM, SkillORM, TypeCombinationORM
 
 from ironsbot.core.value_coercion import require_bool_flag, require_int
+from ironsbot.services.seer.new_content import format_new_content_skill_owner_names
 from ironsbot.services.seer.rendering.analyze_description import (
     format_analyze_description,
     format_plain_analyze_description,
@@ -36,6 +37,7 @@ class NewContentItemDetails:
     skill: SkillDict | None = None
     friend_skill: SkillDict | None = None
     complete: bool = True
+    related_pets: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,12 +146,13 @@ def load_new_content_skill_details(
         }
     return NewContentItemDetails(
         metadata="",
-        description=_skill_related_pets(payload.get("pets")),
+        description="",
         type_id=type_id or None,
         type_name=type_name,
         skill=skill,
         friend_skill=friend_skill,
         complete=type_available and effect_details.complete,
+        related_pets=format_new_content_skill_owner_names(payload.get("pets")),
     )
 
 
@@ -196,14 +199,3 @@ def _skill_effect_text(effect: object) -> str:
 
 def _payload_int(payload: dict[str, object], key: str) -> int:
     return require_int(payload.get(key, 0), field=f"skill.{key}")
-
-
-def _skill_related_pets(value: object) -> str:
-    if not isinstance(value, list):
-        return ""
-    names = [
-        str(pet.get("name", "")).strip()
-        for pet in value
-        if isinstance(pet, dict) and str(pet.get("name", "")).strip()
-    ]
-    return f"关联精灵：{'、'.join(names)}" if names else ""

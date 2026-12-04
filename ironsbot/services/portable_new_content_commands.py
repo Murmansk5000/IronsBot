@@ -3,16 +3,19 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from ironsbot.core.outbound import BinaryImagePart, OutboundMessage, TextPart
 from ironsbot.services.portable_menu_navigation import menu_parent
 from ironsbot.services.portable_query_sessions import PortableMenuSpec
+from ironsbot.services.portable_reply import PortableReply, slow_operation_reply
 from ironsbot.services.seer.autocard import AutocardEntry
 from ironsbot.services.seer.data import (
     DataPublicationChangedError,
     DataUnavailableError,
+    PublishedDataIncompleteError,
 )
 from ironsbot.services.seer.data_query_commands import (
     NEW_CONTENT_COMMAND_SPECS,
@@ -38,6 +41,8 @@ from ironsbot.services.seer.new_content_menu import (
 )
 from ironsbot.services.seer.query_result import QueryReply
 from ironsbot.services.seer.render_pipeline import RenderFailureError
+
+WEEKLY_SKILL_PROGRESS_SECONDS = 2.0
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -92,7 +97,7 @@ class _PortableNewContentOperations:
         self,
         text: str,
         context: MessageInputContext,
-    ) -> OutboundMessage:
+    ) -> OutboundMessage | PortableReply:
         del text
         return await self._start(context, None)
 
@@ -100,7 +105,7 @@ class _PortableNewContentOperations:
         self,
         text: str,
         context: MessageInputContext,
-    ) -> OutboundMessage:
+    ) -> OutboundMessage | PortableReply:
         spec = next(
             (
                 candidate
@@ -118,7 +123,7 @@ class _PortableNewContentOperations:
         self,
         context: MessageInputContext,
         categories: tuple[NewContentCategory, ...] | None,
-    ) -> OutboundMessage:
+    ) -> OutboundMessage | PortableReply:
         try:
             snapshot = self.service.new_content_snapshot()
         except DataUnavailableError:
@@ -143,6 +148,11 @@ class _PortableNewContentOperations:
         )
         if isinstance(layout, str):
             return OutboundMessage.from_text(layout)
+        if layout.focused_category == "skill":
+            return await slow_operation_reply(
+                self._offer(context, snapshot, layout),
+                delay_seconds=WEEKLY_SKILL_PROGRESS_SECONDS,
+            )
         return await self._offer(context, snapshot, layout)
 
     async def _offer(
@@ -166,7 +176,7 @@ class _PortableNewContentOperations:
                 navigation,
             )
             prompt = OutboundMessage((BinaryImagePart(image, "image/png"),))
-        except RenderFailureError:
+        except (RenderFailureError, PublishedDataIncompleteError):
             lines = ["图片生成失败，已切换为文字菜单。", menu.title]
             lines.extend(
                 f"{choice.key or index}. {choice.name}"
@@ -187,7 +197,7 @@ class _PortableNewContentOperations:
         async def select(
             action: NewContentAction,
             context: MessageInputContext,
-        ) -> OutboundMessage:
+        ) -> OutboundMessage | PortableReply:
             if action.kind == "category":
                 return await self._offer(
                     context,
@@ -258,11 +268,24 @@ class _PortableNewContentOperations:
         snapshot: NewContentSnapshot,
         item: NewContentItem,
         context: MessageInputContext,
-    ) -> OutboundMessage:
+    ) -> OutboundMessage | PortableReply:
+        skill_image = None
         try:
             detail = await self.resources.new_content_details.select(
                 snapshot, item, execution_identity=context.execution_identity
             )
+            if item.category == "skill":
+                with suppress(RenderFailureError, PublishedDataIncompleteError):
+                    skill_image = await self.resources.new_content_menu(
+                        snapshot,
+                        ("skill",),
+                        "skill",
+                        "技能详情",
+                        frozenset(),
+                        0,
+                        "",
+                        detail_item=item,
+                    )
         except (NewContentSnapshotChangedError, DataPublicationChangedError) as error:
             notice = (
                 new_content_stale_week_message(snapshot)
@@ -285,5 +308,10 @@ class _PortableNewContentOperations:
         else:
             reply = OutboundMessage.from_text("当前新增内容没有可展示的详情。")
         if revision := format_new_content_revision_detail(item):
-            return replace(reply, parts=(*reply.parts, TextPart(f"\n\n{revision}")))
+            reply = replace(reply, parts=(*reply.parts, TextPart(f"\n\n{revision}")))
+        if skill_image is not None:
+            return PortableReply(
+                OutboundMessage((BinaryImagePart(skill_image, "image/png"),)),
+                initial_media_fallback=reply,
+            )
         return reply

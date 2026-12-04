@@ -3,12 +3,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from ironsbot.core.inbound_claims import InboundMessageKey
-from ironsbot.core.platform import Platform
+from ironsbot.core.platform import Platform, reference_digest
 from ironsbot.services.inbound_claims import MemoryInboundMessageClaims
 from ironsbot.services.portable_reply import PortableReply
 from ironsbot.services.seer.rank_list_parsing import parse_rank_player_target_command
@@ -65,13 +66,14 @@ class CommandIngress:
             recognized = self.router.recognizes(context)
             logger.info(
                 "Command inbound routed: platform=%s account=%s "
-                "input_kind=%s recognized=%s",
+                "input_kind=%s recognized=%s message_ref=%s",
                 context.message.platform.value,
                 context.execution_identity.display_name
                 if context.execution_identity is not None
                 else "unlabelled",
                 context.kind.value,
                 recognized,
+                reference_digest(context.message.message_id),
             )
             if not recognized:
                 return False
@@ -87,8 +89,29 @@ class CommandIngress:
             reply = PortableReply(await self.delivery.errors.reply(context, error))
             await self.delivery.deliver(context, reply, send, on_sent=on_sent)
         else:
-            await self.router.execute(context, send, on_sent=on_sent)
+            await self._execute_recognized(context, send, on_sent=on_sent)
         return True
+
+    async def _execute_recognized(
+        self,
+        context: MessageInputContext,
+        send: Callable[[OutboundMessage], Awaitable[SendResult]],
+        *,
+        on_sent: Callable[[DeliveryStage, SendResult], None] | None,
+    ) -> None:
+        try:
+            delivered = await self.router.execute(context, send, on_sent=on_sent)
+        except asyncio.CancelledError:
+            logger.info(
+                "Command execution cancelled: message_ref=%s",
+                reference_digest(context.message.message_id),
+            )
+            raise
+        if not delivered:
+            logger.debug(
+                "Command finished without a delivered reply: message_ref=%s",
+                reference_digest(context.message.message_id),
+            )
 
     async def _claim_delivery(self, context: MessageInputContext) -> bool:
         try:

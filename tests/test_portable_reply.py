@@ -7,7 +7,12 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from ironsbot.core.outbound import OutboundMessage, SendResult, TextPart
+from ironsbot.core.outbound import (
+    BinaryImagePart,
+    OutboundMessage,
+    SendResult,
+    TextPart,
+)
 from ironsbot.services.portable_reply import (
     PortableReply,
     deliver_portable_reply,
@@ -18,6 +23,32 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
     from ironsbot.services.portable_reply import ProgressReporter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["upload_prepare", "cos_put[1/2]", "message_submit"])
+async def test_initial_media_fallback_only_replies_before_message_submit(
+    phase: str,
+) -> None:
+    image = OutboundMessage((BinaryImagePart(b"png", "image/png"),))
+    fallback = OutboundMessage.from_text("文字详情")
+    send = AsyncMock(
+        side_effect=[
+            SendResult(delivered=False, error_code="rejected", failure_phase=phase),
+            SendResult(delivered=True, message_id="text"),
+        ]
+    )
+    expected = phase != "message_submit"
+
+    assert (
+        await deliver_portable_reply(
+            PortableReply(image, initial_media_fallback=fallback), send
+        )
+        is expected
+    )
+    assert [call.args[0] for call in send.await_args_list] == (
+        [image, fallback] if expected else [image]
+    )
 
 
 @pytest.mark.asyncio
