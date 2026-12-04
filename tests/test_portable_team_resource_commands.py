@@ -93,9 +93,9 @@ class _Service:
         team_id: int,
         threshold: int | None,
         operator: ActorRef,
-    ) -> str:
+    ) -> OutboundMessage:
         self.additions.append((target, team_id, threshold, operator))
-        return "订阅成功"
+        return OutboundMessage.from_text("订阅成功")
 
     def remove_target_subscription(
         self,

@@ -184,7 +184,7 @@ async def _manage(
             "提醒对象要使用平台的 @ 选人功能添加；手动输入 @账号 不会保存为提醒对象。"
         )
     else:
-        result = await service.add_target_subscription(
+        return await service.add_target_subscription(
             target=target,
             team_id=command.team_id,
             threshold=command.threshold,
