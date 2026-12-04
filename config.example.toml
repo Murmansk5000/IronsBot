@@ -1440,20 +1440,20 @@ rank_keys = ["图鉴积分", "成就点数", "精灵图鉴", "皮肤图鉴", "�
 refresh_stale_after_hours = 336
 
 [seer.new_content]
-# Default: the list below. An explicit [] collapses all categories.
+# Default: []; the list below is the explicit example configuration.
 # EN: Expand only the selected categories. Peak pools show change summaries.
-# ZH: 仅展开列出的分类；显式写 [] 全部折叠。巅峰池展开时显示变化摘要。
+# ZH: 省略或写 [] 时全部折叠；下面是示例清单。巅峰池展开时显示变化摘要。
 # 精灵只预览新增项，技能只预览旧精灵的新技能；子菜单仍显示全部新增和修改。
 # Other keys / 其他可选分类: mintmark, suit, equip, mount,
 # autocard_card, autocard_role, autocard_sanctuary_effect, autocard_chip.
 expanded_categories = [
-    "pet",
-    "pet_skin",
-    "skill",
-    "achievement",
-    "peak_pool",
-    "peak_expert_pool",
-    "peak_master_pool",
+    "pet",                 # 精灵
+    "pet_skin",            # 皮肤
+    "skill",               # 技能
+    "achievement",         # 成就
+    "peak_pool",           # 竞技池
+    "peak_expert_pool",    # 专家池
+    "peak_master_pool",    # 大师池
 ]
 # Default: 5
 # EN: Maximum additions shown for each root-menu preview; 0 disables previews.

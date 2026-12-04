@@ -702,17 +702,7 @@ class NewContentConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    expanded_categories: list[NewContentCategoryKey] = Field(
-        default_factory=lambda: [
-            "pet",
-            "pet_skin",
-            "skill",
-            "achievement",
-            "peak_pool",
-            "peak_expert_pool",
-            "peak_master_pool",
-        ]
-    )
+    expanded_categories: list[NewContentCategoryKey] = Field(default_factory=list)
     auto_expand_max_items: int = Field(default=5, ge=0)
 
     @field_validator("expanded_categories", mode="before")
