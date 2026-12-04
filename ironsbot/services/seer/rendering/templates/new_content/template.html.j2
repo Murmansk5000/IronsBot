@@ -68,6 +68,7 @@
     .item.preview .thumbnail-frame.square { flex-basis: 48px; width: 48px; height: 48px; }
     .item.preview .thumbnail-frame.portrait { flex-basis: 36px; width: 36px; height: 48px; }
     .change-label { display: inline; margin-left: 8px; font-size: 12px; color: #a9cde8; font-weight: 400; }
+    .skill-owner { display: inline; margin-left: 7px; font-size: 12px; color: #8dc9eb; font-weight: 400; }
     .item.no-image { min-height: 0; }
     .item.skill-item { min-height: 0; }
     .skill-content { flex: 1; min-width: 0; }
@@ -85,7 +86,9 @@
       padding: 12px; text-align: center; color: #a9cde8;
       background: linear-gradient(135deg, #102f50, #0b2038);
     }
-    .thumbnail-notice { font-size: 13px; line-height: 1.45; }
+    .thumbnail-notice { max-width: 100%; font-size: 13px; line-height: 1.45; }
+    .item.preview .thumbnail-frame.pending { padding: 2px; }
+    .item.preview .thumbnail-notice { font-size: 11px; line-height: 13px; }
     .thumbnail {
       display: block; max-width: 100%; max-height: 100%; width: auto; height: auto;
       object-fit: contain;
@@ -224,17 +227,17 @@
                 {% if item.image %}
                   <img class="thumbnail" src="{{ item.image }}">
                 {% else %}
-                  <div class="thumbnail-notice">{{ item.image_notice }}</div>
+                  <div class="thumbnail-notice">{% if item.preview %}暂无<br>图片{% else %}{{ item.image_notice }}{% endif %}</div>
                 {% endif %}
               </div>
             {% endif %}
             <div class="content">
               <div class="content-main">
-                <div class="item-name">{{ bounded_text(item.name) }}{% if item.change_label %}<span class="change-label">{{ item.change_label }}</span>{% endif %}</div>
-                {% if not item.preview and (item.metadata or item.type_icon or item.gender_icon) %}
+                <div class="item-name">{{ bounded_text(item.name) }}{% if item.change_label %}<span class="change-label">{{ item.change_label }}</span>{% endif %}{% if item.related_pets %}<span class="skill-owner">关联精灵：{{ bounded_text(item.related_pets) }}</span>{% endif %}</div>
+                {% if not item.preview and (item.metadata or (item.type_icon and not item.skill) or item.gender_icon) %}
                   <div class="metadata">
                     {{ bounded_text(item.metadata) }}
-                    {% if item.type_icon %}
+                    {% if item.type_icon and not item.skill %}
                       <span>|</span><img class="metadata-icon" src="{{ item.type_icon }}">{{ item.type_name }}
                     {% endif %}
                     {% if item.gender_icon %}
@@ -309,6 +312,7 @@
         {% endif %}
       {% endfor %}
     </section>
+    {% if navigation_label | default('退出') %}
     <footer class="footer">
       {% if focused_category %}
       发送数字查看详情，发送 <kbd>0</kbd> {{ navigation_label | default('退出') }}
@@ -316,6 +320,7 @@
       发送字母查看分类或完整池图片，发送编号查看详情，发送 <kbd>0</kbd> {{ navigation_label | default('退出') }}
       {% endif %}
     </footer>
+    {% endif %}
   </main>
 </body>
 </html>

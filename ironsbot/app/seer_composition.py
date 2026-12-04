@@ -169,6 +169,7 @@ if TYPE_CHECKING:
     )
     from ironsbot.services.seer.new_content import (
         NewContentCategory,
+        NewContentItem,
         NewContentSnapshot,
     )
     from ironsbot.services.seer.render_coordinator import RenderCoordinator
@@ -430,6 +431,8 @@ def build_seer_components(  # noqa: PLR0913, PLR0915 - explicit composition boun
         expanded_categories: frozenset[NewContentCategory],
         auto_expand_max_items: int,
         navigation_label: str = "退出",
+        *,
+        detail_item: NewContentItem | None = None,
     ) -> bytes:
         with render_sessions.open() as inputs:
             NewContentService(
@@ -448,6 +451,7 @@ def build_seer_components(  # noqa: PLR0913, PLR0915 - explicit composition boun
                 expanded_categories,
                 auto_expand_max_items,
                 navigation_label,
+                detail_item=detail_item,
             )
 
     weekly_preview_images = CachedWeeklyPreviewImageSource(

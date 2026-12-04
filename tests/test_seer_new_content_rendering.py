@@ -37,6 +37,7 @@ from ironsbot.services.seer.autocard import AutocardEntry, AutocardPromptValue
 from ironsbot.services.seer.data import PublishedDataIncompleteError
 from ironsbot.services.seer.new_content import (
     NewContentCategory,
+    NewContentCategoryState,
     NewContentItem,
     NewContentSnapshot,
 )
@@ -789,7 +790,8 @@ def test_skill_menu_details_match_pet_skill_fields() -> None:
     assert details.metadata == ""
     assert details.type_id == electric_type_id
     assert details.type_name == "电"
-    assert details.description == "关联精灵：雷伊"
+    assert details.description == ""
+    assert details.related_pets == "雷伊"
     assert details.skill is not None
     assert details.skill["category_name"] == "物理攻击"
     assert details.skill["power"] == expected_power
@@ -803,6 +805,82 @@ def test_skill_menu_details_match_pet_skill_fields() -> None:
     assert details.friend_skill is not None
     assert details.friend_skill["friend_bonus"] is True
     assert details.friend_skill["effects"] == [{"id": 32, "info": "恢复自身体力"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("view", ["root", "category", "single"])
+async def test_weekly_skill_view_keeps_verified_owner_and_full_cards(
+    view: str,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    async def render_html(
+        template_path: object,
+        template_name: str,
+        templates: Mapping[str, Any],
+        **_kwargs: object,
+    ) -> bytes:
+        del template_path, template_name
+        captured.update(templates)
+        return b"image"
+
+    item = _item(
+        "skill",
+        10001,
+        info="已验证效果",
+        type_id=5,
+        pets=[
+            {"id": 70, "name": "雷伊"},
+            {"id": 70, "name": "重复"},
+            {"name": "未证实"},
+        ],
+    )
+    sibling = _item("skill", 10002, pets=[{"id": 71, "name": "精灵B"}])
+    skills: dict[int, object] = {
+        ident: SimpleNamespace(
+            skill_effect=[
+                SimpleNamespace(effect_id=31, analyze_info="效果正文", info="")
+            ],
+            friend_skill_effect=[],
+            hide_effect=None,
+        )
+        for ident in (10001, 10002)
+    }
+    data = _RichData(
+        {(_RichData.type_combination, 5): SimpleNamespace(name="电")},
+        skills=skills if view != "root" else {},
+    )
+    snapshot = NewContentSnapshot(
+        baseline_established=True,
+        config_version="20260904",
+        weekly_cycle="2026-09-04",
+        items=(item, sibling),
+        category_states=(
+            NewContentCategoryState("pet", comparison_ready=True, reason="comparable"),
+        ),
+    )
+    images = _Images()
+    await render_new_content_menu(
+        _Cache(),  # type: ignore[arg-type]
+        data,  # type: ignore[arg-type]
+        images,  # type: ignore[arg-type]
+        _Autocard(),  # type: ignore[arg-type]
+        render_html,
+        snapshot,
+        ("skill",),
+        None if view == "root" else "skill",
+        expanded_categories=frozenset({"skill"}),
+        navigation_label="" if view == "single" else "退出",
+        detail_item=item if view == "single" else None,
+    )
+    rows = [row for row in captured["items"] if not row.is_category]
+    assert len(rows) == (1 if view == "single" else 2)
+    assert rows[0].related_pets == "雷伊"
+    if view == "root":
+        assert rows[0].skill is None
+        assert images.requests == []
+    else:
+        assert rows[0].skill["effects"] == [{"id": 31, "info": "效果正文"}]
 
 
 def test_skill_menu_details_format_official_rich_text() -> None:

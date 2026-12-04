@@ -22,6 +22,7 @@ from ironsbot.services.seer.new_content import (
     NewContentCategory,
     NewContentItem,
     NewContentSnapshot,
+    NewContentSnapshotChangedError,
     format_new_content_category_count,
     new_content_category_preview_items,
     new_content_root_category_items,
@@ -74,6 +75,8 @@ async def render_new_content_menu(  # noqa: PLR0913
     expanded_categories: frozenset[NewContentCategory] = frozenset(),
     auto_expand_max_items: int = 5,
     navigation_label: str = "退出",
+    *,
+    detail_item: NewContentItem | None = None,
 ) -> bytes:
     """Render a release menu after all database state is frozen in a snapshot."""
 
@@ -86,6 +89,7 @@ async def render_new_content_menu(  # noqa: PLR0913
         auto_expand_max_items,
     )
     request_key += f":navigation={navigation_label}"
+    request_key += _skill_detail_cache_suffix(snapshot, detail_item)
     cache_entry = cache.entry("new_content", request_key)
     if cached := cache_entry.get():
         return cached
@@ -107,15 +111,25 @@ async def render_new_content_menu(  # noqa: PLR0913
         )
         for category in expanded
     }
-    prepared_items = tuple(
-        builder.prepare_item(item)
-        for category in display_categories
-        if focused_category is not None or category in expanded
-        for item in (
-            snapshot.items_for(category)
-            if focused_category is not None
-            else preview_items[category]
+    items = (
+        (detail_item,)
+        if detail_item is not None
+        else tuple(
+            item
+            for category in display_categories
+            if focused_category is not None or category in expanded
+            for item in (
+                snapshot.items_for(category)
+                if focused_category is not None
+                else preview_items[category]
+            )
         )
+    )
+    prepared_items = tuple(
+        builder.prepare_item(
+            item, preview=focused_category is None and detail_item is None
+        )
+        for item in items
     )
     incomplete = next(
         (prepared for prepared in prepared_items if not prepared.details.complete),
@@ -144,13 +158,17 @@ async def render_new_content_menu(  # noqa: PLR0913
             focused_category,
         ),
     )
-    rows = _initial_rows(
-        snapshot,
-        display_categories,
-        prepared_items,
-        focused_category,
-        expanded,
-        pool_previews,
+    rows = (
+        [_content_row("", prepared_items[0])]
+        if detail_item is not None
+        else _initial_rows(
+            snapshot,
+            display_categories,
+            prepared_items,
+            focused_category,
+            expanded,
+            pool_previews,
+        )
     )
 
     cacheable = (
@@ -208,6 +226,16 @@ async def render_new_content_menu(  # noqa: PLR0913
     return result
 
 
+def _skill_detail_cache_suffix(
+    snapshot: NewContentSnapshot, item: NewContentItem | None
+) -> str:
+    if item is None:
+        return ""
+    if item.category != "skill" or item not in snapshot.items:
+        raise NewContentSnapshotChangedError
+    return f":skill_detail={item.entity_id}"
+
+
 def _cache_key(  # noqa: PLR0913
     snapshot: NewContentSnapshot,
     display_categories: tuple[NewContentCategory, ...],
@@ -217,7 +245,7 @@ def _cache_key(  # noqa: PLR0913
     auto_expand_max_items: int,
 ) -> str:
     return render_request_cache_key(
-        "new_content_revision_v7_configured_previews",
+        "new_content_revision_v8_skill_cards",
         (
             snapshot,
             display_categories,
@@ -326,6 +354,7 @@ def _content_row(
         diff_notice=notice,
         preview=preview,
         change_label="修改" if prepared.item.change_kind == "modified" else "新增",
+        related_pets=details.related_pets,
     )
     if preview:
         return replace(

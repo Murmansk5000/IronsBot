@@ -33,19 +33,22 @@ class QQOfficialReplyTransport:
     def record_receipt(self, stage: DeliveryStage, result: SendResult) -> None:
         if result.delivered:
             logger.info(
-                "QQ Official reply delivered: stage=%s account=%s kind=%s",
+                "QQ Official reply delivered: stage=%s account=%s kind=%s "
+                "message_ref=%s",
                 stage,
                 self.account_label,
                 self.incoming.conversation.kind,
+                reference_digest(self.incoming.message_id),
             )
         else:
             logger.warning(
                 "QQ Official reply failed: stage=%s account=%s kind=%s ref=%s "
-                "code=%s failure_kind=%s trace_id=%s",
+                "message_ref=%s code=%s failure_kind=%s trace_id=%s",
                 stage,
                 self.account_label,
                 self.incoming.conversation.kind,
                 reference_digest(self.incoming.conversation.id),
+                reference_digest(self.incoming.message_id),
                 result.error_code,
                 result.failure_kind.value if result.failure_kind is not None else None,
                 result.trace_id,

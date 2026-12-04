@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -8,17 +9,28 @@ import pytest
 
 from ironsbot.core.feature_policy import FeatureService
 from ironsbot.core.message_input import MessageInputContext
-from ironsbot.core.outbound import BinaryImagePart, OutboundMessage, TextPart
+from ironsbot.core.outbound import (
+    BinaryImagePart,
+    OutboundMessage,
+    SendResult,
+    TextPart,
+)
 from ironsbot.core.platform import (
     ActorRef,
     ConversationRef,
     IncomingMessageRef,
     Platform,
 )
+from ironsbot.services import portable_new_content_commands
 from ironsbot.services.portable_new_content_commands import (
     build_portable_new_content_operations,
 )
 from ironsbot.services.portable_query_sessions import PortableQuerySessions
+from ironsbot.services.portable_reply import (
+    PortableReply,
+    deliver_portable_reply,
+    slow_operation_reply,
+)
 from ironsbot.services.seer.new_content import (
     NewContentCategory,
     NewContentCategoryState,
@@ -29,6 +41,7 @@ from ironsbot.services.seer.new_content import (
 )
 from ironsbot.services.seer.new_content_details import (
     format_new_content_revision_detail,
+    format_new_content_skill_detail,
 )
 from ironsbot.services.seer.query_result import QueryReply
 from ironsbot.services.seer.render_pipeline import (
@@ -38,6 +51,8 @@ from ironsbot.services.seer.render_pipeline import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from ironsbot.services.seer.resources import SeerQueryResources
 
 
@@ -56,6 +71,8 @@ class _Details:
         item: NewContentItem,
         **_kwargs: object,
     ) -> QueryReply | str:
+        if item.category == "skill":
+            return format_new_content_skill_detail(item)
         if item.category == "pet":
             return QueryReply(
                 text=f"精灵详情:{item.entity_id}",
@@ -73,6 +90,8 @@ class _MenuRenderer:
     def __init__(self, *, changed: bool = False, expired: bool = False) -> None:
         self.changed = changed
         self.expired = expired
+        self.details: list[NewContentItem] = []
+        self.skill_gate: asyncio.Event | None = None
         self.calls: list[
             tuple[tuple[NewContentCategory, ...], NewContentCategory | None]
         ] = []
@@ -86,8 +105,15 @@ class _MenuRenderer:
         expanded_categories: frozenset[NewContentCategory],
         auto_expand_max_items: int,
         navigation_label: str = "退出",
+        *,
+        detail_item: NewContentItem | None = None,
     ) -> bytes:
         del snapshot, expanded_categories, auto_expand_max_items
+        if detail_item is not None:
+            assert menu_title == "技能详情"
+            assert not navigation_label
+            self.details.append(detail_item)
+            return b"rendered-skill"
         assert menu_title == "新增内容"
         assert navigation_label in {"退出", "返回上级"}
         self.calls.append((display_categories, focused_category))
@@ -95,6 +121,8 @@ class _MenuRenderer:
             raise NewContentWeekExpiredError
         if self.changed:
             raise NewContentSnapshotChangedError
+        if focused_category == "skill" and self.skill_gate is not None:
+            await self.skill_gate.wait()
         return b"rendered-menu"
 
 
@@ -133,6 +161,29 @@ def _snapshot() -> NewContentSnapshot:
                 "achievement",
                 comparison_ready=True,
                 reason="comparable",
+            ),
+        ),
+    )
+
+
+def _weekly_skill_snapshot() -> NewContentSnapshot:
+    snapshot = _snapshot()
+    return replace(
+        snapshot,
+        items=(
+            *snapshot.items,
+            NewContentItem(
+                "skill",
+                123,
+                "示例技能",
+                123,
+                {"info": "示例效果", "pets": [{"id": 88, "name": "示例精灵"}]},
+            ),
+        ),
+        category_states=(
+            *snapshot.category_states,
+            NewContentCategoryState(
+                "skill", comparison_ready=True, reason="comparable"
             ),
         ),
     )
@@ -178,6 +229,105 @@ def _resources(
 def _text(message: OutboundMessage | None) -> str:
     assert message is not None
     return "".join(part.text for part in message.parts if isinstance(part, TextPart))
+
+
+@pytest.mark.asyncio
+async def test_selected_weekly_skill_offers_single_image_and_text_fallback() -> None:
+    sessions = PortableQuerySessions()
+    snapshot = _weekly_skill_snapshot()
+    renderer = _MenuRenderer()
+    operations = build_portable_new_content_operations(
+        _resources(snapshot, renderer), sessions, _features("seer_data", "seer_pet")
+    )
+    context = _context("新增技能")
+    await operations["seer.data.new_skill"]("新增技能", context)
+
+    result = await sessions.select("1", context, allow_deferred=True)
+
+    assert isinstance(result, PortableReply)
+    assert renderer.details == [snapshot.items[-1]]
+    assert result.message.parts == (BinaryImagePart(b"rendered-skill", "image/png"),)
+    assert "示例效果" in _text(result.initial_media_fallback)
+    assert "示例精灵" in _text(result.initial_media_fallback)
+
+
+@pytest.mark.asyncio
+async def test_selected_weekly_skill_returns_text_when_rendering_fails() -> None:
+    sessions = PortableQuerySessions()
+    operations = build_portable_new_content_operations(
+        _resources(_weekly_skill_snapshot(), _FailedMenuRenderer()),
+        sessions,
+        _features("seer_data", "seer_pet"),
+    )
+    context = _context("新增技能")
+    await operations["seer.data.new_skill"]("新增技能", context)
+    result = await sessions.select("1", context)
+    assert "示例效果" in _text(result)
+    assert "示例精灵" in _text(result)
+
+
+@pytest.mark.asyncio
+async def test_slow_direct_skill_acknowledges_before_new_root_supersedes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    renderer = _MenuRenderer()
+    release_skill = renderer.skill_gate = asyncio.Event()
+    acknowledged = asyncio.Event()
+
+    async def fast_advisory(
+        operation: Awaitable[OutboundMessage | str], *, delay_seconds: float
+    ) -> PortableReply:
+        assert (
+            delay_seconds == portable_new_content_commands.WEEKLY_SKILL_PROGRESS_SECONDS
+        )
+        return await slow_operation_reply(operation, delay_seconds=0)
+
+    monkeypatch.setattr(
+        portable_new_content_commands, "slow_operation_reply", fast_advisory
+    )
+    sessions = PortableQuerySessions()
+    context = _context("新增技能")
+    operations = build_portable_new_content_operations(
+        _resources(_weekly_skill_snapshot(), renderer),
+        sessions,
+        _features("seer_data", "seer_pet"),
+    )
+    send_attempts: list[OutboundMessage] = []
+
+    async def send(message: OutboundMessage) -> SendResult:
+        send_attempts.append(message)
+        acknowledged.set()
+        return SendResult(delivered=True, message_id="reply")
+
+    first = await sessions.interactions.execute(
+        operations["seer.data.new_skill"], "新增技能", context
+    )
+    assert isinstance(first, PortableReply)
+    assert first.initial_is_advisory
+
+    async def deliver_first() -> bool:
+        try:
+            return await deliver_portable_reply(first, send)
+        except asyncio.CancelledError:
+            return False
+
+    async with asyncio.TaskGroup() as tasks:
+        first_task = tasks.create_task(deliver_first())
+        await asyncio.wait_for(acknowledged.wait(), timeout=1)
+        root_context = replace(
+            context, message=replace(context.message, message_id="root")
+        )
+        root = await sessions.interactions.execute(
+            operations["seer.data.new_content"], "新增内容", root_context
+        )
+        assert isinstance(root, PortableReply)
+        assert await deliver_portable_reply(root, send)
+        release_skill.set()
+
+    assert not first_task.result()
+    progress, menu = send_attempts
+    assert "正在查询" in _text(progress)
+    assert menu.parts == (BinaryImagePart(b"rendered-menu", "image/png"),)
 
 
 @pytest.mark.asyncio

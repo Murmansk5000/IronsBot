@@ -412,16 +412,7 @@ def format_new_content_item_description(item: NewContentItem) -> str:  # noqa: P
     if item.category in PEAK_POOL_NEW_CONTENT_CATEGORIES:
         return f"修改｜{item.entity_id}｜{format_new_content_pool_transition(item)}"
     if item.category == "skill":
-        pets = item.payload.get("pets", [])
-        names = (
-            "、".join(
-                str(pet.get("name", "")).strip()
-                for pet in pets
-                if isinstance(pet, dict) and str(pet.get("name", "")).strip()
-            )
-            if isinstance(pets, list)
-            else ""
-        )
+        names = format_new_content_skill_owner_names(item.payload.get("pets"))
         return f"{change}｜{item.entity_id}{f'｜{names}' if names else ''}"
     if item.category in {"autocard_card", "autocard_role"}:
         kind = "角色" if item.category == "autocard_role" else "卡牌"
@@ -445,6 +436,23 @@ def format_new_content_item_description(item: NewContentItem) -> str:  # noqa: P
         phase = "基础圣域" if unlock_round == 0 else f"第 {unlock_round} 回合祝印"
         return f"{change}｜{sanctuary}{pet}｜{phase}"
     return f"{change}｜{item.entity_id}"
+
+
+def format_new_content_skill_owner_names(value: object) -> str:
+    if not isinstance(value, list):
+        return ""
+    names: dict[int, str] = {}
+    for pet in value:
+        if not isinstance(pet, dict):
+            continue
+        pet_id = pet.get("id")
+        if type(pet_id) is int and pet_id > 0:
+            name = pet.get("name")
+            names.setdefault(
+                pet_id,
+                name.strip() if isinstance(name, str) and name.strip() else str(pet_id),
+            )
+    return "、".join(names.values())
 
 
 def format_new_content_pool_transition(item: NewContentItem) -> str:

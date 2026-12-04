@@ -73,6 +73,7 @@ class PortableReply:
     diagnostic_trace: tuple[str, str] = field(
         default_factory=current_diagnostic_operation, compare=False, repr=False
     )
+    initial_media_fallback: OutboundMessage | None = None
 
     @contextmanager
     def execution_scope(self) -> Iterator[None]:
@@ -241,6 +242,24 @@ async def _transmit_reply(
         return False
     async with _delivery_error_scope(reply, "receipt"):
         on_receipt(message, receipt)
+    phase = receipt.failure_phase or ""
+    if (
+        stage == "initial"
+        and reply.initial_media_fallback is not None
+        and not receipt.delivered
+        and not receipt.message_id
+        and (
+            phase.startswith(("upload_", "cos_put"))
+            or (not receipt.attempted and receipt.error_code == "unsupported_message")
+        )
+    ):
+        return await _transmit_reply(
+            replace(reply, initial_media_fallback=None),
+            send,
+            reply.initial_media_fallback,
+            stage,
+            on_receipt,
+        )
     return receipt.delivered
 
 
