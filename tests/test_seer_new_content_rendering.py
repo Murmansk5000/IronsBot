@@ -311,7 +311,13 @@ async def test_render_new_content_menu_uses_category_specific_thumbnails(
 
 
 @pytest.mark.asyncio
-async def test_root_menu_materializes_peak_pool_preview_images() -> None:
+@pytest.mark.parametrize(
+    ("configured", "limit", "expected"),
+    [(True, 5, True), (False, 5, False), (True, 0, False)],
+)
+async def test_root_menu_materializes_peak_pool_preview_images(
+    *, configured: bool, limit: int, expected: bool
+) -> None:
     captured: dict[str, Any] = {}
 
     async def render_html(
@@ -342,14 +348,19 @@ async def test_root_menu_materializes_peak_pool_preview_images() -> None:
         snapshot,
         ("peak_pool",),
         None,
-        auto_expand_max_items=0,
+        expanded_categories=frozenset({"peak_pool"}) if configured else frozenset(),
+        auto_expand_max_items=limit,
     )
 
     assert result == b"menu-image"
     preview = captured["items"][0].pool_preview
-    assert preview is not None
-    assert preview.matrix_rows[0].cells[1][0].image is not None
-    assert images.requests == [("pet_head", "5000")]
+    if expected:
+        assert preview is not None
+        assert preview.matrix_rows[0].cells[1][0].image is not None
+        assert images.requests == [("pet_head", "5000")]
+    else:
+        assert preview is None
+        assert not images.requests
     assert cache.saved == b"menu-image"
 
 

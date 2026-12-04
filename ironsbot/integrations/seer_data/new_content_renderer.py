@@ -94,7 +94,8 @@ async def render_new_content_menu(  # noqa: PLR0913
     expanded: frozenset[NewContentCategory] = frozenset(
         category
         for category in display_categories
-        if category in expanded_categories
+        if auto_expand_max_items > 0
+        and category in expanded_categories
         and category not in PEAK_POOL_NEW_CONTENT_CATEGORIES
     )
     builder = NewContentSnapshotBuilder(data, autocard)
@@ -132,7 +133,16 @@ async def render_new_content_menu(  # noqa: PLR0913
                 for prepared in prepared_items
             )
         ),
-        _pool_change_previews(images, snapshot, display_categories, focused_category),
+        _pool_change_previews(
+            images,
+            snapshot,
+            tuple(
+                category
+                for category in display_categories
+                if auto_expand_max_items > 0 and category in expanded_categories
+            ),
+            focused_category,
+        ),
     )
     rows = _initial_rows(
         snapshot,
@@ -207,7 +217,7 @@ def _cache_key(  # noqa: PLR0913
     auto_expand_max_items: int,
 ) -> str:
     return render_request_cache_key(
-        "new_content_revision_v6_root_pet_and_skill_previews",
+        "new_content_revision_v7_configured_previews",
         (
             snapshot,
             display_categories,
