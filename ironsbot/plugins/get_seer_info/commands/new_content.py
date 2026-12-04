@@ -5,9 +5,10 @@ import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from time import monotonic
 from typing import TYPE_CHECKING
 
-from nonebot import logger
+from nonebot import get_driver, logger
 from nonebot.adapters import Event
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent, MessageSegment
 from nonebot.matcher import Matcher, current_bot
@@ -21,6 +22,7 @@ from ironsbot.utils.matcher import (
     reject_with_rule,
 )
 from ironsbot.utils.rule import no_reply
+from ironsbot.weekly_content.anchors import MenuAnchor, MenuAnchors
 from ironsbot.weekly_content.assets import thumbnail_key
 from ironsbot.weekly_content.commands import (
     REQUESTED_CATEGORIES,
@@ -101,6 +103,7 @@ class _Repository:
 
 _repository = _Repository()
 _service = NewContentService(_repository)
+_anchors = MenuAnchors()
 _command = matcher_group.on_fullmatch(tuple(REQUESTED_CATEGORIES), rule=no_reply())
 _NATIVE_DETAILS = frozenset(
     {
@@ -131,7 +134,7 @@ async def _display(
     layout: NewContentMenuLayout,
     *,
     can_return: bool,
-) -> None:
+) -> int | None:
     menu = build_new_content_menu(snapshot, layout)
     entries = menu_entries(menu)
     footer = "0.【返回上级】" if can_return else "0.【退出】"
@@ -151,9 +154,15 @@ async def _display(
         await matcher.finish("数据已更新或暂不可用，请重新发送指令查看。")
     except Exception as error:  # noqa: BLE001 - HTMLKit has no common render error.
         logger.warning(f"周更菜单出图失败：{type(error).__name__}")
-        await matcher.send(format_menu(menu, entries, footer))
+        receipt = await matcher.send(format_menu(menu, entries, footer))
     else:
-        await matcher.send(MessageSegment.image(image))
+        receipt = await matcher.send(MessageSegment.image(image))
+    if (
+        isinstance(receipt, dict)
+        and type(message_id := receipt.get("message_id")) is int
+    ):
+        return message_id
+    return None
 
 
 @_command.handle()
@@ -187,12 +196,15 @@ async def _open_selection(
     owner = event.get_session_id()
     version = prompt_session_manager.acquire(owner)
 
+    async def show(matcher: Matcher, *, can_return: bool) -> None:
+        _anchors.discard(event.self_id, owner, now=monotonic())
+        message_id = await _display(matcher, snapshot, layout, can_return=can_return)
+        _remember_page(event, snapshot, layout, version, message_id)
+
     def accepts(message: Event) -> bool:
-        if not isinstance(message, MessageEvent) or message.get_session_id() != owner:
-            return False
         key = message.get_plaintext().strip().lower()
-        return key == "0" or key in menu_entries(
-            build_new_content_menu(snapshot, layout)
+        return _matches_owner(event, message) and (
+            key == "0" or key in menu_entries(build_new_content_menu(snapshot, layout))
         )
 
     rule = prompt_session_manager.make_rule(owner, version, accepts)
@@ -200,14 +212,16 @@ async def _open_selection(
     async def choose(matcher: Matcher, event: MessageEvent) -> None:
         nonlocal layout
         if not _still_current(snapshot):
+            _anchors.discard(event.self_id, owner, now=monotonic())
             await matcher.finish("数据已更新或暂不可用，请重新发送指令查看。")
 
         key = event.get_plaintext().strip().lower()
         if key == "0":
             if root is None or layout.focused_category is None:
+                _anchors.discard(event.self_id, owner, now=monotonic())
                 await matcher.finish("已退出新增内容查询。")
             layout = root
-            await _display(matcher, snapshot, layout, can_return=False)
+            await show(matcher, can_return=False)
         else:
             entry = menu_entries(build_new_content_menu(snapshot, layout))[key]
             action = entry.choice.action
@@ -215,13 +229,103 @@ async def _open_selection(
                 await matcher.finish("当前群未开放此新增内容分类。")
             if action.kind == "category":
                 layout = focus_new_content_category(root or start, action.category)
-                await _display(matcher, snapshot, layout, can_return=root is not None)
+                await show(matcher, can_return=root is not None)
             elif action.item is not None:
                 await _send_detail(matcher, snapshot, action.item)
         await reject_with_rule(matcher, rule)
 
-    await _display(matcher, snapshot, layout, can_return=False)
+    await show(matcher, can_return=False)
     await enter_prompt_loop(matcher, [choose], rule)
+
+
+def _remember_page(
+    event: MessageEvent,
+    snapshot: NewContentSnapshot,
+    layout: NewContentMenuLayout,
+    version: int,
+    message_id: int | None,
+) -> None:
+    if not isinstance(event, GroupMessageEvent) or message_id is None:
+        return
+    owner = event.get_session_id()
+    if not prompt_session_manager.is_current(owner, version):
+        return
+    now = monotonic()
+    timeout = get_driver().config.session_expire_timeout.total_seconds()
+    _anchors.replace(
+        MenuAnchor(
+            event.self_id,
+            event.group_id,
+            message_id,
+            owner,
+            version,
+            now + timeout,
+            snapshot,
+            layout,
+        ),
+        now=now,
+    )
+
+
+def _matches_owner(owner: MessageEvent, incoming: Event) -> bool:
+    if (
+        not isinstance(incoming, MessageEvent)
+        or incoming.self_id != owner.self_id
+        or incoming.get_session_id() != owner.get_session_id()
+    ):
+        return False
+    if isinstance(incoming, GroupMessageEvent) and incoming.reply is not None:
+        quoted = _quoted_anchor(incoming)
+        return quoted is not None and quoted.owner == owner.get_session_id()
+    return True
+
+
+def _quoted_anchor(event: GroupMessageEvent) -> MenuAnchor | None:
+    reply = event.reply
+    if reply is None or reply.sender.user_id != event.self_id:
+        return None
+    anchor = _anchors.get(
+        event.self_id, event.group_id, reply.message_id, now=monotonic()
+    )
+    if anchor is not None and prompt_session_manager.is_current(
+        anchor.owner, anchor.version
+    ):
+        return anchor
+    return None
+
+
+def _quoted_choice(event: GroupMessageEvent) -> bool:
+    anchor = _quoted_anchor(event)
+    if anchor is None or event.get_session_id() == anchor.owner:
+        return False
+    key = event.get_plaintext().strip().lower()
+    return key in menu_entries(build_new_content_menu(anchor.snapshot, anchor.layout))
+
+
+_shared = matcher_group.on_message(rule=_quoted_choice)
+
+
+@_shared.handle()
+async def weekly_content_reply(matcher: Matcher, event: GroupMessageEvent) -> None:
+    anchor = _quoted_anchor(event)
+    if anchor is None:
+        return
+    if not _still_current(anchor.snapshot):
+        await matcher.finish("数据已更新或暂不可用，请重新发送指令查看。")
+    key = event.get_plaintext().strip().lower()
+    choice = menu_entries(build_new_content_menu(anchor.snapshot, anchor.layout)).get(
+        key
+    )
+    if choice is None:
+        return
+    action = choice.choice.action
+    if action.category not in _available(event):
+        await matcher.finish("当前群未开放此新增内容分类。")
+    if action.kind == "category":
+        focused = focus_new_content_category(anchor.layout, action.category)
+        await _open_selection(matcher, event, anchor.snapshot, focused)
+    elif action.item is not None:
+        await _send_detail(matcher, anchor.snapshot, action.item)
 
 
 def _still_current(snapshot: NewContentSnapshot) -> bool:

@@ -46,6 +46,9 @@ class PromptSessionManager:
         """使当前 session 的 prompt 失效（仅递增版本号）。"""
         self.acquire(session_id)
 
+    def is_current(self, session_id: str, version: int) -> bool:
+        return self._versions.get(session_id) == version
+
     def make_rule(
         self,
         session_id: str,

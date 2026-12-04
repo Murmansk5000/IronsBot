@@ -5,16 +5,19 @@ from __future__ import annotations
 
 import sqlite3
 from importlib import import_module
+from itertools import count
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
 import nonebot
 import pytest
 from nonebot.adapters.onebot.v11 import Adapter, Bot, GroupMessageEvent
+from nonebot.adapters.onebot.v11.event import Reply
 from nonebot.message import handle_event
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from types import ModuleType
 
     from nonebug import App
 
@@ -72,10 +75,23 @@ def _group_event(text: str, user: int, message_id: int) -> GroupMessageEvent:
     )
 
 
-@pytest.mark.asyncio
-async def test_real_dispatch_keeps_menu_keys_and_session_owner(
-    app: App, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _quote(
+    event: GroupMessageEvent, anchor: int, *, sender: int = 123456789
+) -> GroupMessageEvent:
+    event.reply = Reply.model_validate(
+        {
+            "time": 1,
+            "message_type": "group",
+            "message_id": anchor,
+            "real_id": anchor,
+            "sender": {"user_id": sender},
+            "message": "示例",
+        }
+    )
+    return event
+
+
+def _configure_weekly(path: Path, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     for plugin in (
         "ironsbot.plugins.seer_data",
         "ironsbot.plugins.headless_seer",
@@ -84,7 +100,6 @@ async def test_real_dispatch_keeps_menu_keys_and_session_owner(
     ):
         assert nonebot.load_plugin(plugin) is not None, plugin
     weekly = import_module("ironsbot.plugins.get_seer_info.commands.new_content")
-    path = tmp_path / "weekly.sqlite"
     _publication(path)
     monkeypatch.setattr(weekly.plugin_config, "weekly_content_local_path", path)
     monkeypatch.setattr(
@@ -100,7 +115,17 @@ async def test_real_dispatch_keeps_menu_keys_and_session_owner(
         "render_weekly_content",
         AsyncMock(side_effect=RuntimeError("test fallback")),
     )
-    send = AsyncMock(return_value={"message_id": 1})
+    return weekly
+
+
+@pytest.mark.asyncio
+async def test_real_dispatch_keeps_menu_keys_and_session_owner(
+    app: App, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "weekly.sqlite"
+    weekly = _configure_weekly(path, monkeypatch)
+    receipts = count(1)
+    send = AsyncMock(side_effect=lambda **_: {"message_id": next(receipts)})
     monkeypatch.setattr(Bot, "send", send)
     bot = Bot(Adapter(nonebot.get_driver()), "123456789")
     owner = 10001
@@ -109,23 +134,40 @@ async def test_real_dispatch_keeps_menu_keys_and_session_owner(
     def last_message() -> str:
         return str(send.await_args_list[-1].kwargs["message"])
 
-    with app.provider.context({weekly._command.priority: [weekly._command]}):
+    with app.provider.context(
+        {weekly._command.priority: [weekly._command, weekly._shared]}
+    ):
         await handle_event(bot, _group_event("新增内容", owner, 1))
         root = last_message()
         assert "a1. 测试新精灵" in root
         assert "b1. 旧精灵新技能" in root
-        assert "a2." not in root
-        assert "新精灵自带技能" not in root
-        assert "测试受限条目" not in root
+        assert all(
+            hidden not in root for hidden in ("a2.", "新精灵自带技能", "测试受限条目")
+        )
 
         calls = send.await_count
-        await handle_event(bot, _group_event("0", guest, 2))
+        for rejected in (
+            _quote(_group_event("0", guest, 2), 1),
+            _group_event("b1", guest, 20),
+            _quote(_group_event("b1", guest, 21), 1, sender=guest),
+            _quote(_group_event("b1", guest, 22), 1).model_copy(
+                update={"group_id": 654321}
+            ),
+        ):
+            await handle_event(bot, rejected)
         assert send.await_count == calls
+        await handle_event(bot, _quote(_group_event("b1", guest, 23), 1))
+        assert "旧精灵新技能" in last_message()
 
         await handle_event(bot, _group_event("b", owner, 3))
         focused = last_message()
         assert "2. 新精灵自带技能" in focused
         assert "0.【返回上级】" in focused
+        calls = send.await_count
+        await handle_event(bot, _quote(_group_event("b1", guest, 24), 1))
+        assert send.await_count == calls
+        await handle_event(bot, _quote(_group_event("2", guest, 25), calls))
+        assert "新精灵自带技能" in last_message()
 
         await handle_event(bot, _group_event("2", owner, 4))
         assert "新精灵自带技能" in last_message()

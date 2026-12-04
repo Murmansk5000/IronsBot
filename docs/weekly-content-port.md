@@ -56,9 +56,11 @@ menus held six pet rows and twelve skill rows.
   through HTMLKit (880 × 468 PNG, offline assets) and through the adapter's
   forced text fallback. Checked the root, child, return and item selection.
 - The upstream port has its own category allowlist and uses the upstream
-  prompt lifecycle; it does not add the fork's cross-user reply-anchor
-  transport or copy the wider permission architecture. Selected details use
-  verified release payloads and field diffs.
+  prompt lifecycle. Weekly group replies recognize only the current menu's
+  OneBot receipt, scoped to the receiving bot and group. Another member can
+  quote that menu and select an entry, but cannot exit the owner's menu
+  with `0`. This does not add another transport or copy the wider permission
+  architecture. Selected details use verified release payloads and field diffs.
 - Pet and pool selections reuse the upstream native pet card with data from
   the same weekly snapshot, bypassing the ordinary pet render cache. Produced
   a 1200 × 3812 PNG for pet 4973 from v5 using offline image fixtures, and
@@ -84,3 +86,6 @@ menus held six pet rows and twelve skill rows.
   no transport calls, it checks the shared preview keys, focused numeric
   selection, return and exit, other-user isolation, group restrictions, and
   invalidation when the publication changes. The full suite passed 82 tests.
+- Added shared-reply dispatch coverage for valid root and focused keys,
+  non-owner `0`, stale pages, mismatched author and cross-group replies.
+  The full suite passed 83 tests.
