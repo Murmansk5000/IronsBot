@@ -18,6 +18,7 @@ from httpx import (
     HTTPStatusError,
     ReadTimeout,
     RequestError,
+    codes,
 )
 
 from ironsbot.services.seer.asset_diagnostics import (
@@ -148,6 +149,11 @@ _PET_INFO_SOURCE_TIMEOUT_SECONDS = 10.0
 _PET_INFO_BLOB_HEDGE_SECONDS = 2.0
 _PET_INFO_BLOB_TIMEOUT_SECONDS = 25.0
 _PET_INFO_BLOB_MAX_BYTES = 12 * 1024 * 1024
+_PET_INFO_BLOB_MIN_PART_BYTES = 256 * 1024
+_PET_INFO_BLOB_MAX_PARTS = 8
+_BLOB_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
+_BLOB_RANGE_ERROR = "发布立绘下载区间不一致"
+_BLOB_SIZE_ERROR = "发布立绘超过下载大小限制"
 
 
 class HttpSeerImageSource:
@@ -248,20 +254,8 @@ class HttpSeerImageSource:
                 async with (
                     asyncio.timeout(_PET_INFO_BLOB_TIMEOUT_SECONDS),
                     self._clients.seer_blob_slots,
-                    self._clients.cache.stream(
-                        "GET",
-                        url,
-                        headers={"Accept": "application/vnd.github.raw+json"},
-                        follow_redirects=False,
-                    ) as response,
                 ):
-                    response.raise_for_status()
-                    data = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        if len(data) + len(chunk) > _PET_INFO_BLOB_MAX_BYTES:
-                            raise ImageSourceError("发布立绘超过下载大小限制")
-                        data.extend(chunk)
-                image = bytes(data)
+                    image = await self._read_published_blob(url)
                 if not image.startswith(_PNG_SIGNATURE) or _git_blob(image) != digest:
                     raise ImageSourceError(_PUBLISHED_BLOB_MISMATCH_MESSAGE)
                 validate_image_data(image)
@@ -269,6 +263,74 @@ class HttpSeerImageSource:
             raise _image_source_error(error) from None
         _log_portrait_fallback("pet_body", key, "github-blob")
         return image
+
+    async def _read_published_blob(self, url: str) -> bytes:
+        first, total = await self._read_blob_part(url, 0, 0)
+        if total == len(first):
+            return first
+        remaining = total - len(first)
+        count = min(
+            _PET_INFO_BLOB_MAX_PARTS,
+            (remaining + _PET_INFO_BLOB_MIN_PART_BYTES - 1)
+            // _PET_INFO_BLOB_MIN_PART_BYTES,
+        )
+        pieces = await asyncio.gather(
+            *(
+                self._read_blob_part(
+                    url,
+                    1 + index * remaining // count,
+                    (index + 1) * remaining // count,
+                    total=total,
+                )
+                for index in range(count)
+            ),
+            return_exceptions=True,
+        )
+        result = bytearray(first)
+        for piece in pieces:
+            if isinstance(piece, BaseException):
+                raise piece
+            result.extend(piece[0])
+        return bytes(result)
+
+    async def _read_blob_part(
+        self, url: str, start: int, end: int, *, total: int | None = None
+    ) -> tuple[bytes, int]:
+        # HTTP caches need not understand partial content; the assembled image uses
+        # the existing manifest-keyed asset cache after verification instead.
+        async with self._clients.origin.stream(
+            "GET",
+            url,
+            headers={
+                "Accept": "application/vnd.github.raw+json",
+                "Accept-Encoding": "identity",
+                "Range": f"bytes={start}-{end}",
+            },
+            follow_redirects=False,
+        ) as response:
+            response.raise_for_status()
+            if response.status_code == codes.OK and total is None:
+                cap = _PET_INFO_BLOB_MAX_BYTES
+            else:
+                match = _BLOB_RANGE.fullmatch(response.headers.get("Content-Range", ""))
+                if (
+                    response.status_code != codes.PARTIAL_CONTENT
+                    or match is None
+                    or (int(match[1]), int(match[2])) != (start, end)
+                    or (total is not None and int(match[3]) != total)
+                    or not end < int(match[3]) <= _PET_INFO_BLOB_MAX_BYTES
+                ):
+                    raise ImageSourceError(_BLOB_RANGE_ERROR)
+                cap = end - start + 1
+                total = int(match[3])
+            data = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(data) + len(chunk) > cap:
+                    raise ImageSourceError(_BLOB_SIZE_ERROR)
+                data.extend(chunk)
+            if total is not None and len(data) != cap:
+                raise ImageSourceError(_BLOB_RANGE_ERROR)
+            return bytes(data), total if total is not None else len(data)
 
     async def _fetch_urls(  # noqa: PLR0913 - immutable request inputs
         self,

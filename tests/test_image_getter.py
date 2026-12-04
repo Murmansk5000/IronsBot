@@ -301,6 +301,41 @@ async def test_pet_info_blob_hedge_checks_published_bytes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("corrupt_range", [False, True])
+async def test_blob_ranges_are_assembled_and_checked(
+    monkeypatch: pytest.MonkeyPatch, *, corrupt_range: bool
+) -> None:
+    monkeypatch.setattr(seer_images, "_PET_INFO_BLOB_MIN_PART_BYTES", 8)
+    published = _png("ranged-pet-body")
+    digest = _git_blob(published)
+    seen: list[tuple[int, int]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        start, end = map(int, request.headers["Range"].split("=")[1].split("-"))
+        seen.append((start, end))
+        reported_total = len(published) + int(corrupt_range and start > 0)
+        return httpx.Response(
+            206,
+            headers={"Content-Range": f"bytes {start}-{end}/{reported_total}"},
+            content=published[start : end + 1],
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        source = HttpSeerImageSource(
+            HttpClients(cache=client, origin=client),
+            asset_snapshot_getter=_asset_snapshot,
+        )
+        if corrupt_range:
+            with pytest.raises(ImageSourceError):
+                await source._fetch_published_blob("4444", digest)
+        else:
+            assert await source._fetch_published_blob("4444", digest) == published
+    assert seen[0] == (0, 0)
+    assert len(seen) == 1 + seer_images._PET_INFO_BLOB_MAX_PARTS
+    assert sorted(seen)[-1][1] == len(published) - 1
+
+
+@pytest.mark.asyncio
 async def test_pet_info_fast_primary_does_not_use_blob_api() -> None:
     hosts: list[str] = []
 
