@@ -38,6 +38,11 @@ from ironsbot.services.seer.images import (
 )
 from ironsbot.services.seer.render_pipeline import render_step
 
+from .portrait_pixel_evidence import (
+    PUBLISHED_PORTRAIT_PIXELS,
+    matches_published_portrait_pixels,
+)
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
 
@@ -199,11 +204,25 @@ class HttpSeerImageSource:
         urls = self._urls_for(kind, key, snapshot)
         cnb_url = self._cnb_url_for(kind, key, snapshot)
         bounded = kind == "pet_body" and pet_info_portrait_fetch.get()
+        identity = snapshot.cache_identity
+        pixel_blob: str | None = None
+        if bounded and cnb_url is not None and self._asset_blob_getter is not None:
+            evidence_blob = self._asset_blob_getter(kind, key, snapshot)
+            if evidence_blob is not None and evidence_blob in PUBLISHED_PORTRAIT_PIXELS:
+                pixel_blob = evidence_blob
+                identity = f"{identity}:portrait-rgba-v1:{evidence_blob}"
         fetch = partial(
-            self._fetch_urls, kind, key, snapshot, urls, cnb_url, bounded=bounded
+            self._fetch_urls,
+            kind,
+            key,
+            snapshot,
+            urls,
+            cnb_url,
+            bounded=bounded,
+            pixel_blob=pixel_blob,
         )
         return PreparedImageRequest(
-            identity=snapshot.cache_identity,
+            identity=identity,
             fetch=partial(self._fetch_pet_info_portrait, key, snapshot, fetch)
             if bounded and cnb_url is not None
             else fetch,
@@ -341,6 +360,7 @@ class HttpSeerImageSource:
         cnb_url: str | None,
         *,
         bounded: bool,
+        pixel_blob: str | None,
     ) -> bytes:
         last_error: ImageSourceError | None = None
         non_missing_error: ImageSourceError | None = None
@@ -387,7 +407,12 @@ class HttpSeerImageSource:
             try:
                 with _asset_attempt("cnb"):
                     async with asyncio.timeout(timeout):
-                        data = await self._fetch_cnb(kind, cnb_url, expected_blob)
+                        data = await self._fetch_cnb(
+                            kind,
+                            cnb_url,
+                            expected_blob,
+                            allow_verified_pixels=expected_blob == pixel_blob,
+                        )
                     validate_image_data(data)
             except (
                 HTTPStatusError,
@@ -430,7 +455,14 @@ class HttpSeerImageSource:
             f"imgs/{path.format(key)}"
         )
 
-    async def _fetch_cnb(self, kind: ImageKind, url: str, expected_blob: str) -> bytes:
+    async def _fetch_cnb(
+        self,
+        kind: ImageKind,
+        url: str,
+        expected_blob: str,
+        *,
+        allow_verified_pixels: bool = False,
+    ) -> bytes:
         data = await self._get(self._clients.cache, url)
         asset_stage("校验与解码")
         pointer_matches = _git_blob(data) == expected_blob
@@ -439,7 +471,17 @@ class HttpSeerImageSource:
         ):
             data = await self._fetch_cnb_lfs(data)
         if not pointer_matches and _git_blob(data) != expected_blob:
-            raise ImageSourceError(_CNB_BLOB_MISMATCH_MESSAGE)
+            if not (
+                kind == "pet_body"
+                and allow_verified_pixels
+                and await asyncio.to_thread(
+                    matches_published_portrait_pixels, data, expected_blob
+                )
+            ):
+                raise ImageSourceError(_CNB_BLOB_MISMATCH_MESSAGE)
+            _LOGGER.info(
+                "CNB portrait verified against published RGBA: blob=%s", expected_blob
+            )
         if not data.startswith(_PNG_SIGNATURE):
             raise ImageSourceError(_CNB_INVALID_IMAGE_MESSAGE)
         return data

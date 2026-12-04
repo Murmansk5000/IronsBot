@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from ironsbot.app.lifecycle import TaskOwner
-from ironsbot.integrations.http import seer_images
+from ironsbot.integrations.http import portrait_pixel_evidence, seer_images
 from ironsbot.integrations.http.clients import HttpClients
 from ironsbot.integrations.http.seer_images import HttpSeerImageSource
 from ironsbot.integrations.seer_data.pet_image_assets import load_pet_image_assets
@@ -355,6 +355,56 @@ async def test_pet_info_fast_primary_does_not_use_blob_api() -> None:
         finally:
             pet_info_portrait_fetch.reset(token)
     assert hosts == ["raw.githubusercontent.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("allow_pixels", "same_pixels"), [(True, True), (True, False), (False, True)]
+)
+async def test_cnb_only_accepts_verified_pixel_equivalence(
+    monkeypatch: pytest.MonkeyPatch, *, allow_pixels: bool, same_pixels: bool
+) -> None:
+    from io import BytesIO
+
+    from PIL import Image
+
+    pngs = []
+    color = (15, 123, 243, 255)
+    for compression, rgba in (
+        (0, color),
+        (9, color if same_pixels else (0, 0, 0, 255)),
+    ):
+        with Image.new("RGBA", (4, 4), rgba) as image, BytesIO() as output:
+            image.save(output, "PNG", compress_level=compression)
+            pngs.append(output.getvalue())
+    published, mirror = pngs
+    digest = _git_blob(published)
+    assert _git_blob(mirror) != digest
+    monkeypatch.setattr(
+        portrait_pixel_evidence,
+        "PUBLISHED_PORTRAIT_PIXELS",
+        {digest: ((4, 4), hashlib.sha256(bytes(color) * 16).hexdigest())},
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(HTTP_OK, content=mirror))
+    ) as client:
+        source = HttpSeerImageSource(
+            HttpClients(cache=client, origin=client),
+            asset_snapshot_getter=_asset_snapshot,
+        )
+        url = "https://cnb.cool/test.png"
+        if allow_pixels and same_pixels:
+            assert (
+                await source._fetch_cnb(
+                    "pet_body", url, digest, allow_verified_pixels=True
+                )
+                == mirror
+            )
+        else:
+            with pytest.raises(ImageSourceError):
+                await source._fetch_cnb(
+                    "pet_body", url, digest, allow_verified_pixels=allow_pixels
+                )
 
 
 @pytest.mark.asyncio

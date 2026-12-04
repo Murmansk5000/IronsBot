@@ -46,6 +46,34 @@ asset for 4048 (0.52 s) and 3827 (0.54 s); it returned a different Git blob
 for both 4444 (0.93 s) and 4800 (0.80 s), so neither was accepted. Pixel
 identity has only been established for 4444. No production change was made.
 
+## Verified CNB pixel equivalence (2026-12-05)
+
+Trusted records are keyed by the exact published Git blob, not pet ID. Use
+the pinned raw repository or Git Blob API, verify the Git blob of the original
+PNG, decode straight RGBA in row-major order, and record width, height, and
+SHA-256 of those RGBA bytes. Do not derive records from CNB. The current two
+records were derived from the pinned asset revision
+`e641979580cc3894787ea3243c5c7626abe8f39f`, and compared to the independently
+downloaded CNB images:
+
+| Asset key (evidence only) | Published Git blob | Dimensions | CNB RGBA |
+| --- | --- | --- | --- |
+| 4444 | `43e579e876d844bdb77e602b9124d15f6b9e118b` | 1444 × 1356 | identical |
+| 4800 | `6db865117d3ee57cc10b2cb156b1d02a7e133e56` | 1548 × 1284 | identical |
+
+The existing CNB download and LFS integrity checks still run. Only pet-info
+portraits with evidence for the current published blob can accept a byte
+mismatch, and only when dimensions and every RGBA byte match. Animated or
+color-profile/metadata-altered candidates are not eligible. The alternate bytes
+are cached only under a separate evidence-scoped identity and are never shared
+with strict readers. A changed published blob with no verified record still
+requires the original byte-level check.
+
+Unraid cold-source fault injection (2026-12-05) held GitHub Raw, jsDelivr
+and the Git Blob API open. Every unmodified CNB/LFS request for 4444, 4800,
+4048 and 3827 passed in three rounds. The observed totals ranged from 20.68
+to 21.21 seconds; all were below the unchanged 32-second limit.
+
 Asset diagnostics retain per-source timing and show whether a fallback source
 or placeholder was used. Degraded renders are not cached as complete. No
 production configuration or SeerAPI changes are required.
