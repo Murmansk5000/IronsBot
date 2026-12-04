@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ironsbot.services.seer.asset_diagnostics import pet_info_portrait_fetch
 from ironsbot.services.seer.image_failure_notice import report_render_asset_failures
 from ironsbot.services.seer.images import ImageSourceError, placeholder_image
 from ironsbot.services.seer.pet_info_views import PetInfoAssets
@@ -18,6 +19,7 @@ from ironsbot.services.seer.render_paths import (
     PET_INFO_IMAGES_PATH,
     SHARED_TEMPLATE_PATH,
 )
+from ironsbot.services.seer.render_pipeline import mark_render_degraded
 from ironsbot.services.seer.rendering.cache_key import render_request_cache_key
 from ironsbot.services.seer.rendering.pet_info_presentation import present_pet_info
 from ironsbot.services.seer.rendering.pet_info_renderer import render_pet_info_document
@@ -26,6 +28,8 @@ from .pet_body_preparation import flip_pet_body as _flip_pet_body
 from .pet_info_repository import load_pet_info_snapshot
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from ironsbot.core.outbound import ExecutionIdentity
     from ironsbot.services.seer.data import SeerDataReader
     from ironsbot.services.seer.images import (
@@ -46,6 +50,7 @@ if TYPE_CHECKING:
 # fingerprint already invalidates previous layouts without turning the cache
 # category into a versioned implementation detail.
 _PET_INFO_CACHE_CATEGORY = "pet_info"
+_PET_INFO_ASSET_TIMEOUT_SECONDS = 32.0
 PET_INFO_RENDERER_SOURCE_PATH = Path(__file__).resolve()
 logger = logging.getLogger(__name__)
 
@@ -129,27 +134,36 @@ async def _load_assets(
         for icon_id in soulmark_icon_ids
         if all(icon.png for icon in soulmark_icons.values() if icon.icon_id == icon_id)
     }
+    deadline = asyncio.get_running_loop().time() + _PET_INFO_ASSET_TIMEOUT_SECONDS
+
+    def required(kind: ImageKind, key: str) -> Awaitable[_LoadedRenderAsset]:
+        return _within_asset_deadline(
+            deadline,
+            kind,
+            key,
+            _load_render_asset(images, kind, key, prepare_body=prepare_body),
+        )
+
     requested = await asyncio.gather(
-        _load_render_asset(images, "pet_head", str(snapshot.pet.resource_id)),
-        _load_render_asset(
-            images, "pet_body", str(snapshot.pet.resource_id), prepare_body=prepare_body
-        ),
+        required("pet_head", str(snapshot.pet.resource_id)),
+        required("pet_body", str(snapshot.pet.resource_id)),
+        *(required("element_type", str(type_id)) for type_id in type_ids),
+        required("element_type", "prop"),
+        *(required("mintmark", str(mintmark_id)) for mintmark_id in mintmark_ids),
+        *(required("item", str(item_id)) for item_id in item_ids),
         *(
-            _load_render_asset(images, "element_type", str(type_id))
-            for type_id in type_ids
-        ),
-        _load_render_asset(images, "element_type", "prop"),
-        *(
-            _load_render_asset(images, "mintmark", str(mintmark_id))
-            for mintmark_id in mintmark_ids
-        ),
-        *(_load_render_asset(images, "item", str(item_id)) for item_id in item_ids),
-        *(
-            _load_optional_effect_icon(images, kind, key)
+            _within_asset_deadline(
+                deadline, kind, key, _load_optional_effect_icon(images, kind, key)
+            )
             for kind, key in effect_icon_keys
         ),
         *(
-            _load_soulmark_icon_asset(images, icon_id, fallback_icons.get(icon_id))
+            _within_asset_deadline(
+                deadline,
+                "soulmark_icon",
+                str(icon_id),
+                _load_soulmark_icon_asset(images, icon_id, fallback_icons.get(icon_id)),
+            )
             for icon_id in soulmark_icon_ids
         ),
     )
@@ -233,6 +247,26 @@ class _LoadedRenderAsset:
     error: ImageSourceError | None = None
 
 
+async def _within_asset_deadline(
+    deadline: float,
+    kind: ImageKind,
+    key: str,
+    operation: Awaitable[_LoadedRenderAsset],
+) -> _LoadedRenderAsset:
+    try:
+        async with asyncio.timeout_at(deadline):
+            return await operation
+    except TimeoutError:
+        fallback = "省略" if kind in {"abnormal", "sign_buff"} else "占位或内置回退"
+        logger.warning(
+            "pet info asset deadline: kind=%s key=%s fallback=%s", kind, key, fallback
+        )
+        mark_render_degraded()
+        return _LoadedRenderAsset(
+            kind, key, placeholder_image(kind), ImageSourceError("资料图素材等待超时")
+        )
+
+
 async def _load_render_asset(
     images: SeerImageSource,
     kind: ImageKind,
@@ -241,7 +275,11 @@ async def _load_render_asset(
     prepare_body: PetBodyPreparer | None = None,
 ) -> _LoadedRenderAsset:
     try:
-        data = await images.fetch(kind, key, fallback=False)
+        token = pet_info_portrait_fetch.set(kind == "pet_body")
+        try:
+            data = await images.fetch(kind, key, fallback=False)
+        finally:
+            pet_info_portrait_fetch.reset(token)
         if kind == "pet_body":
             if (
                 isinstance(images, RenderAssetSession)
@@ -277,6 +315,11 @@ async def _load_optional_effect_icon(
 ) -> _LoadedRenderAsset:
     try:
         data = await images.fetch(kind, key, fallback=False)
+        if (
+            isinstance(images, RenderAssetSession)
+            and (failure := images.failures.get((kind, key))) is not None
+        ):
+            return _LoadedRenderAsset(kind, key, b"", failure)
     except ImageSourceError as error:
         logger.warning(
             "pet special-effect icon unavailable: kind=%s key=%s error_type=%s",
