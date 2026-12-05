@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from ironsbot.app.docker_preflight import run_background_image_update
 from ironsbot.app.host import application_lifespan
 from ironsbot.app.lifecycle import ApplicationLifecycle, TaskOwner
 from ironsbot.core.platform import Platform
@@ -105,7 +106,13 @@ class Application:
         if self.settings.bot.onebot.enabled:
             self._install_onebot(router, self.lifecycle)
         self.asgi.router.lifespan_context = partial(
-            application_lifespan, self.lifecycle
+            application_lifespan,
+            self.lifecycle,
+            startup_update=partial(
+                run_background_image_update, self.resources.docker_update
+            )
+            if self.settings.operations.docker_update.check_on_startup
+            else None,
         )
         self._installed = True
 

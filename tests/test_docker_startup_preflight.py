@@ -8,11 +8,7 @@ from typing import TYPE_CHECKING, cast
 import tomllib
 
 from ironsbot.app import docker_preflight
-from ironsbot.app.docker_preflight import (
-    STARTUP_PREFLIGHT_TIMEOUT_SECONDS,
-    run_startup_preflight,
-    startup_preflight_config,
-)
+from ironsbot.app.docker_preflight import run_startup_preflight
 from ironsbot.config.models.operations import (
     DockerUpdateConfig,
     PrivateExtensionsConfig,
@@ -30,8 +26,6 @@ if TYPE_CHECKING:
     import pytest
 
     from ironsbot.config.models.settings import Settings
-
-MANUAL_DOCKER_TIMEOUT_SECONDS = 300.0
 
 
 class FakeUpdateRunner:
@@ -420,13 +414,10 @@ def test_docker_image_runs_preflight_before_application() -> None:
     ):
         assert repository_only_path in dockerignore
     assert "python -m ironsbot.app.docker_preflight" in entrypoint
-    assert 'while [ "$preflight_status" -eq 75 ]; do' in entrypoint
-    assert "while :; do" not in entrypoint
-    wait_offset = entrypoint.index('while [ "$preflight_status" -eq 75 ]; do')
-    app_start_offset = entrypoint.index('exec "$@"')
-    assert wait_offset < app_start_offset
-    assert "run_preflight" in entrypoint[wait_offset:app_start_offset]
-    assert 'exec "$@"' in entrypoint
+    assert "while " not in entrypoint
+    assert entrypoint.index(
+        "python -m ironsbot.app.docker_preflight"
+    ) < entrypoint.index('exec "$@"')
 
 
 def test_runtime_server_uses_only_declared_protocol_dependencies() -> None:
@@ -454,25 +445,10 @@ def test_runtime_server_uses_only_declared_protocol_dependencies() -> None:
     assert 'ws="websockets-sansio"' in main
 
 
-def test_startup_preflight_timeout_is_shorter_than_manual_update_timeout() -> None:
-    config = DockerUpdateConfig(timeout_seconds=MANUAL_DOCKER_TIMEOUT_SECONDS)
-
-    assert config.timeout_seconds > STARTUP_PREFLIGHT_TIMEOUT_SECONDS
-    assert (
-        startup_preflight_config(config).timeout_seconds
-        == STARTUP_PREFLIGHT_TIMEOUT_SECONDS
-    )
-    assert config.timeout_seconds == MANUAL_DOCKER_TIMEOUT_SECONDS
-
-
-def test_startup_preflight_refreshes_private_extensions_after_image_check(
+def test_startup_preflight_only_refreshes_private_extensions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[str] = []
-
-    async def fake_docker_preflight(_config: DockerUpdateConfig):
-        calls.append("docker")
-        return DockerStartupPreflightAction.CONTINUE
 
     async def fake_extension_preflight(
         _config: PrivateExtensionsConfig,
@@ -482,8 +458,38 @@ def test_startup_preflight_refreshes_private_extensions_after_image_check(
 
     monkeypatch.setattr(
         docker_preflight,
-        "run_docker_startup_preflight",
-        fake_docker_preflight,
+        "run_private_extensions_preflight",
+        fake_extension_preflight,
+    )
+    settings = SimpleNamespace(
+        operations=SimpleNamespace(
+            docker_update=DockerUpdateConfig(),
+            private_extensions=PrivateExtensionsConfig(enabled=True),
+        )
+    )
+
+    action = asyncio.run(run_startup_preflight(cast("Settings", settings)))
+
+    assert action is DockerStartupPreflightAction.CONTINUE
+    assert calls == ["extensions"]
+
+
+def test_startup_preflight_continues_when_private_extension_stalls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    async def fake_extension_preflight(
+        _config: PrivateExtensionsConfig,
+        _docker_update: DockerUpdateConfig,
+    ) -> None:
+        calls.append("extensions")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        docker_preflight,
+        "PRIVATE_EXTENSION_PREFLIGHT_TIMEOUT_SECONDS",
+        0.01,
     )
     monkeypatch.setattr(
         docker_preflight,
@@ -500,42 +506,4 @@ def test_startup_preflight_refreshes_private_extensions_after_image_check(
     action = asyncio.run(run_startup_preflight(cast("Settings", settings)))
 
     assert action is DockerStartupPreflightAction.CONTINUE
-    assert calls == ["docker", "extensions"]
-
-
-def test_startup_preflight_skips_extension_refresh_during_update_handoff(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[str] = []
-
-    async def fake_docker_preflight(_config: DockerUpdateConfig):
-        calls.append("docker")
-        return DockerStartupPreflightAction.WAIT_FOR_WATCHTOWER
-
-    async def fake_extension_preflight(
-        _config: PrivateExtensionsConfig,
-        _docker_update: DockerUpdateConfig,
-    ) -> None:
-        calls.append("extensions")
-
-    monkeypatch.setattr(
-        docker_preflight,
-        "run_docker_startup_preflight",
-        fake_docker_preflight,
-    )
-    monkeypatch.setattr(
-        docker_preflight,
-        "run_private_extensions_preflight",
-        fake_extension_preflight,
-    )
-    settings = SimpleNamespace(
-        operations=SimpleNamespace(
-            docker_update=DockerUpdateConfig(),
-            private_extensions=PrivateExtensionsConfig(enabled=True),
-        )
-    )
-
-    action = asyncio.run(run_startup_preflight(cast("Settings", settings)))
-
-    assert action is DockerStartupPreflightAction.WAIT_FOR_WATCHTOWER
-    assert calls == ["docker"]
+    assert calls == ["extensions"]

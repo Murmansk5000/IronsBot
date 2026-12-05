@@ -27,6 +27,28 @@ async def test_host_runs_one_lifespan_for_startup_and_shutdown() -> None:
 
 
 @pytest.mark.asyncio
+async def test_host_does_not_wait_for_startup_image_check() -> None:
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def blocked_update() -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    lifecycle = ApplicationLifecycle()
+    app = FastAPI(
+        lifespan=partial(application_lifespan, lifecycle, startup_update=blocked_update)
+    )
+    async with asyncio.timeout(1):
+        async with app.router.lifespan_context(app):
+            await started.wait()
+            assert not cancelled.is_set()
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fail_startup", [False, True])
 async def test_host_always_drains_tasks_before_closing_resources(
     *, fail_startup: bool

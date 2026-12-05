@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sys
 from pathlib import Path
@@ -19,10 +20,7 @@ from ironsbot.integrations.docker.client import DockerClient
 from ironsbot.integrations.docker.deployment import STATE_FILE, boot_is_supervised
 from ironsbot.services.operations.docker_preflight import (
     DockerStartupPreflightAction,
-    DockerStartupPreflightService,
-    DockerStartupPreflightStore,
 )
-from ironsbot.services.operations.docker_update import DockerUpdateService
 
 if TYPE_CHECKING:
     from ironsbot.config.models.operations import (
@@ -30,46 +28,27 @@ if TYPE_CHECKING:
         PrivateExtensionsConfig,
     )
     from ironsbot.config.models.settings import Settings
+    from ironsbot.services.operations.docker_update import DockerUpdateService
 
 MISSING_CONFIG_EXIT_CODE = 2
-STARTUP_PREFLIGHT_TIMEOUT_SECONDS = 20.0
+PRIVATE_EXTENSION_PREFLIGHT_TIMEOUT_SECONDS = 20.0
+logger = logging.getLogger(__name__)
 
 
-async def _restart_not_available() -> None:
-    msg = "docker startup preflight cannot restart the application process"
-    raise RuntimeError(msg)
-
-
-def startup_preflight_config(config: DockerUpdateConfig) -> DockerUpdateConfig:
-    return config.model_copy(
-        update={
-            "timeout_seconds": min(
-                float(config.timeout_seconds),
-                STARTUP_PREFLIGHT_TIMEOUT_SECONDS,
-            )
-        }
-    )
-
-
-async def run_docker_startup_preflight(
-    config: DockerUpdateConfig,
-    *,
-    store: DockerStartupPreflightStore | None = None,
-) -> DockerStartupPreflightAction:
+async def run_background_image_update(service: DockerUpdateService) -> None:
     if boot_is_supervised(
         Path("data") / STATE_FILE, instance_id=os.environ.get("HOSTNAME", "")
     ):
-        return DockerStartupPreflightAction.CONTINUE
-    update_service = DockerUpdateService(
-        startup_preflight_config(config),
-        DockerClient(),
-        _restart_not_available,
-    )
-    return await DockerStartupPreflightService(
-        config,
-        update_service,
-        store or DockerStartupPreflightStore(),
-    ).run()
+        return
+    logger.info("Starting background Docker image check after application startup")
+    result = await service.run_startup_update()
+    if result is not None:
+        logger.info(
+            "Background Docker image check finished: ok=%s up_to_date=%s handed_off=%s",
+            result.ok,
+            result.up_to_date,
+            bool(result.updater_container_id),
+        )
 
 
 async def run_private_extensions_preflight(
@@ -86,13 +65,15 @@ async def run_private_extensions_preflight(
 
 
 async def run_startup_preflight(settings: Settings) -> DockerStartupPreflightAction:
-    action = await run_docker_startup_preflight(settings.operations.docker_update)
-    if action is DockerStartupPreflightAction.CONTINUE:
-        await run_private_extensions_preflight(
-            settings.operations.private_extensions,
-            settings.operations.docker_update,
-        )
-    return action
+    try:
+        async with asyncio.timeout(PRIVATE_EXTENSION_PREFLIGHT_TIMEOUT_SECONDS):
+            await run_private_extensions_preflight(
+                settings.operations.private_extensions,
+                settings.operations.docker_update,
+            )
+    except TimeoutError:
+        logger.warning("Private extension refresh timed out; using installed package")
+    return DockerStartupPreflightAction.CONTINUE
 
 
 def main() -> int:
