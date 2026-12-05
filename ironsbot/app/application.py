@@ -7,12 +7,13 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from ironsbot.app.docker_preflight import run_background_image_update
 from ironsbot.app.host import application_lifespan
 from ironsbot.app.lifecycle import ApplicationLifecycle, TaskOwner
 from ironsbot.core.platform import Platform
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Coroutine
+
     from fastapi import FastAPI
 
     from ironsbot.app.file_logging import FileLogging
@@ -52,6 +53,7 @@ class Application:
     lifecycle: ApplicationLifecycle | None = None
     onebot_transport: OneBotTransport | None = None
     push_recovery: ProactiveRecovery | None = None
+    startup_image_update: Callable[[], Coroutine[Any, Any, None]] | None = None
     _configured: bool = field(default=False, init=False)
     _installed: bool = field(default=False, init=False)
 
@@ -108,11 +110,7 @@ class Application:
         self.asgi.router.lifespan_context = partial(
             application_lifespan,
             self.lifecycle,
-            startup_update=partial(
-                run_background_image_update, self.resources.docker_update
-            )
-            if self.settings.operations.docker_update.check_on_startup
-            else None,
+            startup_update=self.startup_image_update,
         )
         self._installed = True
 
