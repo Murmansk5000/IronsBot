@@ -37,6 +37,7 @@ class DockerUpdateRequest:
         default=None,
         repr=False,
     )
+    preparation_timeout_seconds: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -5,7 +5,7 @@ import asyncio
 import logging
 import os
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Literal, Protocol
 
@@ -162,6 +162,16 @@ class DockerUpdateService:
         async with self._lock:
             result = await self._docker.start_update(self._request(container_name))
         return container_name, result
+
+    async def run_startup_update(self) -> DockerUpdateResult | None:
+        if not self._config.check_on_startup or self._lock.locked():
+            return None
+        request = replace(
+            self._request(str(self._config.container_name)),
+            preparation_timeout_seconds=120.0,
+        )
+        async with self._lock:
+            return await self._docker.start_update(request)
 
     async def check_image_update(self, *, progress: ProgressReporter) -> str:
         """Check the registry manifest without pulling or restarting anything."""

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING
 from urllib.parse import quote
@@ -188,25 +189,23 @@ class DockerClient:
                 base_url="http://docker",
                 timeout=httpx.Timeout(request.timeout_seconds),
             ) as client:
-                current_image_id = await inspect_container_image_id(
-                    client,
-                    request.container_name,
-                )
-                current_image = await inspect_image_info(client, current_image_id)
-                target_image = await pull_docker_image(
-                    client,
-                    request.image,
-                    registry_credentials=request.registry_credentials,
-                )
-                current_commit = await resolve_image_commit_summary(
-                    current_image,
-                )
-                target_commit = await resolve_image_commit_summary(
-                    target_image,
-                )
+                async with asyncio.timeout(request.preparation_timeout_seconds):
+                    current_image_id = await inspect_container_image_id(
+                        client, request.container_name
+                    )
+                    current_image = await inspect_image_info(client, current_image_id)
+                    target_image = await pull_docker_image(
+                        client,
+                        request.image,
+                        registry_credentials=request.registry_credentials,
+                    )
+                    current_commit = await resolve_image_commit_summary(current_image)
+                    target_commit = await resolve_image_commit_summary(target_image)
                 try:
-                    removed_updaters = await remove_stopped_watchtower_containers(
-                        client
+                    removed_updaters = (
+                        await remove_stopped_watchtower_containers(client)
+                        if request.preparation_timeout_seconds is None
+                        else 0
                     )
                 except Exception:  # noqa: BLE001 - cleanup must not block updates
                     logger.warning(
@@ -244,6 +243,11 @@ class DockerClient:
                     updater_id,
                     target_image.image_id,
                 )
+        except TimeoutError:
+            logger.warning("Docker update preparation exceeded its total deadline")
+            return DockerUpdateResult(
+                ok=False, message="Docker update preparation timed out"
+            )
         except Exception as error:
             logger.exception("docker self update failed")
             return DockerUpdateResult(ok=False, message=str(error))

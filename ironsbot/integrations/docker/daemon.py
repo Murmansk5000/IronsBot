@@ -138,6 +138,20 @@ async def remove_stopped_watchtower_containers(client: httpx.AsyncClient) -> int
     return removed
 
 
+def _verify_pull_reply(response: httpx.Response) -> None:
+    raise_for_docker_status(response)
+    for line in response.iter_lines():
+        if not line.strip():
+            continue
+        event = json.loads(line)
+        if isinstance(event, dict) and (event.get("error") or event.get("errorDetail")):
+            detail = event.get("errorDetail")
+            if isinstance(detail, dict):
+                detail = detail.get("message")
+            message = str(detail or event.get("error") or "Docker pull failed")
+            raise RuntimeError(message)
+
+
 async def pull_docker_image(
     client: httpx.AsyncClient,
     image: str,
@@ -153,7 +167,7 @@ async def pull_docker_image(
                 params={"fromImage": repository, "tag": tag},
                 headers=headers,
             )
-            raise_for_docker_status(response)
+            _verify_pull_reply(response)
             break
         except Exception as error:
             if attempt >= IMAGE_PULL_RETRY_ATTEMPTS or not is_transient_pull_error(

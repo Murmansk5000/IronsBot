@@ -964,6 +964,71 @@ def test_private_image_archive_removes_replaced_image(
     assert removed_images == ["sha256:old"]
 
 
+def test_background_update_times_out_without_starting_supervisor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        calls.append(path)
+        if path == "/containers/ironsbot/json":
+            return httpx.Response(200, json={"Image": "sha256:old"})
+        if path == "/images/sha256:old/json":
+            return httpx.Response(200, json={"Id": "sha256:old"})
+        if path == "/images/create":
+            await asyncio.Event().wait()
+        raise AssertionError(path)
+
+    monkeypatch.setattr(
+        "ironsbot.integrations.docker.client.httpx.AsyncHTTPTransport",
+        lambda **_kwargs: httpx.MockTransport(handler),
+    )
+
+    class SocketDockerClient(DockerClient):
+        async def socket_exists(self, socket_path: str) -> bool:
+            return bool(socket_path)
+
+    result = asyncio.run(
+        SocketDockerClient().start_update(
+            DockerUpdateRequest(
+                container_name="ironsbot",
+                image="example/ironsbot:latest",
+                socket_path="/var/run/docker.sock",
+                watchtower=WatchtowerUpdateOptions(
+                    image="unused", docker_api_version="1.40"
+                ),
+                timeout_seconds=300,
+                preparation_timeout_seconds=0.02,
+            )
+        )
+    )
+    assert not result.ok
+    assert "timed out" in result.message
+    assert calls[-1] == "/images/create"
+    assert "/containers/create" not in calls
+
+
+def test_pull_error_in_successful_http_stream_does_not_use_stale_tag() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(
+            200, content=b'{"status":"Pulling"}\n{"errorDetail":{"message":"denied"}}\n'
+        )
+
+    async def pull() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://docker"
+        ) as client:
+            await pull_docker_image(client, "example/ironsbot:latest")
+
+    with pytest.raises(RuntimeError, match="denied"):
+        asyncio.run(pull())
+    assert calls == ["/images/create"]
+
+
 def test_target_image_pull_retries_transient_registry_eof(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
