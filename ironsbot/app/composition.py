@@ -16,6 +16,7 @@ from ironsbot.app.bilibili_composition import (
 )
 from ironsbot.app.clock_check import check_configured_clock
 from ironsbot.app.common_composition import build_common_components
+from ironsbot.app.docker_preflight import run_background_image_update
 from ironsbot.app.file_logging import FileLogging
 from ironsbot.app.image_collage_composition import build_image_collage_service
 from ironsbot.app.lifecycle import TaskOwner
@@ -696,6 +697,11 @@ def build_application(settings: Settings) -> Application:  # noqa: PLR0915
         extension_services=extension_services,
         task_owner=task_owner,
         push_recovery=push_recovery,
+        startup_image_update=partial(
+            run_background_image_update, operations.docker_update
+        )
+        if settings.operations.docker_update.check_on_startup
+        else None,
         known_features=(
             *(feature.value for feature in Feature),
             *settings.messaging.command_feature_keys,
