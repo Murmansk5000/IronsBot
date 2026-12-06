@@ -143,7 +143,9 @@ def test_plugin_definitions_own_feature_visibility() -> None:
     assert DEFINITIONS["team_resource"].features == frozenset(
         {Feature.TEAM_RESOURCE_SUBSCRIPTION}
     )
-    assert DEFINITIONS["pet_config"].features == frozenset({Feature.PET_CONFIG})
+    assert DEFINITIONS["pet_config"].features == frozenset(
+        {Feature.PET_CONFIG, Feature.DENY_PET_CONFIG}
+    )
     assert DEFINITIONS["fire_manual_ad"].features == frozenset({Feature.FIRE_MANUAL_AD})
     assert DEFINITIONS["ai_intent"].features == frozenset(
         {
