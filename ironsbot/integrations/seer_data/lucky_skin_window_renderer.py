@@ -4,12 +4,23 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import TYPE_CHECKING
 
 from ironsbot.integrations.seer_data.skin_image_resolution import (
     load_skin_image_resolutions,
 )
-from ironsbot.services.seer.images import fetch_optional_image, to_data_uri
+from ironsbot.services.seer.asset_diagnostics import (
+    PORTRAIT_ASSET_TIMEOUT_SECONDS,
+    bounded_portrait_fetch,
+)
+from ironsbot.services.seer.images import (
+    ImageFetchResult,
+    fetch_optional_image,
+    to_data_uri,
+)
+from ironsbot.services.seer.render_assets import RenderAssetSession
+from ironsbot.services.seer.render_pipeline import mark_render_degraded
 from ironsbot.services.seer.rendering.cache_key import render_request_cache_key
 from ironsbot.services.seer.rendering.lucky_skin_window import (
     present_lucky_skin_window,
@@ -18,7 +29,8 @@ from ironsbot.services.seer.rendering.lucky_skin_window import (
 from ironsbot.services.seer.skin_price import skin_ticket_discount
 
 _DIAMOND_ICON_KEY = "icon_diamond"
-_CACHE_CATEGORY = "lucky_skin_window_v3"
+_CACHE_CATEGORY = "lucky_skin_window_v4"
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from ironsbot.services.seer.data import SeerDataReader
@@ -80,9 +92,10 @@ async def render_lucky_skin_window(  # noqa: PLR0913 - composition dependencies
         if ticket_ids
         else ()
     )
+    deadline = asyncio.get_running_loop().time() + PORTRAIT_ASSET_TIMEOUT_SECONDS
     results = await asyncio.gather(
-        *(fetch_optional_image(images, "pet_body", str(id_)) for id_ in distinct_ids),
-        *(fetch_optional_image(images, kind, key) for kind, key in icon_requests),
+        *(_load_asset(images, "pet_body", str(id_), deadline) for id_ in distinct_ids),
+        *(_load_asset(images, kind, key, deadline) for kind, key in icon_requests),
     )
     body_results = results[: len(distinct_ids)]
     icon_results = results[len(distinct_ids) :]
@@ -114,3 +127,20 @@ async def render_lucky_skin_window(  # noqa: PLR0913 - composition dependencies
     if all(images_by_skin_id.values()) and all(result.data for result in icon_results):
         cache_entry.put(rendered)
     return rendered
+
+
+async def _load_asset(
+    images: SeerImageSource, kind: ImageKind, key: str, deadline: float
+) -> ImageFetchResult:
+    try:
+        async with asyncio.timeout_at(deadline):
+            with bounded_portrait_fetch(kind):
+                result = await fetch_optional_image(images, kind, key)
+    except TimeoutError:
+        logger.warning("lucky window asset deadline: kind=%s key=%s", kind, key)
+        result = ImageFetchResult(error="素材等待超时")
+    if isinstance(images, RenderAssetSession) and (kind, key) in images.failures:
+        result = ImageFetchResult(error="素材不可用")
+    if not result.data:
+        mark_render_degraded()
+    return result

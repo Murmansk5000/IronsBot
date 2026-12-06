@@ -12,6 +12,7 @@ from sqlmodel import Session, create_engine
 from ironsbot.extensions.contracts import PlayerLineupSlot
 from ironsbot.integrations.seer_data import player_lineup_entries as lineup
 from ironsbot.integrations.seer_data.pet_forms import PetFormCatalog, load_pet_forms
+from ironsbot.integrations.seer_data.skin_image_resolution import SkinImageResolution
 
 _EMPEROR_FORM_RESOURCE = 2900871
 _LIGHT_SKIN_RESOURCE = 1400889
@@ -99,4 +100,19 @@ def test_missing_form_mapping_retains_base_skin() -> None:
     assert (
         lineup._resource_id(slot, None, skin, None, PetFormCatalog({}, frozenset()))
         == _EMPEROR_SKIN_RESOURCE
+    )
+
+
+@pytest.mark.parametrize(("status", "head"), [("direct_skin", 999), ("unresolved", 0)])
+def test_lineup_uses_published_head_resolution_before_legacy_id(
+    status: str, head: int
+) -> None:
+    slot = PlayerLineupSlot(1, 100, 1, 2)
+    skin = SimpleNamespace(pet_id=1, resource_id=0 if head else 1400002)
+    resolution = SkinImageResolution(2, head, 0, status, "unresolved", None)
+    assert (
+        lineup._resource_id(
+            slot, None, skin, resolution, PetFormCatalog({}, frozenset())
+        )
+        == head
     )

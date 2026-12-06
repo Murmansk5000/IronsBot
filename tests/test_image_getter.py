@@ -290,7 +290,8 @@ async def test_pet_info_blob_hedge_checks_published_bytes(
                 assert (
                     await source.fetch("pet_body", "4444", fallback=False) == published
                 )
-                assert urls == ["raw.githubusercontent.com", "api.github.com"]
+                assert urls[0] == "raw.githubusercontent.com"
+                assert "api.github.com" in urls
             else:
                 with pytest.raises(ImageSourceError):
                     await source.fetch("pet_body", "4444", fallback=False)
@@ -298,6 +299,59 @@ async def test_pet_info_blob_hedge_checks_published_bytes(
         finally:
             pet_info_portrait_fetch.reset(token)
     assert primary_cancelled.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("matches", [True, False])
+async def test_fastly_hedge_uses_pinned_path_and_rejects_wrong_bytes(
+    monkeypatch: pytest.MonkeyPatch, *, matches: bool
+) -> None:
+    monkeypatch.setattr(seer_images, "_PET_INFO_BLOB_HEDGE_SECONDS", 0)
+    monkeypatch.setattr(seer_images, "_PET_INFO_SOURCE_TIMEOUT_SECONDS", 0.1)
+    published = _png("fastly-portrait")
+    cancelled = asyncio.Event()
+    cdn_requests = 0
+    expected_cdn_requests = 2
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal cdn_requests
+        if request.url.host == "fastly.jsdelivr.net":
+            assert request.url.path == (
+                "/gh/Murmansk-Seer/seer-unity-assets@"
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                "/newseer/assets/art/ui/assets/pet/body/4444.png"
+            )
+            cdn_requests += 1
+            if cdn_requests == 1:
+                message = "injected transient"
+                raise httpx.ConnectError(message, request=request)
+            return httpx.Response(HTTP_OK, content=published if matches else PNG_DATA)
+        if request.url.host == "raw.githubusercontent.com":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        return httpx.Response(503)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        source = HttpSeerImageSource(
+            HttpClients(cache=client, origin=client),
+            asset_snapshot_getter=_asset_snapshot,
+            asset_blob_getter=lambda *_: _git_blob(published),
+        )
+        token = pet_info_portrait_fetch.set(True)
+        try:
+            if matches:
+                assert (
+                    await source.fetch("pet_body", "4444", fallback=False) == published
+                )
+            else:
+                with pytest.raises(ImageSourceError):
+                    await source.fetch("pet_body", "4444", fallback=False)
+        finally:
+            pet_info_portrait_fetch.reset(token)
+    assert cancelled.is_set()
+    assert cdn_requests == expected_cdn_requests
 
 
 @pytest.mark.asyncio

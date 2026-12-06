@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from httpx import (
     AsyncClient,
+    ConnectError,
     ConnectTimeout,
     HTTPStatusError,
     ReadTimeout,
@@ -45,6 +46,8 @@ from .portrait_pixel_evidence import (
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
+
+    from httpx import Response
 
     from ironsbot.integrations.http.clients import HttpClients
     from ironsbot.services.seer.images import (
@@ -159,6 +162,7 @@ _PET_INFO_BLOB_MAX_PARTS = 8
 _BLOB_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
 _BLOB_RANGE_ERROR = "发布立绘下载区间不一致"
 _BLOB_SIZE_ERROR = "发布立绘超过下载大小限制"
+_VERIFIED_CDN_ROOT = "https://fastly.jsdelivr.net/gh/"
 
 
 class HttpSeerImageSource:
@@ -259,14 +263,42 @@ class HttpSeerImageSource:
             backup = group.create_task(
                 read(partial(self._fetch_published_blob, key, digest))
             )
+            cdn = group.create_task(
+                read(partial(self._fetch_verified_portrait_cdn, key, snapshot, digest))
+            )
             try:
-                for attempt in asyncio.as_completed((primary, backup)):
+                for attempt in asyncio.as_completed((primary, backup, cdn)):
                     if (result := await attempt) is not None:
                         return result
             finally:
                 primary.cancel()
                 backup.cancel()
+                cdn.cancel()
         raise ImageSourceError("立绘各来源均未返回可用素材")
+
+    async def _fetch_verified_portrait_cdn(
+        self, key: str, snapshot: PublishedRenderAssetSnapshot, digest: str
+    ) -> bytes:
+        repository = snapshot.repository_for("pet_body")
+        if repository is None or repository.repository != _AUDITED_PRIMARY_REPOSITORY:
+            raise ImageSourceError(_PUBLISHED_BLOB_MISMATCH_MESSAGE)
+        path = _PINNED_ASSET_PATHS["pet_body"][0][1].format(key)
+        pinned_repository = f"{repository.repository}@{repository.revision}"
+        url = f"{_VERIFIED_CDN_ROOT}{pinned_repository}/{path}"
+        try:
+            with _asset_attempt("jsdelivr-fastly"):
+                async with (
+                    asyncio.timeout(_PET_INFO_BLOB_TIMEOUT_SECONDS),
+                    self._clients.seer_mirror_slots,
+                ):
+                    image = await self._read_published_blob(
+                        url, accept="image/png", retry_connection=True
+                    )
+                _verify_published_png(image, digest)
+        except (HTTPStatusError, RequestError, TimeoutError) as error:
+            raise _image_source_error(error) from None
+        _log_portrait_fallback("pet_body", key, "jsdelivr-fastly")
+        return image
 
     async def _fetch_published_blob(self, key: str, digest: str) -> bytes:
         url = f"https://api.github.com/repos/{_AUDITED_PRIMARY_REPOSITORY}/git/blobs/{digest}"
@@ -277,16 +309,35 @@ class HttpSeerImageSource:
                     self._clients.seer_blob_slots,
                 ):
                     image = await self._read_published_blob(url)
-                if not image.startswith(_PNG_SIGNATURE) or _git_blob(image) != digest:
-                    raise ImageSourceError(_PUBLISHED_BLOB_MISMATCH_MESSAGE)
-                validate_image_data(image)
+                _verify_published_png(image, digest)
         except (HTTPStatusError, RequestError, TimeoutError) as error:
             raise _image_source_error(error) from None
         _log_portrait_fallback("pet_body", key, "github-blob")
         return image
 
-    async def _read_published_blob(self, url: str) -> bytes:
-        first, total = await self._read_blob_part(url, 0, 0)
+    async def _read_published_blob(
+        self,
+        url: str,
+        *,
+        accept: str = "application/vnd.github.raw+json",
+        retry_connection: bool = False,
+    ) -> bytes:
+        async def read_part(
+            start: int, end: int, *, total: int | None = None
+        ) -> tuple[bytes, int]:
+            try:
+                return await self._read_blob_part(
+                    url, start, end, accept=accept, total=total
+                )
+            except (ConnectError, ConnectTimeout):
+                if not retry_connection:
+                    raise
+                _LOGGER.debug("Verified CDN portrait range: retrying connection")
+                return await self._read_blob_part(
+                    url, start, end, accept=accept, total=total
+                )
+
+        first, total = await read_part(0, 0)
         if total == len(first):
             return first
         remaining = total - len(first)
@@ -297,8 +348,7 @@ class HttpSeerImageSource:
         )
         pieces = await asyncio.gather(
             *(
-                self._read_blob_part(
-                    url,
+                read_part(
                     1 + index * remaining // count,
                     (index + 1) * remaining // count,
                     total=total,
@@ -315,7 +365,13 @@ class HttpSeerImageSource:
         return bytes(result)
 
     async def _read_blob_part(
-        self, url: str, start: int, end: int, *, total: int | None = None
+        self,
+        url: str,
+        start: int,
+        end: int,
+        *,
+        accept: str,
+        total: int | None = None,
     ) -> tuple[bytes, int]:
         # HTTP caches need not understand partial content; the assembled image uses
         # the existing manifest-keyed asset cache after verification instead.
@@ -323,7 +379,7 @@ class HttpSeerImageSource:
             "GET",
             url,
             headers={
-                "Accept": "application/vnd.github.raw+json",
+                "Accept": accept,
                 "Accept-Encoding": "identity",
                 "Range": f"bytes={start}-{end}",
             },
@@ -344,14 +400,10 @@ class HttpSeerImageSource:
                     raise ImageSourceError(_BLOB_RANGE_ERROR)
                 cap = end - start + 1
                 total = int(match[3])
-            data = bytearray()
-            async for chunk in response.aiter_bytes():
-                if len(data) + len(chunk) > cap:
-                    raise ImageSourceError(_BLOB_SIZE_ERROR)
-                data.extend(chunk)
+            data = await _read_capped_bytes(response, cap)
             if total is not None and len(data) != cap:
                 raise ImageSourceError(_BLOB_RANGE_ERROR)
-            return bytes(data), total if total is not None else len(data)
+            return data, total if total is not None else len(data)
 
     async def _fetch_urls(  # noqa: PLR0913 - immutable request inputs
         self,
@@ -622,3 +674,18 @@ def _git_blob(data: bytes) -> str:
     return hashlib.sha1(
         f"blob {len(data)}\0".encode() + data, usedforsecurity=False
     ).hexdigest()
+
+
+async def _read_capped_bytes(response: Response, cap: int) -> bytes:
+    data = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(data) + len(chunk) > cap:
+            raise ImageSourceError(_BLOB_SIZE_ERROR)
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _verify_published_png(image: bytes, digest: str) -> None:
+    if not image.startswith(_PNG_SIGNATURE) or _git_blob(image) != digest:
+        raise ImageSourceError(_PUBLISHED_BLOB_MISMATCH_MESSAGE)
+    validate_image_data(image)

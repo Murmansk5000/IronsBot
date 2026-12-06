@@ -149,12 +149,12 @@ def _resource_id(
     if not forms.shares_skin(slot.pet_id, skin_pet_id):
         _log_unresolved_skin(slot, f"skin owner mismatch: {skin_pet_id}")
         return 0
-    skin_resource_id = int(getattr(skin, "resource_id", 0) or 0)
-    if skin_resource_id <= 0:
-        _log_unresolved_skin(slot, "skin has no resource")
-        return 0
     resolved_head_resource_id = int(getattr(resolution, "head_resource_id", 0) or 0)
-    return _form_resource(slot, forms, resolved_head_resource_id or skin_resource_id)
+    if resolved_head_resource_id > 0:
+        return _form_resource(slot, forms, resolved_head_resource_id)
+    if getattr(resolution, "head_resolution", None) == "unresolved":
+        return _form_resource(slot, forms, 0)
+    return _form_resource(slot, forms, int(getattr(skin, "resource_id", 0) or 0))
 
 
 def _form_resource(slot: PlayerLineupSlot, forms: PetFormCatalog, fallback: int) -> int:

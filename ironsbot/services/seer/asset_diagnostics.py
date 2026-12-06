@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from time import monotonic
@@ -14,6 +15,7 @@ from ironsbot.services.seer.images import ImageKind
 
 if TYPE_CHECKING:
     import asyncio
+    from collections.abc import Iterator
 
 
 _KINDS = frozenset(get_args(ImageKind))
@@ -90,6 +92,7 @@ asset_wait: ContextVar[AssetWait | None] = ContextVar("asset_wait", default=None
 pet_info_portrait_fetch: ContextVar[bool] = ContextVar(
     "pet_info_portrait_fetch", default=False
 )
+PORTRAIT_ASSET_TIMEOUT_SECONDS = 32.0
 shared_asset_progress: ContextVar[AssetProgress | None] = ContextVar(
     "shared_asset_progress", default=None
 )
@@ -105,3 +108,12 @@ def current_asset_progress() -> AssetProgress | None:
 def asset_stage(stage: str) -> None:
     if (progress := current_asset_progress()) is not None:
         progress.enter(stage)
+
+
+@contextmanager
+def bounded_portrait_fetch(kind: ImageKind) -> Iterator[None]:
+    token = pet_info_portrait_fetch.set(kind == "pet_body")
+    try:
+        yield
+    finally:
+        pet_info_portrait_fetch.reset(token)

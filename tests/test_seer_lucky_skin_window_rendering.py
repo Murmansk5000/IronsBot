@@ -10,11 +10,13 @@ from typing import TYPE_CHECKING, cast
 import pytest
 from jinja2 import Environment, FileSystemLoader
 
+from ironsbot.integrations.seer_data import lucky_skin_window_renderer
 from ironsbot.integrations.seer_data.lucky_skin_window_renderer import (
     render_lucky_skin_window,
 )
 from ironsbot.integrations.seer_data.skin_image_resolution import SkinImageResolution
 from ironsbot.integrations.storage.render_cache import FileRenderCache
+from ironsbot.services.seer.asset_diagnostics import pet_info_portrait_fetch
 from ironsbot.services.seer.images import ImageSourceError, to_data_uri
 from ironsbot.services.seer.lucky_skin_window import (
     LuckySkinWindowOffer,
@@ -244,7 +246,7 @@ def test_lucky_window_request_key_tracks_actual_ordered_offers() -> None:
             return RenderCacheEntry(lambda: self.get(category, key), lambda _data: None)
 
         def get(self, category: str, key: str) -> bytes:
-            assert category == "lucky_skin_window_v3"
+            assert category == "lucky_skin_window_v4"
             keys.append(key)
             return b"cached"
 
@@ -270,7 +272,7 @@ def test_lucky_window_request_key_tracks_actual_ordered_offers() -> None:
     original = (first, second)
     run(result, original)
     assert keys[0] == render_request_cache_key(
-        "lucky_skin_window_v3", (result.day, result.player_id, original)
+        "lucky_skin_window_v4", (result.day, result.player_id, original)
     )
     run(replace(result, from_cache=True), original)
     assert keys.pop() == keys[0]
@@ -355,6 +357,66 @@ def test_lucky_window_does_not_cache_missing_art(resource_id: int) -> None:
     assert images.calls == calls + (0 if resource_id > 0 else requests_per_render)
 
 
+@pytest.mark.asyncio
+async def test_lucky_window_deadline_preserves_finished_art_and_order(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        lucky_skin_window_renderer, "PORTRAIT_ASSET_TIMEOUT_SECONDS", 0.1
+    )
+    offers = (
+        LuckySkinWindowOffer(101, 1400101, "Slow skin", watched=False),
+        LuckySkinWindowOffer(102, 1400102, "Fast skin", watched=True),
+    )
+    cancelled = asyncio.Event()
+
+    class Data:
+        def query(self, _operation: object) -> nullcontext[dict[int, object]]:
+            return nullcontext({})
+
+    class Images:
+        async def fetch(self, kind: str, key: str, *, fallback: bool = True) -> bytes:
+            assert kind == "pet_body" and pet_info_portrait_fetch.get()
+            assert not fallback
+            if key == "1400101":
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            return b"fast art"
+
+    async def render_html(
+        template_path: TemplatePath,
+        template_name: str,
+        templates: Mapping[Any, Any],
+        **_kwargs: object,
+    ) -> bytes:
+        return (
+            Environment(loader=FileSystemLoader(template_path))
+            .get_template(template_name)
+            .render(templates)
+            .encode()
+        )
+
+    cache = FileRenderCache(tmp_path, 1024 * 1024, version_getter=lambda: "test")
+    result = LuckySkinWindowResult("2026-12-06", 123456, offers, from_cache=False)
+    html = await render_lucky_skin_window(
+        cache, cast("SeerDataReader", Data()), Images(), render_html, result, offers
+    )
+    assert cancelled.is_set()
+    assert html.index(b"Slow skin") < html.index(b"Fast skin")
+    assert html.count(to_data_uri(b"fast art").encode()) == 1
+    assert (
+        cache.entry(
+            "lucky_skin_window_v4",
+            render_request_cache_key(
+                "lucky_skin_window_v4", (result.day, result.player_id, offers)
+            ),
+        ).get()
+        is None
+    )
+
+
 @pytest.mark.parametrize(
     "ticket_id,ticket_num,price,ticket_diamonds,missing_icon,expects_icons",
     [
@@ -385,7 +447,7 @@ def test_payment_icons_are_loaded_and_required_for_cache_only_when_displayed(  #
 
     class Cache:
         def entry(self, category: str, key: str) -> RenderCacheEntry:
-            assert category == "lucky_skin_window_v3"
+            assert category == "lucky_skin_window_v4"
             return RenderCacheEntry(
                 lambda: values.get(key),
                 lambda value: values.update({key: value}),

@@ -32,6 +32,9 @@ class HttpClients:
     seer_blob_slots: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(2), init=False
     )
+    seer_mirror_slots: asyncio.Semaphore = field(
+        default_factory=lambda: asyncio.Semaphore(2), init=False
+    )
 
     async def close(self) -> None:
         for client in (self.cache, self.origin):
