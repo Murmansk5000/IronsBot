@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
 
     from ironsbot.integrations.db_registry import DatabaseManager
+    from ironsbot.services.seer.data import SessionMap
 
 UNKNOWN_VERSION = "unknown"
 _RENDER_MANIFEST_CONTRACT_VERSION = "3"
@@ -141,6 +142,10 @@ class SeerDatabase:
     suit = SuitDataGetter
     title = TitleDataGetter
     type_combination = TypeCombinationDataGetter
+
+    @staticmethod
+    def pet_exact(sessions: SessionMap, arg: str) -> tuple[PetORM, ...]:
+        return PetDataGetter.resolve_matches(sessions, arg, "exact")
 
     def __init__(
         self,

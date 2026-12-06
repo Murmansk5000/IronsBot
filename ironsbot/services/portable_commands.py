@@ -32,6 +32,7 @@ from ironsbot.services.official_identity_info import (
     OFFICIAL_IDENTITY_INFO_COMMAND_ID,
     official_identity_info,
 )
+from ironsbot.services.pet_config_commands import PetConfigRouting
 from ironsbot.services.player_extension_commands import build_player_extension_operation
 from ironsbot.services.portable_activity_commands import (
     build_portable_activity_operations,
@@ -98,6 +99,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
     from ironsbot.config.models.messaging import MessageAction
+    from ironsbot.config.models.pet_config import PetConfigConfig
     from ironsbot.core.command_catalog import CommandCatalog, CommandContract
     from ironsbot.core.feature_policy import FeatureService
     from ironsbot.core.inbound_claims import InboundMessageClaims
@@ -519,6 +521,7 @@ def build_portable_command_router(  # noqa: PLR0913 - composition dependencies
     meeting_number: str = "",
     meeting_template: str = "{meeting_number}",
     pet_config: PetConfigQueryService | None = None,
+    pet_config_settings: PetConfigConfig | None = None,
     contribution_catalog: PluginContributionCatalog | None = None,
     query_sessions: PortableQuerySessions | None = None,
     ignored_help_plugins: tuple[str, ...] = (),
@@ -685,6 +688,11 @@ def build_portable_command_router(  # noqa: PLR0913 - composition dependencies
                 pet_config,
                 sessions,
                 image_command_texts=image_command_texts,
+                routing=(
+                    PetConfigRouting(pet_config_settings, features)
+                    if pet_config_settings is not None
+                    else None
+                ),
             )
         }
     )

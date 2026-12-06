@@ -85,6 +85,9 @@ class SeerDataAccess(SeerDataReader, Protocol):
     def pet(self) -> DataGetter["PetORM"]: ...
 
     @property
+    def pet_exact(self) -> DataResolver["PetORM"]: ...
+
+    @property
     def pet_skin(self) -> DataGetter["PetSkinORM"]: ...
 
     @property

@@ -39,6 +39,7 @@ _PROTECTED_FEATURES: Final[frozenset[str]] = frozenset(
     {
         Feature.ADMIN_NOTICE.value,
         Feature.BLACKLIST.value,
+        Feature.DENY_PET_CONFIG.value,
         Feature.QQ_OFFICIAL_IDENTITY_INFO.value,
         Feature.SEER.value,
     }

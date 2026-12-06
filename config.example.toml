@@ -1556,6 +1556,14 @@ enabled = true
 # ZH: 手动维护的精灵配置图目录；不存在时启动会自动创建。图片文件名写精灵序号，
 # 例如 4923.png；支持 PNG、WEBP、JPG、JPEG。
 image_dir = "data/pet_configs"
+# EN: Route order for already authorized image and group notice replies.
+# ZH: 仅在有权使用的路线中按顺序选择；缺图仍显示原提示。
+route_priority = ["image", "notice"]
+# EN: Empty disables the notice. Grant deny_pet_config explicitly to a group;
+# it is not included in all and does not revoke pet_config.
+# ZH: 空字符串关闭文字回复。仅向指定群显式授予 deny_pet_config；
+# 不包含在 all 中，也不会撤销已授权的 pet_config。
+deny_message = ""
 
 [operations.data_sync]
 # 数据同步分两层：

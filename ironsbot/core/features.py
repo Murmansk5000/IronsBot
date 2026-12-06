@@ -17,6 +17,7 @@ class Feature(str, Enum):
     BILI_PUSH = "bili_push"
     BILI_QUERY = "bili_query"
     BLACKLIST = "blacklist"
+    DENY_PET_CONFIG = "deny_pet_config"
     FIRE_MANUAL_AD = "fire_manual_ad"
     HELP = "help"
     IMAGE = "image"

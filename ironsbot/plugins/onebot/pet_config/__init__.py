@@ -8,6 +8,7 @@ from ironsbot.core.features import Feature
 from ironsbot.core.plugin_install import HelpEntry, PluginContribution
 from ironsbot.services.help_visibility import feature_help_visible
 from ironsbot.services.pet_config_commands import (
+    PetConfigRouting,
     pet_config_command_contracts,
 )
 
@@ -25,7 +26,7 @@ def plugin_contribution(
 ) -> PluginContribution:
     return PluginContribution(
         id="pet_config",
-        features=frozenset({Feature.PET_CONFIG}),
+        features=frozenset({Feature.PET_CONFIG, Feature.DENY_PET_CONFIG}),
         help=HelpEntry(
             name="精灵配置",
             description="按精灵名、别名或序号发送本地收录的配置图",
@@ -38,7 +39,9 @@ def plugin_contribution(
             ),
         ),
         commands=pet_config_command_contracts(
-            enabled=config.enabled, image_commands=image_command_texts
+            enabled=config.enabled,
+            image_commands=image_command_texts,
+            routing=PetConfigRouting(config, features),
         ),
     )
 

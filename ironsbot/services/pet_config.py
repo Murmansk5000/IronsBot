@@ -38,6 +38,10 @@ class PetConfigQueryService:
         self._data = data
         self._images = images
 
+    def recognizes_pet(self, argument: str) -> bool:
+        with self._data.resolve(self._data.pet, argument) as pets:
+            return bool(pets)
+
     async def search(self, arg: str) -> QueryResult[int]:
         query = arg.strip()
         if not query:

@@ -92,6 +92,19 @@ def _service(data: FakeData, images: FakeImages) -> PetConfigQueryService:
     return PetConfigQueryService(cast("SeerDataAccess", data), images)
 
 
+def test_notice_recognition_uses_normal_pet_lookup_without_loading_images() -> None:
+    data = FakeData()
+    data.pets = (_pet(3010, "北冥·玄武"), _pet(4995, "镇世神岳·玄武"))
+    images = FakeImages()
+    service = _service(data, images)
+
+    assert service.recognizes_pet("玄武")
+    data.pets = ()
+    assert not service.recognizes_pet("路由器")
+    assert data.resolve_args == ["玄武", "路由器"]
+    assert images.requested_ids == []
+
+
 @pytest.mark.asyncio
 async def test_pet_config_query_uses_normal_pet_resolution() -> None:
     data = FakeData()
