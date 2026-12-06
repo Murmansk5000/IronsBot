@@ -49,3 +49,34 @@ identity has only been established for 4444. No production change was made.
 Asset diagnostics retain per-source timing and show whether a fallback source
 or placeholder was used. Degraded renders are not cached as complete. No
 production configuration or SeerAPI changes are required.
+
+## Shared portrait policy and lineup diagnosis (2026-12-06)
+
+The lucky skin window opts into the same bounded portrait policy as pet info.
+All offers and payment icons share a single 32-second wait, including queue
+time. A slow card does not discard completed cards or change their order. A
+deadline or a substituted asset prevents a complete-render cache write, even
+if the image session returned placeholder bytes instead of raising. Payment
+icons retain their existing sources.
+
+For portraits with a known published Git blob, the hedge can also try Fastly's
+jsDelivr endpoint pinned to the same repository revision. It uses separate
+two-slot admission and the same 25-second backup budget and range limits as
+the Git Blob API. The original Raw, jsDelivr, and CNB chain retains its
+10-second per-source limit. One connection failure per Fastly range can be
+retried within the same backup deadline, without restarting completed ranges.
+The additional endpoint must return a PNG with
+the exact published Git blob; the existing CNB pixel evidence is not accepted
+as evidence for this endpoint. Parallelism is bounded at both the shared
+asset and the backup route levels.
+
+The lineup incident on 2026-12-06 resolved to category 3 skin 840 and legacy
+head resource 1400840. The publisher's skin resolution pass covers classic
+category 0. The paired publication has no head mapping or verified head
+entry for skin 840, and the pinned image URL returned 404. The missing asset
+is not evidence of a general network timeout. Prefer a positive published
+head mapping even if the legacy resource ID is missing, and do not retry an
+explicitly unresolved published mapping as a legacy URL. The absence of a
+mapping row is not a universal negative fact: the skin head inventory is
+not exhaustive. Keep the existing placeholder where the actual head is
+unavailable and never substitute another skin's art as the requested skin.

@@ -9,7 +9,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ironsbot.services.seer.asset_diagnostics import pet_info_portrait_fetch
+from ironsbot.services.seer.asset_diagnostics import (
+    PORTRAIT_ASSET_TIMEOUT_SECONDS,
+    bounded_portrait_fetch,
+)
 from ironsbot.services.seer.image_failure_notice import report_render_asset_failures
 from ironsbot.services.seer.images import ImageSourceError, placeholder_image
 from ironsbot.services.seer.pet_info_views import PetInfoAssets
@@ -50,7 +53,7 @@ if TYPE_CHECKING:
 # fingerprint already invalidates previous layouts without turning the cache
 # category into a versioned implementation detail.
 _PET_INFO_CACHE_CATEGORY = "pet_info"
-_PET_INFO_ASSET_TIMEOUT_SECONDS = 32.0
+_PET_INFO_ASSET_TIMEOUT_SECONDS = PORTRAIT_ASSET_TIMEOUT_SECONDS
 PET_INFO_RENDERER_SOURCE_PATH = Path(__file__).resolve()
 logger = logging.getLogger(__name__)
 
@@ -275,11 +278,8 @@ async def _load_render_asset(
     prepare_body: PetBodyPreparer | None = None,
 ) -> _LoadedRenderAsset:
     try:
-        token = pet_info_portrait_fetch.set(kind == "pet_body")
-        try:
+        with bounded_portrait_fetch(kind):
             data = await images.fetch(kind, key, fallback=False)
-        finally:
-            pet_info_portrait_fetch.reset(token)
         if kind == "pet_body":
             if (
                 isinstance(images, RenderAssetSession)
