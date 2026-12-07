@@ -7,14 +7,6 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
-from ironsbot.services.seer.external_references import SeerInfoReferences
-from ironsbot.app.seerapi_rollout import (
-    MISSING_DATABASE,
-    MISSING_SOURCE,
-    RELEASE_URL,
-    paired_release_required,
-    seerapi_source_for_release,
-)
 from ironsbot.integrations.db_sync.runner import DatabaseSync
 from ironsbot.integrations.docker.client import DockerClient
 from ironsbot.integrations.headless_seer.client import ClientManager
@@ -37,6 +29,7 @@ from ironsbot.services.operations.scheduled_restart import (
 )
 from ironsbot.services.operations.server_status import ServerStatusService
 from ironsbot.services.operations.startup import StartupNoticeService
+from ironsbot.services.seer.external_references import SeerInfoReferences
 
 if TYPE_CHECKING:
     from ironsbot.app.lifecycle import TaskOwner
@@ -69,8 +62,9 @@ async def start_data_sync_resource(
     seer_database: SeerDatabase,
 ) -> None:
     message = await service.startup(scheduler)
-    if paired_release_required() and seer_database.render_asset_snapshot() is None:
-        raise RuntimeError(MISSING_DATABASE)
+    if seer_database.render_asset_snapshot() is None:
+        message = "No verified SeerAPI latest database is available"
+        raise RuntimeError(message)
     startup_notice.add("startup_data_sync", "startup data sync notice", message)
 
 
@@ -85,14 +79,14 @@ def build_operations_components(  # noqa: PLR0913 - application composition boun
     """Build data-sync, headless, and process-management services."""
     database_sync = DatabaseSync(databases, cache_paths=cache_paths)
     sources = settings.operations.data_sync.sources
-    if paired_release_required() and "seerapi" not in sources:
-        raise RuntimeError(MISSING_SOURCE)
+    if "seerapi" not in sources:
+        message = "SeerAPI latest data source is required"
+        raise RuntimeError(message)
     for name, source in sources.items():
-        selected = seerapi_source_for_release(source) if name == "seerapi" else source
         database_sync.register(
             name,
-            selected,
-            require_fingerprint=name == "seerapi" and selected.url == RELEASE_URL,
+            source,
+            require_fingerprint=name == "seerapi",
         )
 
     seer_database = SeerDatabase(

@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,7 +15,7 @@ from ironsbot.integrations.db_sync import runner
 from ironsbot.integrations.db_sync.runner import DatabaseSync
 from ironsbot.services.operations.data_update import DataUpdate, DataVersion
 from ironsbot.services.operations.startup import StartupNoticeService
-from tests.test_db_sync_runtime import _DownloadClient, _source
+from tests.test_db_sync_runtime import _DownloadClient, _seer_source, _source
 
 
 @pytest.mark.parametrize("source", ["seerapi", "aliases"])
@@ -42,7 +43,16 @@ async def test_only_changed_persisted_data_notifies_once(
         events.append(event)
 
     sync = DatabaseSync(databases, on_updated=updated)
-    sync.register(source, _source(local_path=str(target)))
+    sync.register(
+        source,
+        (_seer_source if source == "seerapi" else _source)(local_path=str(target)),
+    )
+    if source == "seerapi":
+        sync.registered_syncs[source] = sync.registered_syncs[source]._replace(
+            get_fingerprint=AsyncMock(
+                return_value=hashlib.sha256(_DownloadClient.content).hexdigest()
+            )
+        )
     assert all(
         await asyncio.gather(sync.sync_database(source), sync.sync_database(source))
     )
@@ -66,7 +76,12 @@ async def test_fingerprint_mismatch_neither_loads_nor_notifies(
     monkeypatch.setattr(databases, "load_from_file", lambda *args: loaded.append(args))
     notice = AsyncMock()
     sync = DatabaseSync(databases, on_updated=notice)
-    sync.register("seerapi", _source(local_path=str(target)))
+    sync.register("seerapi", _seer_source(local_path=str(target)))
+    sync.registered_syncs["seerapi"] = sync.registered_syncs["seerapi"]._replace(
+        get_fingerprint=AsyncMock(
+            return_value=hashlib.sha256(_DownloadClient.content).hexdigest()
+        )
+    )
     sync.registered_syncs["seerapi"] = sync.registered_syncs["seerapi"]._replace(
         get_fingerprint=AsyncMock(return_value="0" * 64)
     )
@@ -106,7 +121,12 @@ async def test_failures_do_not_report_false_success_or_revert_data(
     with sqlite3.connect(target) as conn:
         conn.execute("CREATE TABLE baseline(id INTEGER)")
     conn.close()
-    sync.register("seerapi", _source(local_path=str(target)))
+    sync.register("seerapi", _seer_source(local_path=str(target)))
+    sync.registered_syncs["seerapi"] = sync.registered_syncs["seerapi"]._replace(
+        get_fingerprint=AsyncMock(
+            return_value=hashlib.sha256(_DownloadClient.content).hexdigest()
+        )
+    )
     if failure == "load":
 
         def reject(*_args: object) -> None:
@@ -182,7 +202,16 @@ async def test_first_install_is_silent(
     target = tmp_path / "local.sqlite"
     if baseline is not None:
         target.write_bytes(baseline)
-    sync.register(source, _source(local_path=str(target)))
+    sync.register(
+        source,
+        (_seer_source if source == "seerapi" else _source)(local_path=str(target)),
+    )
+    if source == "seerapi":
+        sync.registered_syncs[source] = sync.registered_syncs[source]._replace(
+            get_fingerprint=AsyncMock(
+                return_value=hashlib.sha256(_DownloadClient.content).hexdigest()
+            )
+        )
     assert await sync.sync_database(source)
     notice.assert_not_awaited()
     databases.close()

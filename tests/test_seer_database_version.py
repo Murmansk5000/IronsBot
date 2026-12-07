@@ -350,10 +350,16 @@ def test_publication_lifetime_and_cached_reads(tmp_path: Path) -> None:
     late = SeerDatabase(databases, merge_connected_mintmarks=True)
     assert late.version() == expected_version
     with engine.begin() as connection:
+        fingerprint = connection.execute(
+            text(
+                "SELECT value FROM seerapi_metadata "
+                "WHERE key='seerapi_schema_fingerprint'"
+            )
+        ).scalar_one()
         connection.execute(
             text(
-                "UPDATE seerapi_metadata SET value='2' "
-                "WHERE key='seerapi_schema_contract_version'"
+                "UPDATE seerapi_metadata SET value='invalid' "
+                "WHERE key='seerapi_schema_fingerprint'"
             )
         )
     with pytest.raises(SeerApiReleaseContractError):
@@ -365,9 +371,10 @@ def test_publication_lifetime_and_cached_reads(tmp_path: Path) -> None:
     with engine.begin() as connection:
         connection.execute(
             text(
-                "UPDATE seerapi_metadata SET value='5' "
-                "WHERE key='seerapi_schema_contract_version'"
-            )
+                "UPDATE seerapi_metadata SET value=:fingerprint "
+                "WHERE key='seerapi_schema_fingerprint'"
+            ),
+            {"fingerprint": fingerprint},
         )
         connection.execute(
             text(
@@ -472,7 +479,7 @@ async def test_read_snapshot_keeps_publication_and_data_across_await(
 
 
 @pytest.mark.parametrize("version", [None, "3", "4"])
-def test_seer_database_rejects_missing_or_other_schema_contract(
+def test_seer_database_ignores_runtime_schema_number(
     tmp_path: Path, version: str | None
 ) -> None:
     source = tmp_path / "seerapi.sqlite"
@@ -497,11 +504,9 @@ def test_seer_database_rejects_missing_or_other_schema_contract(
 
     databases = DatabaseManager()
     data = SeerDatabase(databases, merge_connected_mintmarks=True)
-    with pytest.raises(SeerApiReleaseContractError, match="schema 契约版本不兼容"):
-        databases.load_from_file("seerapi", str(source))
-
-    assert data.version() == "unknown"
-    assert data.render_asset_snapshot() is None
+    databases.load_from_file("seerapi", str(source))
+    assert data.version() != "unknown"
+    assert data.render_asset_snapshot() is not None
 
 
 @pytest.mark.parametrize(

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,7 +13,9 @@ from typing import TYPE_CHECKING
 import httpx
 from anyio import Path as AsyncPath
 from anyio import to_thread
+from sqlalchemy.exc import SQLAlchemyError
 
+from ironsbot.config.models.operations import SEERAPI_DATA_RELEASE
 from ironsbot.core.time import now
 from ironsbot.integrations.db_sync.github_actions import (
     WorkflowRunResult,
@@ -45,6 +48,29 @@ from .transport import (
 )
 
 logger = logging.getLogger(__name__)
+OFFICIAL_URL = f"{SEERAPI_DATA_RELEASE}/seerapi-data-latest/seerapi-data.sqlite"
+OFFICIAL_DIGEST_URL = (
+    f"{SEERAPI_DATA_RELEASE}/seerapi-data-latest/seerapi-data-verified.sha256"
+)
+
+
+def _cache_marker(path: str) -> Path:
+    return Path(path + ".verified")
+
+
+def _trusted_cache(path: str) -> bool:
+    try:
+        return _cache_marker(path).read_text(
+            encoding="ascii"
+        ).strip() == _fingerprint_file(path)
+    except (OSError, UnicodeError):
+        return False
+
+
+def _mark_cache(path: str, digest: str) -> None:
+    _write_bytes_atomic(str(_cache_marker(path)), (digest + "\n").encode("ascii"))
+
+
 MISSING_REQUIRED_FINGERPRINT = "Verified database publication fingerprint is missing"
 
 
@@ -82,6 +108,13 @@ class DatabaseSync:
     def register(
         self, name: str, source: DataSourceConfig, *, require_fingerprint: bool = False
     ) -> None:
+        if name == "seerapi" and (
+            source.url != OFFICIAL_URL or source.fingerprint_url != OFFICIAL_DIGEST_URL
+        ):
+            message = (
+                "SeerAPI requires the official latest database and verified checksum"
+            )
+            raise ValueError(message)
         if source.url:
             self.registered_syncs[name] = SyncEntry(
                 sync_url=source.url,
@@ -90,7 +123,7 @@ class DatabaseSync:
                 local_path=source.local_path,
                 remote_build=source.remote_build,
                 sync_interval_second=source.interval_second,
-                require_fingerprint=require_fingerprint,
+                require_fingerprint=require_fingerprint or name == "seerapi",
             )
             return
         self.registered_local_databases[name] = source.local_path
@@ -333,7 +366,7 @@ class DatabaseSync:
                 message = f"{type(error).__name__}: {error}".rstrip(": ")
                 logger.exception(f"数据库 '{name}' 同步失败（发布契约或导入错误）")
                 return self._fail(name, local_before, remote, message)
-            except OSError:
+            except (OSError, sqlite3.Error, SQLAlchemyError):
                 logger.exception(f"数据库 '{name}' 同步失败（文件或导入错误）")
                 return self._fail(name, local_before, remote, "文件或导入错误")
             else:
@@ -397,10 +430,13 @@ class DatabaseSync:
         entry = self.registered_syncs.get(name)
         if entry is None or not entry.local_path or not Path(entry.local_path).exists():
             return False
+        if name == "seerapi" and not _trusted_cache(entry.local_path):
+            logger.warning("SeerAPI local cache has no matching verified provenance")
+            return False
         try:
             self.databases.load_from_file(name, entry.local_path)
             logger.info(f"已从本地缓存加载数据库 '{name}': {entry.local_path}")
-        except (OSError, ValueError):
+        except (OSError, ValueError, sqlite3.Error, SQLAlchemyError):
             logger.exception(f"数据库 '{name}' 本地缓存加载失败: {entry.local_path}")
             return False
         return True
@@ -408,7 +444,8 @@ class DatabaseSync:
     def _prepare_remote_database(self, name: str) -> None:
         if name in self.prepared_databases:
             return
-        self.databases.register(name)
+        if name != "seerapi":
+            self.databases.register(name)
         self.prepared_databases.add(name)
 
     def _prepare_local_database(self, name: str, file_path: str) -> None:
@@ -580,6 +617,8 @@ class DatabaseSync:
             return False
         logger.info(f"数据库 '{name}' 本地缓存已是最新 ({fingerprint[:12]})，跳过下载")
         self.databases.load_from_file(name, entry.local_path)
+        if name == "seerapi":
+            _mark_cache(entry.local_path, fingerprint)
         self.fingerprints[name] = fingerprint
         self.last_sync_statuses[name] = SyncStatus(
             ok=True,
@@ -601,6 +640,10 @@ class DatabaseSync:
             return True, local.timestamp
         try:
             await to_thread.run_sync(_write_bytes_atomic, entry.local_path, content)
+            if name == "seerapi":
+                await to_thread.run_sync(
+                    _mark_cache, entry.local_path, _fingerprint_content(content)
+                )
             return True, _file_timestamp(entry.local_path)
         except OSError:
             logger.exception(f"数据库 '{name}' 本地缓存写入失败: {entry.local_path}")

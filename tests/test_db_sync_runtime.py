@@ -131,6 +131,16 @@ def _config(
     )
 
 
+def _seer_source(**kwargs: Any) -> DataSourceConfig:
+    source = _source(**kwargs)
+    return source.model_copy(
+        update={
+            "url": db_sync_runner.OFFICIAL_URL,
+            "fingerprint_url": db_sync_runner.OFFICIAL_DIGEST_URL,
+        }
+    )
+
+
 def _remote_build_config() -> RemoteBuildConfig:
     return RemoteBuildConfig(
         enabled=True,
@@ -201,7 +211,7 @@ def test_manual_sync_checks_remote_versions_before_action_selection(
     sync = DatabaseSync(DatabaseManager())
     sync.register(
         "seerapi",
-        _source(
+        _seer_source(
             local_path=str(tmp_path / "seerapi.sqlite"),
             remote_build=_remote_build_config(),
         ),
@@ -331,7 +341,7 @@ def test_manual_sync_runs_remote_build_pipeline_before_download(
     monkeypatch: MonkeyPatch,
 ) -> None:
     sync = DatabaseSync(DatabaseManager())
-    sync.register("seerapi", _source(remote_build=_remote_build_pipeline_config()))
+    sync.register("seerapi", _seer_source(remote_build=_remote_build_pipeline_config()))
     calls: list[str] = []
 
     async def build(
@@ -378,7 +388,7 @@ def test_force_remote_build_overrides_supported_inputs(
     monkeypatch: MonkeyPatch,
 ) -> None:
     sync = DatabaseSync(DatabaseManager())
-    sync.register("seerapi", _source(remote_build=_remote_build_pipeline_config()))
+    sync.register("seerapi", _seer_source(remote_build=_remote_build_pipeline_config()))
     inputs_seen: dict[str, dict[str, object]] = {}
 
     async def build(
@@ -426,7 +436,7 @@ def test_force_remote_build_overrides_supported_inputs(
 
 def test_remote_build_failure_skips_download(monkeypatch: MonkeyPatch) -> None:
     sync = DatabaseSync(DatabaseManager())
-    sync.register("seerapi", _source(remote_build=_remote_build_config()))
+    sync.register("seerapi", _seer_source(remote_build=_remote_build_config()))
     downloaded: list[str] = []
 
     async def failed_build(
@@ -465,7 +475,7 @@ def test_remote_build_without_token_fails_before_download(
     monkeypatch: MonkeyPatch,
 ) -> None:
     sync = DatabaseSync(DatabaseManager())
-    sync.register("seerapi", _source(remote_build=_remote_build_config()))
+    sync.register("seerapi", _seer_source(remote_build=_remote_build_config()))
 
     async def fail_download(_self: DatabaseSync, _name: str) -> bool:
         msg = "download must not run without a build token"

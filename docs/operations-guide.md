@@ -74,7 +74,7 @@ docker start ironsbot
 
 `seer.player.lineup.cache_path` 不在收口范围内，阵容图片缓存仍保持独立。
 
-主数据发布文件现使用 `data/seerapi-data.sqlite`。确认新版本已成功下载并能查询最新数据后，
+主数据使用正式 `seerapi-data-latest` 入口和已验证 SHA256；本地缓存默认为 `data/seerapi-data.sqlite`，其 `.verified` 摘要记录须与数据库一起持久化。下载或验证失败时仅加载该入口此前验证并启用的缓存；无可信缓存时启动失败。确认新版本已成功下载并能查询最新数据后，
 旧的 `data/ironsbot-data.sqlite` 可手动删除；状态库迁移命令不会自动删除主数据文件。
 
 超级管理员发送 `/更新数据`（别名 `/数据更新`、`/同步数据`）时，IronsBot 会先只读比较本地与已发布数据的指纹，再显示后续选项：

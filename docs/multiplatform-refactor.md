@@ -461,7 +461,7 @@ session。未加载数据仍显式返回 `unknown`，因此不会写入无发布
 
 **发布数据库装载契约（2026-08-15）：** `DatabaseManager` 现支持每个数据源的 staged
 load validator。SeerAPI 在内存替换前必须证明存在 `api_metadata`、`seerapi_metadata`，且
-`seerapi_schema_contract_version` 等于消费者支持的版本；失败时保留旧内存库和旧本地文件，
+必需表与字段、SQLite 完整性和 schema 指纹有效；失败时保留旧内存库和旧本地文件，
 `/更新数据` 会返回具体契约原因。该校验不接受旧 schema 的双读或静默降级。
 
 **请求级渲染缓存（2026-08-13）：** `a167843a` 将已发布精灵信息、属性克制、巅峰池、

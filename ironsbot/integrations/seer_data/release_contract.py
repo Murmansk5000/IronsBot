@@ -12,8 +12,6 @@ from sqlalchemy import text
 if TYPE_CHECKING:
     from sqlalchemy.engine import Connection, Engine
 
-SEERAPI_SCHEMA_CONTRACT_VERSION = "5"
-_SCHEMA_CONTRACT_KEY = "seerapi_schema_contract_version"
 _SCHEMA_TABLES_KEY = "seerapi_schema_tables"
 _SCHEMA_FINGERPRINT_KEY = "seerapi_schema_fingerprint"
 _PET_EFFECT_CONTRACT_KEY = "pet_effect_association_contract"
@@ -64,16 +62,6 @@ class SeerApiReleaseContractError(ValueError):
         cls, table: str, columns: list[str]
     ) -> SeerApiReleaseContractError:
         return cls(f"SeerAPI 发布数据库表 {table} 缺少必需字段: {', '.join(columns)}")
-
-    @classmethod
-    def incompatible_schema_version(
-        cls,
-        version: str | None,
-    ) -> SeerApiReleaseContractError:
-        return cls(
-            "SeerAPI 发布数据库 schema 契约版本不兼容: "
-            f"期望 {SEERAPI_SCHEMA_CONTRACT_VERSION}，实际 {version!r}"
-        )
 
     @classmethod
     def invalid_metadata(cls, field: str) -> SeerApiReleaseContractError:
@@ -132,6 +120,9 @@ def validate_published_seerapi_release(engine: Engine) -> None:
     """Reject a staged database that does not meet the consumer contract."""
 
     with engine.connect() as connection:
+        if connection.execute(text("PRAGMA integrity_check")).scalars().all() != ["ok"]:
+            message = "SeerAPI SQLite integrity check failed"
+            raise SeerApiReleaseContractError(message)
         tables = {
             str(name)
             for name in connection.execute(
@@ -156,10 +147,9 @@ def validate_published_seerapi_release(engine: Engine) -> None:
                 text(
                     "SELECT key, value FROM seerapi_metadata "
                     "WHERE key IN "
-                    "(:version_key, :tables_key, :fingerprint_key, :effect_key)"
+                    "(:tables_key, :fingerprint_key, :effect_key)"
                 ),
                 {
-                    "version_key": _SCHEMA_CONTRACT_KEY,
                     "tables_key": _SCHEMA_TABLES_KEY,
                     "fingerprint_key": _SCHEMA_FINGERPRINT_KEY,
                     "effect_key": _PET_EFFECT_CONTRACT_KEY,
@@ -169,9 +159,6 @@ def validate_published_seerapi_release(engine: Engine) -> None:
             .all()
         )
 
-    version = metadata.get(_SCHEMA_CONTRACT_KEY)
-    if version != SEERAPI_SCHEMA_CONTRACT_VERSION:
-        raise SeerApiReleaseContractError.incompatible_schema_version(version)
     if metadata.get(_PET_EFFECT_CONTRACT_KEY) != "3":
         raise SeerApiReleaseContractError.invalid_metadata(_PET_EFFECT_CONTRACT_KEY)
     declared_tables = _parse_schema_tables(metadata.get(_SCHEMA_TABLES_KEY))

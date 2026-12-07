@@ -100,7 +100,7 @@ class DataSyncConfig(BaseModel):
                 url=f"{SEERAPI_DATA_RELEASE}/seerapi-data-latest/seerapi-data.sqlite",
                 fingerprint_url=(
                     f"{SEERAPI_DATA_RELEASE}/seerapi-data-latest/"
-                    "seerapi-data.sqlite.sha256"
+                    "seerapi-data-verified.sha256"
                 ),
                 interval_minutes=5,
                 local_path="data/seerapi-data.sqlite",
