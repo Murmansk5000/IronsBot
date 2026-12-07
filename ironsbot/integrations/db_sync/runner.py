@@ -108,8 +108,15 @@ class DatabaseSync:
     def register(
         self, name: str, source: DataSourceConfig, *, require_fingerprint: bool = False
     ) -> None:
+        fingerprint_url = source.fingerprint_url
+        if (
+            name == "seerapi"
+            and source.url == OFFICIAL_URL
+            and fingerprint_url == OFFICIAL_URL + ".sha256"
+        ):
+            fingerprint_url = OFFICIAL_DIGEST_URL
         if name == "seerapi" and (
-            source.url != OFFICIAL_URL or source.fingerprint_url != OFFICIAL_DIGEST_URL
+            source.url != OFFICIAL_URL or fingerprint_url != OFFICIAL_DIGEST_URL
         ):
             message = (
                 "SeerAPI requires the official latest database and verified checksum"
@@ -119,7 +126,7 @@ class DatabaseSync:
             self.registered_syncs[name] = SyncEntry(
                 sync_url=source.url,
                 sync_interval_minutes=source.interval_minutes,
-                get_fingerprint=self._fingerprint_getter(source.fingerprint_url),
+                get_fingerprint=self._fingerprint_getter(fingerprint_url),
                 local_path=source.local_path,
                 remote_build=source.remote_build,
                 sync_interval_second=source.interval_second,

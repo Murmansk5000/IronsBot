@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 from ironsbot.app.operations_composition import start_data_sync_resource
@@ -21,10 +22,35 @@ def test_default_source_is_the_official_current_feed() -> None:
     )
 
 
+@pytest.mark.asyncio
+async def test_saved_official_digest_is_upgraded_in_memory() -> None:
+    source = DataSourceConfig(
+        url=OFFICIAL_URL,
+        fingerprint_url=OFFICIAL_URL + ".sha256",
+        local_path="data/seerapi-data.sqlite",
+    )
+    sync = DatabaseSync(DatabaseManager())
+    sync.register("seerapi", source)
+    seen: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, text="a" * 64, request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        getter = sync.registered_syncs["seerapi"].get_fingerprint
+        assert getter is not None
+        assert await getter(client) == "a" * 64
+    assert seen == [OFFICIAL_DIGEST_URL]
+    assert source.fingerprint_url == OFFICIAL_URL + ".sha256"
+    assert source.local_path == "data/seerapi-data.sqlite"
+
+
 @pytest.mark.parametrize(
     "url,digest",
     [
         ("https://example.invalid/db", OFFICIAL_DIGEST_URL),
+        ("https://example.invalid/db", OFFICIAL_URL + ".sha256"),
         (OFFICIAL_URL, "https://example.invalid/digest"),
         ("", ""),
     ],
