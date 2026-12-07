@@ -41,6 +41,19 @@ REQUEST_HISTORY_LIMIT = 8
 _COMMAND_ID_NAMES = {
     int(command_id): name for name, command_id in COMMAND_ID._asdict().items()
 }
+_LOGIN_COMMANDS = {
+    COMMAND_ID.COMMEND_ONLINE,
+    COMMAND_ID.RANGE_ONLINE,
+    COMMAND_ID.LOGIN_IN,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class LoginReplyHeader:
+    command: int
+    raw_result: int
+    result_code: int | None
+    late: bool
 
 
 @dataclass(slots=True)
@@ -53,6 +66,7 @@ class HeadlessRequestHistoryEntry:
     status: str = "sending"
     finished_at: float | None = None
     error_type: str = ""
+    login_reply: LoginReplyHeader | None = None
 
     def finish(self, status: str, *, error: BaseException | None = None) -> None:
         if self.finished_at is not None:
@@ -544,6 +558,28 @@ class AbstractSocketConnect(
 class SeerConnect(AbstractSocketConnect[CommandID, HeadInfo, SocketRecvPacketBody]):
     HEAD_LENGTH = 13
     PACKAGE_MAX = 8838608
+    _uses_game_result_codes = False
+
+    def login_reply(self, command_id: CommandID) -> LoginReplyHeader | None:
+        for entry in reversed(self._request_history):
+            if entry.command_id == command_id:
+                return entry.login_reply
+        return None
+
+    def _capture_login_reply(self, head: HeadInfo) -> None:
+        if head.cmd_id not in _LOGIN_COMMANDS:
+            return
+        pending = self._pending_requests.get(head.cmd_id)
+        entry = self._request_entries.get(pending[0]) if pending else None
+        if entry is not None:
+            entry.login_reply = LoginReplyHeader(
+                int(head.cmd_id),
+                head.result,
+                head.result
+                if self._uses_game_result_codes and head.result >= 1000
+                else None,
+                entry.finished_at is not None,
+            )
 
     async def send(self, command_id: CommandID, *body: Any) -> CommandID:
         writer = self._writer
@@ -611,7 +647,9 @@ class SeerConnect(AbstractSocketConnect[CommandID, HeadInfo, SocketRecvPacketBod
             length_bytes = await reader.readexactly(4)
         except asyncio.IncompleteReadError as e:
             logger.error(
-                f"读取长度失败: 期望{e.expected}字节，实际读取{len(e.partial)}字节，内容: {e.partial}"
+                "读取长度失败: 期望%s字节，实际读取%s字节",
+                e.expected,
+                len(e.partial),
             )
             return b""
 
@@ -624,6 +662,7 @@ class SeerConnect(AbstractSocketConnect[CommandID, HeadInfo, SocketRecvPacketBod
             return None
 
         headinfo = HeadInfo.unpack(packet_bytes[:13])
+        self._capture_login_reply(headinfo)
         try:
             headinfo, body = self.unpack(packet_bytes)
         except Exception as exc:
@@ -636,6 +675,7 @@ class SeerConnect(AbstractSocketConnect[CommandID, HeadInfo, SocketRecvPacketBod
 
 class SeerEncryptConnect(SeerConnect):
     HEAD_LENGTH = 13
+    _uses_game_result_codes = True
 
     def __init__(
         self,

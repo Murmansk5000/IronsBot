@@ -78,11 +78,12 @@ class ClientManager:
                     "Headless Seer client logged in: worker_ref=%s",
                     reference_digest(str(request.user_id)),
                 )
-            except Exception:
+            except Exception as error:
                 if request.reconnect_retries != 0:
                     logger.warning(
-                        "Headless Seer initial login failed; reconnect scheduled",
-                        exc_info=True,
+                        "Headless Seer initial login failed; reconnect scheduled: "
+                        "error_type=%s",
+                        type(error).__name__,
                     )
                     game.schedule_reconnect()
                 else:

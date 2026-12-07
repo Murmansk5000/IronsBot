@@ -57,3 +57,9 @@ Readiness comes from the actual authentication and game connection outcome.
 Announcements remain available through ServerStatusService for open-server
 queries, including when an old notice remains after the game has reopened.
 Announcement availability does not control 41457 notification delivery.
+
+Login diagnostics are local, rate-limited, and include only phase, attempt,
+requested command, matching received command, raw header value and decoded
+error code where the protocol treats the value as one. Timeouts and disconnects
+do not manufacture headers; late matches are labeled. The diagnostic does not
+log IDs, addresses, sessions, raw packets or exception messages.

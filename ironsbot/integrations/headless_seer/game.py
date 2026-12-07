@@ -16,6 +16,7 @@ from ironsbot.integrations.headless_seer.core.connect import (
     SeerConnect,
     SeerEncryptConnect,
 )
+from ironsbot.integrations.headless_seer.login_diagnostics import LoginDiagnostics
 from ironsbot.integrations.headless_seer.packets.head import HeadInfo
 from ironsbot.integrations.headless_seer.packets.login import SessionPackct
 from ironsbot.integrations.headless_seer.packets.maintenance import (
@@ -126,6 +127,7 @@ class SeerGame:
         self._login_server_url: str = login_server_url
         self._state_notifier = state_notifier
         self._maintenance_notifier = maintenance_notifier
+        self._login_diagnostics = LoginDiagnostics()
         self.operations = operations
         self._spawn = spawn
 
@@ -212,17 +214,28 @@ class SeerGame:
                 return
 
             self._shutdown_requested = False
-            session = await self._fetch_session_token(
-                str(self.user_id),
-                self._password,
-            )
+            diagnostics = self._login_diagnostics
+            diagnostics.attempt += 1
+            try:
+                session = await self._fetch_session_token(
+                    str(self.user_id),
+                    self._password,
+                )
+            except Exception as error:
+                diagnostics.failure("account_auth", None, None, error)
+                raise
             if self._impl is not None:
                 self._impl.disconnect()
                 self._impl = None
 
-            address = await self._fetch_login_server_addr(self._login_server_url)
-            login_client = await SeerConnect.new_client(*address, spawn=self._spawn)
+            try:
+                address = await self._fetch_login_server_addr(self._login_server_url)
+                login_client = await SeerConnect.new_client(*address, spawn=self._spawn)
+            except Exception as error:
+                diagnostics.failure("directory_connect", None, None, error)
+                raise
 
+            directory_command: CommandID = COMMAND_ID.COMMEND_ONLINE
             try:
                 _head, svr_list_info = await login_client.send_and_wait(
                     COMMAND_ID.COMMEND_ONLINE,
@@ -241,6 +254,7 @@ class SeerGame:
                     raise RuntimeError("登录失败，服务器列表为空")
 
                 server = random.choice(servers)  # nosec B311
+                directory_command = COMMAND_ID.RANGE_ONLINE
                 await login_client.send_and_wait(
                     COMMAND_ID.RANGE_ONLINE,
                     self.user_id,
@@ -252,6 +266,14 @@ class SeerGame:
 
                 ip = server.ip.strip(b"\x00").decode("utf-8")
                 port = server.port
+            except Exception as error:
+                diagnostics.failure(
+                    "directory_reply",
+                    int(directory_command),
+                    login_client.login_reply(directory_command),
+                    error,
+                )
+                raise
             finally:
                 login_client.disconnect()
 
@@ -267,9 +289,11 @@ class SeerGame:
                 COMMAND_ID.SERVER_MAINTENANCE_NOTICE,
                 self._handle_maintenance_packet,
             )
+            game_command = None
             try:
                 await impl.connect(ip, port)
                 await asyncio.sleep(5)
+                game_command = COMMAND_ID.LOGIN_IN
                 _head, res = await impl.send_and_wait(
                     COMMAND_ID.LOGIN_IN,
                     self.user_id,
@@ -278,11 +302,15 @@ class SeerGame:
                 if len(res) == 0:
                     raise RuntimeError("登录失败，响应为空")
             except BaseException as error:
-                logger.error(
-                    "headless login failed: worker_ref=%s error_type=%s",
-                    self._worker_ref,
-                    type(error).__name__,
-                )
+                if isinstance(error, Exception):
+                    diagnostics.failure(
+                        "game_connect" if game_command is None else "game_login",
+                        int(game_command) if game_command is not None else None,
+                        impl.login_reply(game_command)
+                        if game_command is not None
+                        else None,
+                        error,
+                    )
                 impl.disconnect()
                 raise
 
@@ -432,13 +460,13 @@ class SeerGame:
                 await self.login()
             except asyncio.CancelledError:
                 return
-            except Exception:
+            except Exception as error:
                 logger.warning(
-                    "headless reconnect failed: worker_ref=%s attempt=%s/%s",
+                    "headless reconnect failed: worker_ref=%s attempt=%s/%s error_type=%s",
                     self._worker_ref,
                     attempt,
                     retries_label,
-                    exc_info=True,
+                    type(error).__name__,
                 )
             else:
                 logger.info(
