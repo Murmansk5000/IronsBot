@@ -21,6 +21,9 @@ from ironsbot.integrations.headless_seer.client import ClientManager
 from ironsbot.integrations.http.server_notice import HttpServerNoticeSource
 from ironsbot.integrations.process import terminate_bot_process
 from ironsbot.integrations.seer_data.database import SeerDatabase
+from ironsbot.integrations.storage.maintenance_reopening import (
+    SqliteGameRecoveryStore,
+)
 from ironsbot.services.operations.data_sync import DataSyncService
 from ironsbot.services.operations.data_update import DataUpdate, DataVersion
 from ironsbot.services.operations.docker_preflight import DockerStartupPreflightStore
@@ -129,6 +132,9 @@ def build_operations_components(  # noqa: PLR0913 - application composition boun
         accounts=settings.headless_accounts,
         request_interval_seconds=request_interval_seconds,
         spawn=task_owner.create,
+        game_recovery=SqliteGameRecoveryStore(
+            settings.paths.runtime_state, spawn=task_owner.create
+        ),
     )
     headless_sessions = HeadlessSessionFactory(
         lambda: ClientManager(task_owner.create),

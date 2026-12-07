@@ -125,6 +125,11 @@ class SqliteProactiveTasks:
             db.execute(
                 "UPDATE proactive_tasks SET state='uncertain' WHERE state='sending'"
             )
+            db.execute(
+                "UPDATE proactive_tasks SET state='superseded'"
+                " WHERE state IN ('pending','retry','waiting')"
+                " AND json_extract(intent,'$.discard_on_restart')=1"
+            )
         self._recovered = True
 
     def set_waker(self, wake: Callable[[], None] | None) -> None:

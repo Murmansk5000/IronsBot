@@ -92,6 +92,31 @@ def make_due(store: SqliteProactiveTasks) -> None:
         db.execute("UPDATE proactive_tasks SET next_at=0")
 
 
+def test_restart_discards_only_opted_in_unsent_deliveries(tmp_path: Path) -> None:
+    path = tmp_path / "outbox.sqlite"
+    before = SqliteProactiveTasks(path)
+    for delivery_state in ("pending", "retry", "waiting", "sending", "success"):
+        task = record(delivery_state)
+        before.prepare(
+            replace(task, intent=replace(task.intent, discard_on_restart=True))
+        )
+        with before.db.connect() as db:
+            db.execute(
+                "UPDATE proactive_tasks SET state=? WHERE id=?",
+                (delivery_state, task.id),
+            )
+    before.prepare(record("shutdown_notice"))
+
+    after = SqliteProactiveTasks(path)
+    after.recover()
+    for delivery_state in ("pending", "retry", "waiting"):
+        assert state(after, delivery_state) == ("superseded", 0)
+    assert state(after, "sending") == ("uncertain", 0)
+    assert state(after, "success") == ("success", 0)
+    assert state(after, "shutdown_notice") == ("pending", 0)
+    assert [task.id for task in after.due()] == ["shutdown_notice"]
+
+
 @pytest.mark.asyncio
 async def test_business_readiness_waits_without_consuming_or_dropping_task(
     tmp_path: Path,

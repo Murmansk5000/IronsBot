@@ -28,7 +28,7 @@ payloads, observer failures and notification failures do not disconnect the game
 client. Tasks belong to the existing application task owner.
 
 The operations boundary can deliver a verified, timezone-aware future deadline
-through the existing admin notice sender and `headless_seer_notice` subscription.
+through the feature notice sender and `seer_maintenance_notice` subscription.
 It deduplicates equal deadlines across workers in this service and permits
 changed deadlines. Zero, expired and naive dates do not notify. Existing
 notification opt-outs and routing remain owned by the established sender.
@@ -57,6 +57,43 @@ Readiness comes from the actual authentication and game connection outcome.
 Announcements remain available through ServerStatusService for open-server
 queries, including when an old notice remains after the game has reopened.
 Announcement availability does not control 41457 notification delivery.
+
+## Recovery after observed game-side unavailability
+
+The same TD key covers shutdown notices and service recovery. Recovery is
+independent of the announcement. It requires at least ten minutes of verified
+game-side unavailability across observations no more than five minutes apart,
+without an intervening game login. Then a fresh login must stay on the same
+connection for at least sixty seconds and receive a successful existing
+read-only response at or after the threshold. Disconnects and timeouts
+invalidate that connection's observation, not prove game unavailability.
+No probe, heartbeat acceleration, or additional login is introduced.
+
+The fixed client sources establish 41457 as a countdown, not a stop signal.
+The inspected Flash socket-error parser did not identify a suitable stop code.
+No production decoder submits unavailability evidence until a result's
+game-wide meaning is verified. Timeouts and empty directories do not qualify.
+The operations input for verified observations is exercised with isolated
+fixtures; the real login callback alone cannot arm the notice.
+
+The 2026-12-04 production log review (09:40 to 13:24 Beijing time) provides
+negative evidence against using the scheduled deadline as the stop signal:
+command 41457 was still received at 10:00:00 and recorded as expired, a fresh
+game login succeeded at 10:00:25 and the same connection disconnected at
+10:00:31, and the next successful game login was at 11:58:26. At 10:30 the
+client raised empty-server-list errors, not a decoded maintenance result.
+No explicit game-side stop response or server business error code was observed
+in this window. The available logs do not establish whether such a response
+exists on the wire. This cycle must not be replayed or used to arm a notice.
+
+Runtime SQLite stores observations and pending confirmations within the
+running process. A gap of more than five minutes breaks the evidence chain.
+Pending deliveries can retry with the same durable key for 15 minutes in
+the same process. Startup clears the previous process's observations and
+unsent recovery notices, including queued deliveries. An in-flight send
+remains uncertain and is not retried. The first login after startup cannot
+reuse old outage evidence. The pool scope is derived from the login endpoint,
+not an account. Shutdown notices retain their existing recovery policy.
 
 Login diagnostics are local, rate-limited, and include only phase, attempt,
 requested command, matching received command, raw header value and decoded

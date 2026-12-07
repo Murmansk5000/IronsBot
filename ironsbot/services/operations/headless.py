@@ -18,6 +18,7 @@ from ironsbot.services.operations.headless_errors import (
     DisconnectedError,
     NotLoggedInError,
 )
+from ironsbot.services.operations.headless_maintenance import GameRecoveryService
 from ironsbot.services.operations.headless_pool import (
     HeadlessRequestDispatcher,
     HeadlessRequestPriority,
@@ -34,8 +35,12 @@ if TYPE_CHECKING:
     from ironsbot.services.identity.player_accounts import PlayerAccount
     from ironsbot.services.messaging.admin_notice import AdminNoticeService
     from ironsbot.services.operations.headless_maintenance import (
+        GameRecoveryStore,
+        HeadlessGameLoginNotifier,
+        HeadlessGameStableNotifier,
         HeadlessMaintenanceEvent,
         HeadlessMaintenanceNotifier,
+        VerifiedGameUnavailable,
     )
     from ironsbot.services.operations.scheduler import Scheduler
 
@@ -86,6 +91,8 @@ class HeadlessLoginRequest:
     state_notifier: HeadlessStateNotifier
     request_interval_seconds: float = 0.0
     maintenance_notifier: HeadlessMaintenanceNotifier | None = None
+    game_login_notifier: HeadlessGameLoginNotifier | None = None
+    game_stable_notifier: HeadlessGameStableNotifier | None = None
 
 
 class HeadlessGame(Protocol):
@@ -181,6 +188,7 @@ class HeadlessService:
         state_notifications: bool = True,
         now: Callable[[], datetime] | None = None,
         spawn: TaskSpawner | None = None,
+        game_recovery: GameRecoveryStore | None = None,
     ) -> None:
         self._connection = connection
         self._notices = notices
@@ -188,6 +196,16 @@ class HeadlessService:
         self._request_interval_seconds = max(request_interval_seconds, 0.0)
         self._state_notifications = state_notifications
         self._now = now or (lambda: datetime.now(LOCAL_TZ))
+        self._recovery = (
+            GameRecoveryService(
+                game_recovery,
+                admin_notices,
+                scope=reference_digest(connection.login_server_addr),
+                now=self._now,
+            )
+            if game_recovery is not None
+            else None
+        )
         clients = list(client) if isinstance(client, Sequence) else [client]
         credentials = [
             (account.name, account.player_id, str(account.password))
@@ -360,6 +378,12 @@ class HeadlessService:
                 ),
                 request_interval_seconds=self._request_interval_seconds,
                 maintenance_notifier=self.handle_maintenance_notice,
+                game_login_notifier=(
+                    self._recovery.game_logged_in if self._recovery else None
+                ),
+                game_stable_notifier=(
+                    self._recovery.game_stable if self._recovery else None
+                ),
             )
         )
         if not game.is_logged_in:
@@ -411,7 +435,17 @@ class HeadlessService:
         except Exception:
             logger.exception("headless maintenance delivery failed")
 
+    async def observe_game_unavailable(self, event: VerifiedGameUnavailable) -> None:
+        if self._recovery is not None:
+            await self._recovery.observe_unavailable(event)
+
     async def start(self) -> None:
+        if self._recovery is not None:
+            try:
+                await self._recovery.start()
+            except Exception:
+                logger.exception("game recovery state reset failed; notices disabled")
+                self._recovery = None
         if not self.configured:
             logger.warning("无头客户端未配置米米号或密码，跳过登录")
             return

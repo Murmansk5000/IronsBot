@@ -4,6 +4,7 @@ import json
 import logging
 import random
 import time
+from datetime import UTC, datetime
 from typing import NamedTuple, overload
 
 import httpx
@@ -44,6 +45,9 @@ from ironsbot.services.operations.headless_errors import (
     DisconnectedError,
 )
 from ironsbot.services.operations.headless_maintenance import (
+    RECOVERY_STABLE,
+    HeadlessGameLoginNotifier,
+    HeadlessGameStableNotifier,
     HeadlessMaintenanceEvent,
     HeadlessMaintenanceNotifier,
 )
@@ -57,6 +61,7 @@ from ironsbot.services.seer.peak import (
 from ironsbot.services.seer.rank_models import RankEntry
 
 logger = logging.getLogger(__name__)
+_STABILITY_READS = {COMMAND_ID.GET_USER_INFO, COMMAND_ID.GET_MORE_USER_INFO}
 
 
 class Address(NamedTuple):
@@ -104,6 +109,8 @@ class SeerGame:
         request_interval_seconds: float = 0.0,
         state_notifier: HeadlessStateNotifier | None = None,
         maintenance_notifier: HeadlessMaintenanceNotifier | None = None,
+        game_login_notifier: HeadlessGameLoginNotifier | None = None,
+        game_stable_notifier: HeadlessGameStableNotifier | None = None,
         operations: HeadlessOperationTracker,
         spawn: TaskSpawner,
     ) -> None:
@@ -127,6 +134,9 @@ class SeerGame:
         self._login_server_url: str = login_server_url
         self._state_notifier = state_notifier
         self._maintenance_notifier = maintenance_notifier
+        self._game_login_notifier = game_login_notifier
+        self._game_stable_notifier = game_stable_notifier
+        self._stability_login: tuple[datetime, float] | None = None
         self._login_diagnostics = LoginDiagnostics()
         self.operations = operations
         self._spawn = spawn
@@ -174,7 +184,8 @@ class SeerGame:
                     and self._somua_read_client is not self.client
                 ):
                     raise DisconnectedError("苏摩查询排队期间连接已更换")
-                return await self.client.send_and_wait(
+                client = self.client
+                result = await client.send_and_wait(
                     command_id,
                     self.user_id,
                     *body,
@@ -182,6 +193,13 @@ class SeerGame:
                         self._request_timeout_seconds if timeout is None else timeout
                     ),
                 )
+            except (TimeoutError, ConnectionError, DisconnectedError):
+                self._stability_login = None
+                raise
+            else:
+                if command_id in _STABILITY_READS and self._impl is client:
+                    self._observe_stable_reply()
+                return result
             finally:
                 self._next_request_at = (
                     time.monotonic() + self._request_interval_seconds
@@ -214,6 +232,7 @@ class SeerGame:
                 return
 
             self._shutdown_requested = False
+            self._stability_login = None
             diagnostics = self._login_diagnostics
             diagnostics.attempt += 1
             try:
@@ -322,6 +341,48 @@ class SeerGame:
             self._impl = impl
             self._is_logged_in = True
             logger.info("成功进入游戏服务器")
+            logged_at = datetime.now(UTC)
+            if self._game_stable_notifier is not None:
+                self._stability_login = (logged_at, time.monotonic())
+            if self._game_login_notifier is not None:
+                coroutine = self._notify_game_login(logged_at)
+                try:
+                    self._spawn(coroutine, name="headless-game-login")
+                except Exception:
+                    coroutine.close()
+                    logger.exception("headless game login task scheduling failed")
+
+    async def _notify_game_login(self, confirmed_at: datetime) -> None:
+        if self._game_login_notifier is None:
+            return
+        try:
+            await self._game_login_notifier(confirmed_at)
+        except Exception:
+            logger.exception("headless game login observer failed")
+
+    def _observe_stable_reply(self) -> None:
+        state = self._stability_login
+        if state is None or not self.is_logged_in:
+            return
+        logged_at, started = state
+        if time.monotonic() - started < RECOVERY_STABLE.total_seconds():
+            return
+        self._stability_login = None
+        coroutine = self._notify_game_stable(logged_at, datetime.now(UTC))
+        try:
+            self._spawn(coroutine, name="headless-game-stable")
+        except Exception:
+            coroutine.close()
+            logger.exception("headless stability task scheduling failed")
+
+    async def _notify_game_stable(
+        self, logged_at: datetime, checked_at: datetime
+    ) -> None:
+        if self._game_stable_notifier is not None:
+            try:
+                await self._game_stable_notifier(logged_at, checked_at)
+            except Exception:
+                logger.exception("headless stable game observer failed")
 
     def _handle_maintenance_packet(
         self, _head: HeadInfo, body: SocketRecvPacketBody
