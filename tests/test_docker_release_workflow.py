@@ -111,6 +111,7 @@ def test_docker_current_feed_is_verified_before_publication() -> None:
     assert "sha256sum --check --strict" in steps[fetch]["run"]
     assert "--network none" in steps[gate]["run"]
     assert "manager.load_from_file" in steps[gate]["run"]
+    assert "SeerAPI current release is not ready" in steps[gate]["run"]
     for name in (build, publish):
         assert "IRONSBOT_PAIRED_SEERAPI" not in steps[name]["with"]["build-args"]
 

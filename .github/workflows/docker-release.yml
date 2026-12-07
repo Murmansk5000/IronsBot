@@ -185,7 +185,7 @@ jobs:
                   try:
                       manager.load_from_file("seerapi", "/verification/seerapi-data.sqlite")
                       if seerapi.render_asset_snapshot() is None:
-                          raise RuntimeError("SeerAPI v5 release is not ready")
+                          raise RuntimeError("SeerAPI current release is not ready")
                       seerapi.update_description()
                   finally:
                       manager.close()
