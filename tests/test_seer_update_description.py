@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from datetime import timedelta
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
@@ -16,11 +17,26 @@ from ironsbot.integrations.db_sync.runner import DatabaseSync
 from ironsbot.integrations.seer_data.database import SeerDatabase
 from ironsbot.integrations.seer_data.release_contract import SeerApiReleaseContractError
 from ironsbot.services.operations.data_update import DataVersion
-from tests.test_db_sync_runtime import _DownloadClient, _source
+from tests.test_db_sync_runtime import _DownloadClient, _seer_source
 from tests.test_seer_database_version import _create_release
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+class _VerifiedDownloadClient(_DownloadClient):
+    async def get(self, url: str) -> Any:
+        assert url == runner.OFFICIAL_DIGEST_URL
+
+        class Response:
+            text = (
+                sha256(_DownloadClient.content).hexdigest() + "  seerapi-data.sqlite\n"
+            )
+
+            def raise_for_status(self) -> None:
+                pass
+
+        return Response()
 
 
 @pytest.mark.parametrize("registered", [False, True])
@@ -130,8 +146,9 @@ async def test_first_sync_description_is_quiet_before_loading(
     target = tmp_path / "cache.sqlite"
     if cached:
         target.write_bytes(incoming.read_bytes())
+        runner._mark_cache(str(target), sha256(incoming.read_bytes()).hexdigest())
     monkeypatch.setattr(_DownloadClient, "content", incoming.read_bytes())
-    monkeypatch.setattr(runner.httpx, "AsyncClient", _DownloadClient)
+    monkeypatch.setattr(runner.httpx, "AsyncClient", _VerifiedDownloadClient)
     databases = DatabaseManager()
     notice = AsyncMock()
     data = SeerDatabase(databases, merge_connected_mintmarks=True)
@@ -140,15 +157,7 @@ async def test_first_sync_description_is_quiet_before_loading(
         describe_database=lambda _name: data.update_description(),
         on_updated=notice,
     )
-    sync.register("seerapi", _source(local_path=str(target)))
-    if cached:
-        from hashlib import sha256
-
-        sync.registered_syncs["seerapi"] = sync.registered_syncs["seerapi"]._replace(
-            get_fingerprint=AsyncMock(
-                return_value=sha256(incoming.read_bytes()).hexdigest()
-            )
-        )
+    sync.register("seerapi", _seer_source(local_path=str(target)))
     try:
         sync.prepare_all()
         with caplog.at_level(logging.WARNING):
@@ -189,8 +198,9 @@ async def test_loaded_update_reports_matching_versions_and_rejects_bad_release(
     engine_b.dispose()
     target = tmp_path / "persisted.sqlite"
     target.write_bytes(first.read_bytes())
+    runner._mark_cache(str(target), sha256(first.read_bytes()).hexdigest())
     monkeypatch.setattr(_DownloadClient, "content", second.read_bytes())
-    monkeypatch.setattr(runner.httpx, "AsyncClient", _DownloadClient)
+    monkeypatch.setattr(runner.httpx, "AsyncClient", _VerifiedDownloadClient)
     databases = DatabaseManager()
     data = SeerDatabase(databases, merge_connected_mintmarks=True)
     notice = AsyncMock()
@@ -199,7 +209,7 @@ async def test_loaded_update_reports_matching_versions_and_rejects_bad_release(
         describe_database=lambda _name: data.update_description(),
         on_updated=notice,
     )
-    sync.register("seerapi", _source(local_path=str(target)))
+    sync.register("seerapi", _seer_source(local_path=str(target)))
     sync.prepare_all()
     databases.load_from_file("seerapi", str(first))
     before = data.update_description()

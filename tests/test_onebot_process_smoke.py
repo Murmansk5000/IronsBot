@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import time
+from hashlib import sha256
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, cast
@@ -16,6 +17,8 @@ from websockets.datastructures import Headers
 from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
 from websockets.sync.client import ClientConnection, connect
+
+from tests.test_seer_database_version import _create_release
 
 BOT_ID = 111111111
 USER_ID = 123456789
@@ -233,6 +236,27 @@ def _assert_about_reply(action: dict[str, Any], *, self_command: bool) -> None:
         assert action["params"]["user_id"] == USER_ID
 
 
+def _prepare_trusted_database(tmp_path: Path) -> None:
+    database_path = tmp_path / "data" / "seerapi-data.sqlite"
+    database_path.parent.mkdir()
+    engine, _ = _create_release(database_path, ())
+    engine.dispose()
+    Path(str(database_path) + ".verified").write_text(
+        sha256(database_path.read_bytes()).hexdigest() + "\n", encoding="ascii"
+    )
+
+
+def _connect_with_diagnostics(
+    port: int, process: subprocess.Popen[str], output: Any, log_path: Path
+) -> ClientConnection:
+    try:
+        return _connect_when_ready(port)
+    except OneBotSocketStartupError as error:
+        output.flush()
+        message = f"Process exit={process.poll()}; startup log: {log_path}"
+        raise OneBotSocketStartupError(message) from error
+
+
 @pytest.mark.parametrize("self_command", [False, True])
 def test_full_process_handles_onebot_websocket_event(
     tmp_path: Path, *, self_command: bool
@@ -240,6 +264,7 @@ def test_full_process_handles_onebot_websocket_event(
     port = _unused_local_port()
     config_path = tmp_path / "ironsbot.toml"
     config_path.write_text(_config(port), encoding="utf-8")
+    _prepare_trusted_database(tmp_path)
     log_path = tmp_path / "process.log"
     environment = os.environ.copy()
     for key in tuple(environment):
@@ -262,7 +287,8 @@ def test_full_process_handles_onebot_websocket_event(
             text=True,
         )
         try:
-            with _connect_when_ready(port) as websocket:
+            connection = _connect_with_diagnostics(port, process, output, log_path)
+            with connection as websocket:
                 event = _private_about_event()
                 if self_command:
                     event.update(
