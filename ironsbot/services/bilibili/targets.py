@@ -17,10 +17,10 @@ from ironsbot.services.bilibili.accounts import (
     configured_account_alias_lookup,
 )
 from ironsbot.services.bilibili.live_preview import (
+    DEFAULT_LIVE_REMINDER_UIDS,
     LIVE_ALL_SUBSCRIPTION,
     LIVE_PREVIEW_CATEGORY,
     LIVE_REMINDER_PREFERENCE,
-    SEER_LIVE_UID,
     live_subscription_key,
 )
 from ironsbot.services.bilibili.preferences import (
@@ -404,7 +404,7 @@ class BiliTargetService:
         muted = self.preferences.category_muted(
             conversation, uid, LIVE_REMINDER_PREFERENCE
         )
-        return not muted if muted is not None else uid == SEER_LIVE_UID
+        return not muted if muted is not None else uid in DEFAULT_LIVE_REMINDER_UIDS
 
     def live_targets(self, uid: int) -> list[ConversationRef]:
         return list(

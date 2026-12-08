@@ -14,7 +14,12 @@ from ironsbot.core.platform import (
     IncomingMessageRef,
     Platform,
 )
-from ironsbot.services.bilibili.live_preview import LIVE_ALL_SUBSCRIPTION, SEER_LIVE_UID
+from ironsbot.services.bilibili.live_preview import (
+    LIVE_ALL_SUBSCRIPTION,
+    LIVE_REMINDER_PREFERENCE,
+    SEER_LIVE_UID,
+    SEERQIE_LIVE_UID,
+)
 from ironsbot.services.messaging.service import MessagingService
 from ironsbot.services.portable_messaging_commands import (
     build_portable_messaging_operations,
@@ -166,18 +171,23 @@ async def test_live_switch_permissions_on_public_td_entry(
         )
 
 
-def test_default_seer_and_preview_veto_are_independent(tmp_path: Path) -> None:
+@pytest.mark.parametrize("uid", [SEER_LIVE_UID, SEERQIE_LIVE_UID])
+def test_default_live_and_preview_veto_are_independent(
+    tmp_path: Path, uid: int
+) -> None:
     service, target = _service(tmp_path)
+    assert not service.live_enabled(target, uid)
+    assert not service.live_targets(uid)
     rule = service.target_rule(target)
     assert rule is not None
     service = replace(
         service,
         configured_targets=replace(
             service.configured_targets,
-            group_rules={target: replace(rule, uids=rule.uids | {SEER_LIVE_UID})},
+            group_rules={target: replace(rule, uids=rule.uids | {uid})},
         ),
     )
-    assert service.live_enabled(target, SEER_LIVE_UID)
+    assert service.live_enabled(target, uid)
     assert not service.live_enabled(target, 912345678)
     root = service.subscription_options(target)
     ordinary = next(option for option in root if "912345678" in option.key)
@@ -190,4 +200,14 @@ def test_default_seer_and_preview_veto_are_independent(tmp_path: Path) -> None:
         912345678, categories=("live_preview", "news")
     ).has_targets
     assert not service.live_enabled(target, 912345678)
-    assert service.live_enabled(target, SEER_LIVE_UID)
+    assert service.live_enabled(target, uid)
+    service.preferences.set_category_muted(
+        target, uid, LIVE_REMINDER_PREFERENCE, muted=True
+    )
+    assert not service.live_enabled(target, uid)
+    service.preferences.set_category_muted(
+        target, uid, LIVE_REMINDER_PREFERENCE, muted=False
+    )
+    service.unsubscribe_store.unsubscribe(target, LIVE_ALL_SUBSCRIPTION, "bili_push")
+    assert not service.live_enabled(target, uid)
+    assert service.live_enabled(target, uid, include_global=False)

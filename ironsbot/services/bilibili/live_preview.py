@@ -19,6 +19,8 @@ from ironsbot.services.bilibili.parser import (
 LIVE_PREVIEW_CATEGORY = "live_preview"
 LIVE_REMINDER_PREFERENCE = "__live_reminder__"
 SEER_LIVE_UID = 1310714247
+SEERQIE_LIVE_UID = 7551390
+DEFAULT_LIVE_REMINDER_UIDS = frozenset({SEER_LIVE_UID, SEERQIE_LIVE_UID})
 LIVE_ALL_SUBSCRIPTION = "bili_all:live"
 _HALF_DAY_HOURS = 12
 _DECEMBER = 12
