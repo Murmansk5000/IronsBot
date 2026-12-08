@@ -39,6 +39,8 @@ from ironsbot.services.seer.images import (
 )
 from ironsbot.services.seer.render_pipeline import render_step
 
+from .official_seer_assets import OfficialSeerAssets, official_texture
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
 
@@ -50,6 +52,8 @@ if TYPE_CHECKING:
         ImageKind,
         PublishedRenderAssetSnapshot,
     )
+
+    from .official_seer_assets import Bundle, Texture
 
 _PINNED_ASSET_PATHS: dict[ImageKind, tuple[tuple[AssetRepositoryKind, str], ...]] = {
     "abnormal": (
@@ -172,6 +176,7 @@ class HttpSeerImageSource:
         | None = None,
     ) -> None:
         self._clients = clients
+        self._official: OfficialSeerAssets | None = None
         self._asset_snapshot_getter = asset_snapshot_getter
         self._asset_blob_getter = asset_blob_getter
 
@@ -203,17 +208,70 @@ class HttpSeerImageSource:
         urls = self._urls_for(kind, key, snapshot)
         cnb_url = self._cnb_url_for(kind, key, snapshot)
         bounded = kind == "pet_body" and pet_info_portrait_fetch.get()
+        identity = snapshot.cache_identity
         fetch = partial(
-            self._fetch_urls, kind, key, snapshot, urls, cnb_url, bounded=bounded
+            self._fetch_urls,
+            kind,
+            key,
+            snapshot,
+            urls,
+            cnb_url,
+            bounded=bounded,
         )
-        return PreparedImageRequest(
-            identity=snapshot.cache_identity,
-            fetch=partial(self._fetch_pet_info_portrait, key, snapshot, fetch)
+        operation = (
+            partial(self._fetch_pet_info_portrait, key, snapshot, fetch)
             if bounded and cnb_url is not None
-            else fetch,
+            else fetch
+        )
+        if (
+            (official := official_texture(kind, key)) is not None
+            and self._asset_blob_getter is not None
+            and self._asset_blob_getter(kind, key, snapshot)
+            == official[1].blob
+        ):
+            operation = partial(self._with_official_source, operation, *official)
+        return PreparedImageRequest(
+            identity=identity,
+            fetch=operation,
             fallback=partial(placeholder_image, kind) if fallback else None,
             flight_policy="pet-info" if bounded else "",
         )
+
+    async def _with_official_source(
+        self, primary: Callable[[], Awaitable[bytes]], bundle: Bundle, texture: Texture
+    ) -> bytes:
+        async def read(
+            operation: Callable[[], Awaitable[bytes]],
+        ) -> bytes | ImageSourceError:
+            try:
+                return await operation()
+            except ImageSourceError as error:
+                return error
+
+        async def backup() -> bytes:
+            with _asset_attempt("official-unity"):
+                if self._official is None:
+                    self._official = OfficialSeerAssets(self._clients.origin)
+                return await self._official.fetch(bundle, texture)
+
+        async with asyncio.TaskGroup() as group:
+            original = group.create_task(read(primary))
+            done, _ = await asyncio.wait(
+                [original], timeout=_PET_INFO_BLOB_HEDGE_SECONDS
+            )
+            if done and isinstance(result := original.result(), bytes):
+                return result
+            official = group.create_task(read(backup))
+            try:
+                for attempt in asyncio.as_completed((original, official)):
+                    if isinstance(result := await attempt, bytes):
+                        return result
+            finally:
+                original.cancel()
+                official.cancel()
+        error = original.result()
+        assert isinstance(error, ImageSourceError)
+        raise error
 
     async def _fetch_pet_info_portrait(
         self,

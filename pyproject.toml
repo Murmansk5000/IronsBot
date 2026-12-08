@@ -18,6 +18,7 @@ dependencies = [
     "jinja2>=3.1.6",
     "loguru>=0.7.3,<0.8.0",
     "pillow>=13.0.0",
+    "UnityPy==1.24.2",
     "hishel[httpx]>=1.2.1",
     "apscheduler>=3.11.2,<4.0.0",
     "python-dotenv>=1.2.2",

@@ -10,7 +10,10 @@ import httpx
 import pytest
 
 from ironsbot.app.lifecycle import TaskOwner
-from ironsbot.integrations.http import seer_images
+from ironsbot.integrations.http import (
+    official_seer_assets,
+    seer_images,
+)
 from ironsbot.integrations.http.clients import HttpClients
 from ironsbot.integrations.http.seer_images import HttpSeerImageSource
 from ironsbot.integrations.seer_data.pet_image_assets import load_pet_image_assets
@@ -54,6 +57,42 @@ def _git_blob(data: bytes) -> str:
     return hashlib.sha1(
         f"blob {len(data)}\0".encode() + data, usedforsecurity=False
     ).hexdigest()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("matches", [True, False])
+async def test_official_route_requires_current_release_blob(
+    *, matches: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    candidate = official_seer_assets.official_texture("pet_body", "1400224")
+    assert candidate is not None
+    _, texture = candidate
+    calls = []
+
+    async def get_official(
+        _self: official_seer_assets.OfficialSeerAssets,
+        actual_bundle: official_seer_assets.Bundle,
+        actual_texture: official_seer_assets.Texture,
+    ) -> bytes:
+        calls.append((actual_bundle, actual_texture))
+        return PNG_DATA
+
+    monkeypatch.setattr(official_seer_assets.OfficialSeerAssets, "fetch", get_official)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(404))
+    ) as client:
+        source = HttpSeerImageSource(
+            HttpClients(cache=client, origin=client),
+            asset_snapshot_getter=_asset_snapshot,
+            asset_blob_getter=lambda *_: texture.blob if matches else "0" * 40,
+        )
+        if matches:
+            assert await source.fetch("pet_body", "1400224", fallback=False) == PNG_DATA
+            assert calls == [candidate]
+        else:
+            with pytest.raises(ImageSourceError):
+                await source.fetch("pet_body", "1400224", fallback=False)
+            assert not calls
 
 
 class _ConcurrentDetectingClient(httpx.AsyncClient):
