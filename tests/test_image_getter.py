@@ -21,7 +21,10 @@ from ironsbot.integrations.storage.seer_assets import (
     SeerAssetStore,
     SeerAssetStoreLimits,
 )
-from ironsbot.services.seer.asset_diagnostics import pet_info_portrait_fetch
+from ironsbot.services.seer.asset_diagnostics import (
+    asset_source,
+    pet_info_portrait_fetch,
+)
 from ironsbot.services.seer.images import (
     ImageKind,
     ImageSourceError,
@@ -87,7 +90,15 @@ async def test_official_route_requires_current_release_blob(
             asset_blob_getter=lambda *_: texture.blob if matches else "0" * 40,
         )
         if matches:
-            assert await source.fetch("pet_body", "1400224", fallback=False) == PNG_DATA
+            token = asset_source.set("unknown")
+            try:
+                assert (
+                    await source.fetch("pet_body", "1400224", fallback=False)
+                    == PNG_DATA
+                )
+                assert asset_source.get() == "official-unity"
+            finally:
+                asset_source.reset(token)
             assert calls == [candidate]
         else:
             with pytest.raises(ImageSourceError):
@@ -420,9 +431,9 @@ async def test_blob_ranges_are_assembled_and_checked(
         )
         if corrupt_range:
             with pytest.raises(ImageSourceError):
-                await source._fetch_published_blob("4444", digest)
+                await source._fetch_published_blob(digest)
         else:
-            assert await source._fetch_published_blob("4444", digest) == published
+            assert await source._fetch_published_blob(digest) == published
     assert seen[0] == (0, 0)
     assert len(seen) == 1 + seer_images._PET_INFO_BLOB_MAX_PARTS
     assert sorted(seen)[-1][1] == len(published) - 1

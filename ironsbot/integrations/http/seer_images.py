@@ -9,7 +9,7 @@ import re
 from contextlib import contextmanager
 from functools import partial
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 from urllib.parse import urlsplit
 
 from httpx import (
@@ -24,10 +24,10 @@ from httpx import (
 
 from ironsbot.services.seer.asset_diagnostics import (
     AssetAttempt,
+    asset_source,
     asset_stage,
     current_asset_progress,
     pet_info_portrait_fetch,
-    safe_asset_identity,
 )
 from ironsbot.services.seer.images import (
     ImageSourceError,
@@ -99,6 +99,7 @@ _PINNED_ASSET_ROOTS = (
     "https://raw.githubusercontent.com/{repository}/{revision}/",
     "https://cdn.jsdelivr.net/gh/{repository}@{revision}/",
 )
+_T = TypeVar("_T")
 _MISSING_IMAGE_STATUSES = frozenset({404, 410})
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _LFS_POINTER = re.compile(
@@ -255,21 +256,26 @@ class HttpSeerImageSource:
                 return await self._official.fetch(bundle, texture)
 
         async with asyncio.TaskGroup() as group:
-            original = group.create_task(read(primary))
+            original = group.create_task(_capture_asset_source(read(primary)))
             done, _ = await asyncio.wait(
                 [original], timeout=_PET_INFO_BLOB_HEDGE_SECONDS
             )
-            if done and isinstance(result := original.result(), bytes):
-                return result
-            official = group.create_task(read(backup))
+            if done:
+                result, route = original.result()
+                if isinstance(result, bytes):
+                    asset_source.set(route)
+                    return result
+            official = group.create_task(_capture_asset_source(read(backup)))
             try:
                 for attempt in asyncio.as_completed((original, official)):
-                    if isinstance(result := await attempt, bytes):
+                    result, route = await attempt
+                    if isinstance(result, bytes):
+                        asset_source.set(route)
                         return result
             finally:
                 original.cancel()
                 official.cancel()
-        error = original.result()
+        error, _ = original.result()
         assert isinstance(error, ImageSourceError)
         raise error
 
@@ -293,21 +299,32 @@ class HttpSeerImageSource:
                 return None
 
         async with asyncio.TaskGroup() as group:
-            primary = group.create_task(read(fetch))
+            primary = group.create_task(_capture_asset_source(read(fetch)))
             done, _ = await asyncio.wait(
                 [primary], timeout=_PET_INFO_BLOB_HEDGE_SECONDS
             )
-            if done and (result := primary.result()) is not None:
-                return result
+            if done:
+                result, route = primary.result()
+                if result is not None:
+                    asset_source.set(route)
+                    return result
             backup = group.create_task(
-                read(partial(self._fetch_published_blob, key, digest))
+                _capture_asset_source(read(partial(self._fetch_published_blob, digest)))
             )
             cdn = group.create_task(
-                read(partial(self._fetch_verified_portrait_cdn, key, snapshot, digest))
+                _capture_asset_source(
+                    read(
+                        partial(
+                            self._fetch_verified_portrait_cdn, key, snapshot, digest
+                        )
+                    )
+                )
             )
             try:
                 for attempt in asyncio.as_completed((primary, backup, cdn)):
-                    if (result := await attempt) is not None:
+                    result, route = await attempt
+                    if result is not None:
+                        asset_source.set(route)
                         return result
             finally:
                 primary.cancel()
@@ -336,10 +353,9 @@ class HttpSeerImageSource:
                 _verify_published_png(image, digest)
         except (HTTPStatusError, RequestError, TimeoutError) as error:
             raise _image_source_error(error) from None
-        _log_portrait_fallback("pet_body", key, "jsdelivr-fastly")
         return image
 
-    async def _fetch_published_blob(self, key: str, digest: str) -> bytes:
+    async def _fetch_published_blob(self, digest: str) -> bytes:
         url = f"https://api.github.com/repos/{_AUDITED_PRIMARY_REPOSITORY}/git/blobs/{digest}"
         try:
             with _asset_attempt("github-blob"):
@@ -351,7 +367,6 @@ class HttpSeerImageSource:
                 _verify_published_png(image, digest)
         except (HTTPStatusError, RequestError, TimeoutError) as error:
             raise _image_source_error(error) from None
-        _log_portrait_fallback("pet_body", key, "github-blob")
         return image
 
     async def _read_published_blob(
@@ -457,7 +472,7 @@ class HttpSeerImageSource:
         last_error: ImageSourceError | None = None
         non_missing_error: ImageSourceError | None = None
         timeout = _PET_INFO_SOURCE_TIMEOUT_SECONDS if bounded else None
-        for index, url in enumerate(urls):
+        for url in urls:
             try:
                 with _asset_attempt(
                     "github-raw"
@@ -487,8 +502,6 @@ class HttpSeerImageSource:
                 ):
                     non_missing_error = last_error
             else:
-                if bounded and index:
-                    _log_portrait_fallback(kind, key, "jsdelivr")
                 return data
         if (
             non_missing_error is not None
@@ -513,8 +526,6 @@ class HttpSeerImageSource:
                     type(error).__name__,
                 )
             else:
-                if bounded:
-                    _log_portrait_fallback(kind, key, "cnb")
                 return data
         error = (
             non_missing_error
@@ -631,14 +642,12 @@ class HttpSeerImageSource:
         return response.content
 
 
-def _log_portrait_fallback(kind: ImageKind, key: str, source: str) -> None:
-    progress = current_asset_progress()
-    _LOGGER.info(
-        "Pet info portrait recovered: kind=%s key=%s source=%s progress=%s",
-        *safe_asset_identity(kind, key),
-        source,
-        progress.describe(monotonic()) if progress is not None else "unavailable",
-    )
+async def _capture_asset_source(operation: Awaitable[_T]) -> tuple[_T, str]:
+    token = asset_source.set("unknown")
+    try:
+        return await operation, asset_source.get()
+    finally:
+        asset_source.reset(token)
 
 
 def _image_source_error(
@@ -671,6 +680,7 @@ def _asset_attempt(source: str) -> Iterator[None]:
     progress = current_asset_progress()
     if progress is None:
         yield
+        asset_source.set(source)
         return
     progress.enter("上游请求")
     attempt = AssetAttempt(source)
@@ -682,6 +692,7 @@ def _asset_attempt(source: str) -> Iterator[None]:
         raise
     else:
         attempt.outcome = "成功"
+        asset_source.set(source)
     finally:
         attempt.elapsed = monotonic() - attempt.started
 

@@ -12,11 +12,13 @@ from ironsbot.integrations.storage.seer_assets import (
     SeerAssetStore,
     SeerAssetStoreLimits,
 )
+from ironsbot.services.seer.asset_diagnostics import asset_source
 from ironsbot.services.seer.images import (
     ImageSourceError,
     ImageSourceStatusError,
     PreparedImageRequest,
 )
+from ironsbot.services.seer.render_pipeline import RenderExecution, current_render
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -88,6 +90,7 @@ class FakeImageSource:
             await self.release.wait()
         if self.error is not None:
             raise self.error
+        asset_source.set("github-raw")
         return self.result
 
     def prepare(
@@ -113,6 +116,33 @@ def _store(
         ),
         spawn=TaskOwner().create,
     )
+
+
+@pytest.mark.asyncio
+async def test_success_logs_original_route_then_cache_hits_without_raw_keys(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger="ironsbot.integrations.storage.seer_assets")
+    source = FakeImageSource()
+    key = "https://host.test/signed?secret=unexpected"
+    store = _store(source, tmp_path)
+    execution = RenderExecution()
+    token = current_render.set(execution)
+    try:
+        assert await store.fetch("pet_body", key) == b"asset"
+        assert await store.fetch("pet_body", key) == b"asset"
+        assert await _store(source, tmp_path).fetch("pet_body", key) == b"asset"
+    finally:
+        current_render.reset(token)
+    messages = [record.message for record in caplog.records]
+    assert len(messages) == 3  # noqa: PLR2004
+    for message, route in zip(
+        messages, ("github-raw", "memory-cache", "disk-cache"), strict=True
+    ):
+        assert f"render={execution.trace_id} kind=pet_body key=ref-" in message
+        assert f"source={route}" in message
+        assert "unexpected" not in message
+    assert source.calls == 1
 
 
 @pytest.mark.asyncio

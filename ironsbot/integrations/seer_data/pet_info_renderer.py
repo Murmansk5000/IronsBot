@@ -22,7 +22,7 @@ from ironsbot.services.seer.render_paths import (
     PET_INFO_IMAGES_PATH,
     SHARED_TEMPLATE_PATH,
 )
-from ironsbot.services.seer.render_pipeline import mark_render_degraded
+from ironsbot.services.seer.render_pipeline import current_render, mark_render_degraded
 from ironsbot.services.seer.rendering.cache_key import render_request_cache_key
 from ironsbot.services.seer.rendering.pet_info_presentation import present_pet_info
 from ironsbot.services.seer.rendering.pet_info_renderer import render_pet_info_document
@@ -79,8 +79,16 @@ async def render_published_pet_info(  # noqa: PLR0913 - explicit integration por
     """Render one pet after completely detaching its data from SQLite."""
     request_key = render_request_cache_key(_PET_INFO_CACHE_CATEGORY, pet_id)
     cache_entry = cache.entry(_PET_INFO_CACHE_CATEGORY, request_key)
+    execution = current_render.get()
+    trace = execution.trace_id if execution is not None else "-"
     if cached := cache_entry.get():
+        logger.info(
+            "Pet info image ready: pet_id=%s render=%s source=render-cache",
+            pet_id,
+            trace,
+        )
         return cached
+    logger.info("Pet info image preparation: pet_id=%s render=%s", pet_id, trace)
     with data.query(
         lambda session: load_pet_info_snapshot(session, pet_id)
     ) as snapshot:

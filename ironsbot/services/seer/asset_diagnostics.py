@@ -47,6 +47,7 @@ class AssetAttempt:
 @dataclass(slots=True)
 class AssetProgress:
     digest: str = "未确定"
+    source: str = "unknown"
     stage: str = "未确定"
     stage_started: float = field(default_factory=monotonic)
     stages: list[str] = field(default_factory=list)
@@ -89,6 +90,7 @@ class AssetWait:
 
 
 asset_wait: ContextVar[AssetWait | None] = ContextVar("asset_wait", default=None)
+asset_source: ContextVar[str] = ContextVar("asset_source", default="unknown")
 pet_info_portrait_fetch: ContextVar[bool] = ContextVar(
     "pet_info_portrait_fetch", default=False
 )

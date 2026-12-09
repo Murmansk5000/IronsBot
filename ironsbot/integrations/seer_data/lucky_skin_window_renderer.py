@@ -20,7 +20,7 @@ from ironsbot.services.seer.images import (
     to_data_uri,
 )
 from ironsbot.services.seer.render_assets import RenderAssetSession
-from ironsbot.services.seer.render_pipeline import mark_render_degraded
+from ironsbot.services.seer.render_pipeline import current_render, mark_render_degraded
 from ironsbot.services.seer.rendering.cache_key import render_request_cache_key
 from ironsbot.services.seer.rendering.lucky_skin_window import (
     present_lucky_skin_window,
@@ -57,6 +57,11 @@ async def render_lucky_skin_window(  # noqa: PLR0913 - composition dependencies
     )
     cache_entry = cache.entry(_CACHE_CATEGORY, content_key)
     if cached := cache_entry.get():
+        execution = current_render.get()
+        logger.info(
+            "Lucky window image ready: render=%s source=render-cache",
+            execution.trace_id if execution is not None else "-",
+        )
         return cached
 
     with data.query(
