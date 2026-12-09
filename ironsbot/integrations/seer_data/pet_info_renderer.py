@@ -155,9 +155,12 @@ async def _load_assets(
             _load_render_asset(images, kind, key, prepare_body=prepare_body),
         )
 
+    async def body() -> _LoadedRenderAsset:
+        return await required("pet_body", str(snapshot.pet.resource_id))
+
     requested = await asyncio.gather(
         required("pet_head", str(snapshot.pet.resource_id)),
-        required("pet_body", str(snapshot.pet.resource_id)),
+        body(),
         *(required("element_type", str(type_id)) for type_id in type_ids),
         required("element_type", "prop"),
         *(required("mintmark", str(mintmark_id)) for mintmark_id in mintmark_ids),

@@ -8,6 +8,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
+from ironsbot.app.lifecycle import TaskOwner
 from ironsbot.integrations.http import official_seer_assets as assets
 from ironsbot.services.seer.images import ImageSourceError
 
@@ -42,7 +43,7 @@ async def test_bundle_shared_across_keys_and_waiter_cancellation(
         return httpx.Response(200, content=content)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        source = assets.OfficialSeerAssets(client)
+        source = assets.OfficialSeerAssets(client, spawn=TaskOwner().create)
         abandoned = asyncio.create_task(source.fetch(bundle, first))
         await started.wait()
         abandoned.cancel()
@@ -72,4 +73,6 @@ async def test_invalid_bundle_never_reaches_decoder(
         transport=httpx.MockTransport(lambda _: httpx.Response(200, content=body))
     ) as client:
         with pytest.raises(ImageSourceError):
-            await assets.OfficialSeerAssets(client).fetch(bundle, texture)
+            await assets.OfficialSeerAssets(client, spawn=TaskOwner().create).fetch(
+                bundle, texture
+            )

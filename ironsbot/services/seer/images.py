@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from io import BytesIO
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from PIL import Image, ImageDraw
@@ -62,6 +64,11 @@ _PLACEHOLDER_SIZES: dict[ImageKind, int] = {
 
 _ASSET_REPOSITORY_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ASSET_REVISION_PATTERN = re.compile(r"^[0-9a-f]{40}$")
+_FALLBACK_URL_PATTERN = re.compile(
+    r"(?:https://cnb\.cool/SeerAPI/seer-unity-assets/-/git/raw/"
+    r"[0-9a-f]{40}/newseer/assets/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.png"
+    r"|https://seerh5\.61\.com/resource/assets/fightResource/pet/[0-9]+\.png)"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +84,9 @@ class PublishedRenderAssetSnapshot:
     repositories: Mapping[str, PublishedAssetRepository]
     manifest_revision: str
     scopes: frozenset[str]
+    fallback_urls: Mapping[str, Mapping[str, tuple[str, ...]]] = field(
+        default_factory=dict
+    )
 
     @property
     def cache_identity(self) -> str:
@@ -84,7 +94,15 @@ class PublishedRenderAssetSnapshot:
             f"{kind}={source.repository}@{source.revision}"
             for kind, source in sorted(self.repositories.items())
         )
-        return f"{repositories}:{self.manifest_revision}"
+        if not self.fallback_urls:
+            return f"{repositories}:{self.manifest_revision}"
+        fallbacks = json.dumps(
+            {kind: dict(entries) for kind, entries in self.fallback_urls.items()},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        fingerprint = hashlib.sha256(fallbacks.encode()).hexdigest()
+        return f"{repositories}:{self.manifest_revision}:{fingerprint}"
 
     def repository_for(
         self, kind: AssetRepositoryKind
@@ -92,7 +110,7 @@ class PublishedRenderAssetSnapshot:
         return self.repositories.get(kind, self.repositories.get("default"))
 
 
-def parse_published_render_asset_snapshot(  # noqa: PLR0911 - strict boundary parser
+def parse_published_render_asset_snapshot(  # noqa: C901, PLR0911, PLR0912 - strict boundary parser
     metadata: Mapping[str, str],
     *,
     contract_version: str,
@@ -126,7 +144,33 @@ def parse_published_render_asset_snapshot(  # noqa: PLR0911 - strict boundary pa
         repositories[kind] = PublishedAssetRepository(repository, revision)
     if "default" not in repositories:
         return None
+    try:
+        raw_fallbacks = json.loads(metadata.get("render_asset_fallback_urls", "{}"))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(raw_fallbacks, dict):
+        return None
+    fallbacks: dict[str, Mapping[str, tuple[str, ...]]] = {}
+    for kind, entries in raw_fallbacks.items():
+        if kind not in _PLACEHOLDER_SIZES or not isinstance(entries, dict):
+            return None
+        parsed: dict[str, tuple[str, ...]] = {}
+        for key, urls in entries.items():
+            if (
+                not isinstance(key, str)
+                or not key
+                or not isinstance(urls, list)
+                or not urls
+                or any(
+                    not isinstance(url, str) or not _FALLBACK_URL_PATTERN.fullmatch(url)
+                    for url in urls
+                )
+            ):
+                return None
+            parsed[key] = tuple(urls)
+        fallbacks[kind] = MappingProxyType(parsed)
     return PublishedRenderAssetSnapshot(
+        fallback_urls=MappingProxyType(fallbacks),
         repositories=repositories,
         manifest_revision=manifest_revision,
         scopes=frozenset(),
@@ -137,12 +181,23 @@ class ImageSourceError(RuntimeError):
     pass
 
 
+class RetryableImageSourceError(ImageSourceError):
+    """An upstream request may succeed later without changing the asset."""
+
+
 class ImageSourceStatusError(ImageSourceError):
     """An image request that failed with a concrete HTTP status."""
 
     def __init__(self, status_code: int, reason: str) -> None:
         super().__init__(f"{status_code} {reason}")
         self.status_code = status_code
+
+
+def is_retryable_image_error(error: ImageSourceError) -> bool:
+    return isinstance(error, RetryableImageSourceError) or (
+        isinstance(error, ImageSourceStatusError)
+        and error.status_code in {408, 429, 500, 502, 503, 504}
+    )
 
 
 class MissingImageRepositoryError(ImageSourceError):

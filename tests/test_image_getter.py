@@ -88,6 +88,9 @@ async def test_official_route_requires_current_release_blob(
             HttpClients(cache=client, origin=client),
             asset_snapshot_getter=_asset_snapshot,
             asset_blob_getter=lambda *_: texture.blob if matches else "0" * 40,
+            official_assets=official_seer_assets.OfficialSeerAssets(
+                client, spawn=TaskOwner().create
+            ),
         )
         if matches:
             token = asset_source.set("unknown")
@@ -459,6 +462,45 @@ async def test_pet_info_fast_primary_does_not_use_blob_api() -> None:
         finally:
             pet_info_portrait_fetch.reset(token)
     assert hosts == ["raw.githubusercontent.com"]
+
+
+@pytest.mark.asyncio
+async def test_cnb_requires_exact_published_bytes() -> None:
+    from io import BytesIO
+
+    from PIL import Image
+
+    pngs = []
+    color = (15, 123, 243, 255)
+    for compression in (0, 9):
+        with Image.new("RGBA", (4, 4), color) as image, BytesIO() as output:
+            image.save(output, "PNG", compress_level=compression)
+            pngs.append(output.getvalue())
+    published, reencoded = pngs
+    digest = _git_blob(published)
+    assert _git_blob(reencoded) != digest
+    url = "https://cnb.cool/test.png"
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(HTTP_OK, content=published)
+        )
+    ) as client:
+        source = HttpSeerImageSource(
+            HttpClients(cache=client, origin=client),
+            asset_snapshot_getter=_asset_snapshot,
+        )
+        assert await source._fetch_cnb("pet_body", url, digest) == published
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(HTTP_OK, content=reencoded)
+        )
+    ) as client:
+        source = HttpSeerImageSource(
+            HttpClients(cache=client, origin=client),
+            asset_snapshot_getter=_asset_snapshot,
+        )
+        with pytest.raises(ImageSourceError):
+            await source._fetch_cnb("pet_body", url, digest)
 
 
 @pytest.mark.asyncio

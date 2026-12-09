@@ -14,6 +14,7 @@ from ironsbot.integrations.htmlkit import (
     render_html_template,
 )
 from ironsbot.integrations.htmlkit_resources import HtmlkitResources
+from ironsbot.integrations.http.official_seer_assets import OfficialSeerAssets
 from ironsbot.integrations.http.seer_images import HttpSeerImageSource
 from ironsbot.integrations.litehtml import SOURCE_PATH as LITEHTML_SOURCE_PATH
 from ironsbot.integrations.project_metadata import current_project_url
@@ -53,7 +54,11 @@ if TYPE_CHECKING:
     from ironsbot.integrations.seer_data.database import SeerDatabase, SeerReadSnapshot
     from ironsbot.integrations.storage.seer_assets import SeerAssetStore
     from ironsbot.runtime.cache_paths import CachePaths
-    from ironsbot.services.seer.images import ImageFailureReporter, SeerImageSource
+    from ironsbot.services.seer.images import (
+        ImageFailureReporter,
+        PublishedRenderAssetSnapshot,
+        SeerImageSource,
+    )
     from ironsbot.services.seer.render_cache import RenderCache
 
 
@@ -107,19 +112,26 @@ class SeerRenderSessions:
     spawn: TaskSpawner
     coordinator: RenderCoordinator
     image_failure_reporter: ImageFailureReporter | None = None
+    official_assets: OfficialSeerAssets | None = None
 
     @contextmanager
     def open(self) -> Iterator[SeerRenderInputs]:
         with self.database.read_snapshot() as snapshot:
             publication = snapshot.publication
+
+            def snapshot_assets() -> PublishedRenderAssetSnapshot | None:
+                return publication.assets
+
+            raw = self.assets.bind(
+                HttpSeerImageSource(
+                    self.clients,
+                    asset_snapshot_getter=snapshot_assets,
+                    asset_blob_getter=self.database.render_asset_blob,
+                    official_assets=self.official_assets,
+                )
+            )
             assets = RenderAssetSession(
-                self.assets.bind(
-                    HttpSeerImageSource(
-                        self.clients,
-                        asset_snapshot_getter=lambda: publication.assets,
-                        asset_blob_getter=self.database.render_asset_blob,
-                    )
-                ),
+                raw,
                 self.cache.bind(
                     self.versions.for_version(publication.version),
                     publication.category_available,
@@ -153,11 +165,13 @@ def build_seer_rendering_components(
     spawn: TaskSpawner,
 ) -> tuple[SeerImageSource, RenderCoordinator, SeerRenderSessions]:
     """Build the single image source, rendered-image cache, and native gate."""
+    official = OfficialSeerAssets(http_clients.origin, spawn=spawn)
     images = build_seer_asset_store(
         HttpSeerImageSource(
             http_clients,
             asset_snapshot_getter=seer_database.render_asset_snapshot,
             asset_blob_getter=seer_database.render_asset_blob,
+            official_assets=official,
         ),
         cache_paths.assets_dir(),
         render_config,
@@ -171,6 +185,7 @@ def build_seer_rendering_components(
         category_available=seer_database.render_category_available,
         scope=current_project_url(),
     )
+
     resources = HtmlkitResources(http_clients)
     coordinator = RenderCoordinator(
         partial(
@@ -184,6 +199,13 @@ def build_seer_rendering_components(
         images,
         coordinator,
         SeerRenderSessions(
-            seer_database, http_clients, images, cache, versions, spawn, coordinator
+            seer_database,
+            http_clients,
+            images,
+            cache,
+            versions,
+            spawn,
+            coordinator,
+            official_assets=official,
         ),
     )

@@ -6,34 +6,26 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import warnings
 from collections import OrderedDict
 from dataclasses import dataclass
 from io import BytesIO
+from threading import Lock
 from typing import TYPE_CHECKING
 
-import UnityPy
 from httpx import HTTPError
-from UnityPy.classes import Texture2D
 
 from ironsbot.services.seer.asset_diagnostics import asset_stage
 from ironsbot.services.seer.images import ImageSourceError
 
-PUBLISHED_PORTRAIT_PIXELS = {
-        "43e579e876d844bdb77e602b9124d15f6b9e118b": (
-            (1444, 1356),
-            "468e56eeaa46ef2f3410da505862dc55388c3f7156d146693150d0cd5cc51d80",
-        ),
-        "6db865117d3ee57cc10b2cb156b1d02a7e133e56": (
-            (1548, 1284),
-            "4307e76377bb976f852eb17931ccebc7858f42069c6887bec27b85ad57da76b6",
-        ),
-    }
-
 if TYPE_CHECKING:
     from httpx import AsyncClient
 
+    from ironsbot.core.tasks import TaskSpawner
+
 _ROOT = "https://newseer.61.com/Assets/StandaloneWindows64/DefaultPackage/"
 _LOGGER = logging.getLogger(__name__)
+_UNITY_IMPORT_LOCK = Lock()
 _MAX_READY_BUNDLES = 4
 
 
@@ -53,11 +45,6 @@ class Texture:
 
 
 # DefaultPackage 20261120150210. No mutable manifest or CDN data can add a row.
-def _portrait(key: int, blob: str) -> Texture:
-    size, rgba = PUBLISHED_PORTRAIT_PIXELS[blob]
-    return Texture(f"pet/body/{key}", blob, size, rgba)
-
-
 _CATALOG = {
     Bundle(
         "b6c9b6671cf0cc436908ba2d913624b7",
@@ -99,12 +86,26 @@ _CATALOG = {
         "5b301c15cbfe2704b729622fa39d80f1",
         10060917,
         "e4208db844dc91b5155dc8d313233c49ed0389f8e5e7de536a64e4b8c1934591",
-    ): (_portrait(4800, "6db865117d3ee57cc10b2cb156b1d02a7e133e56"),),
+    ): (
+        Texture(
+            "pet/body/4800",
+            "6db865117d3ee57cc10b2cb156b1d02a7e133e56",
+            (1548, 1284),
+            "4307e76377bb976f852eb17931ccebc7858f42069c6887bec27b85ad57da76b6",
+        ),
+    ),
     Bundle(
         "4e75aaed29d946d4dac971ec0f31f37c",
         23903190,
         "987ce6e604ebdd85ecec2f230de0fb57ae969ac323551f2075b425a0347560e0",
-    ): (_portrait(4444, "43e579e876d844bdb77e602b9124d15f6b9e118b"),),
+    ): (
+        Texture(
+            "pet/body/4444",
+            "43e579e876d844bdb77e602b9124d15f6b9e118b",
+            (1444, 1356),
+            "468e56eeaa46ef2f3410da505862dc55388c3f7156d146693150d0cd5cc51d80",
+        ),
+    ),
     Bundle(
         "6f395d2e24ff059c9923ff3f156195e7",
         5186626,
@@ -157,6 +158,17 @@ def official_texture(kind: str, key: str) -> tuple[Bundle, Texture] | None:
 
 
 def _decode(data: bytearray, textures: tuple[Texture, ...]) -> dict[str, bytes]:
+    # UnityPy 1.24.2 imports an old stdlib resource helper on Python 3.11.
+    with _UNITY_IMPORT_LOCK, warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"open_binary is deprecated\.",
+            category=DeprecationWarning,
+            module=r"UnityPy\.helpers\.Tpk",
+        )
+        import UnityPy
+        from UnityPy.classes import Texture2D
+
     wanted = {f"assets/art/ui/assets/{item.path}.png": item for item in textures}
     result: dict[str, bytes] = {}
     for path, obj in UnityPy.load(bytes(data)).container.items():
@@ -177,8 +189,9 @@ def _decode(data: bytearray, textures: tuple[Texture, ...]) -> dict[str, bytes]:
 
 
 class OfficialSeerAssets:
-    def __init__(self, client: AsyncClient) -> None:
+    def __init__(self, client: AsyncClient, *, spawn: TaskSpawner) -> None:
         self._client = client
+        self._spawn = spawn
         self._workers = asyncio.Semaphore(2)
         self._pending: dict[Bundle, asyncio.Task[dict[str, bytes]]] = {}
         self._ready: OrderedDict[Bundle, dict[str, bytes]] = OrderedDict()
@@ -191,9 +204,7 @@ class OfficialSeerAssets:
         else:
             task = self._pending.get(bundle)
             if task is None:
-                task = asyncio.create_task(
-                    self._load(bundle), name="seer-official-bundle"
-                )
+                task = self._spawn(self._load(bundle), name="seer-official-bundle")
                 self._pending[bundle] = task
             result = await asyncio.shield(task)
         if data := result.get(texture.path):

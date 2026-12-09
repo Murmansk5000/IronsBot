@@ -325,6 +325,9 @@ class SeerDatabase:
 
         return self._publication().assets
 
+    def on_publication_loaded(self, callback: Callable[[], object]) -> None:
+        self._databases.add_load_listener(SEERAPI_DB, callback)
+
     def render_asset_blob(
         self, kind: ImageKind, key: str, snapshot: PublishedRenderAssetSnapshot
     ) -> str | None:
@@ -407,13 +410,15 @@ def _read_publication(engine: Engine) -> SeerPublication:
         rows = session.execute(
             text(
                 "SELECT key, value FROM seerapi_metadata WHERE key IN "
-                "(:revision, :contract, :scopes, :repositories)"
+                "(:revision, :contract, :scopes, :repositories, :bundle, :fallbacks)"
             ),
             {
                 "revision": "render_asset_manifest_revision",
                 "contract": "render_asset_manifest_contract_version",
                 "scopes": "render_asset_manifest_complete_scopes",
                 "repositories": "render_asset_manifest_repositories",
+                "bundle": "effect_icon_unity_package_version",
+                "fallbacks": "render_asset_fallback_urls",
             },
         ).all()
         values = {str(key): str(value) for key, value in rows}
@@ -438,9 +443,11 @@ def _read_publication(engine: Engine) -> SeerPublication:
             repositories=snapshot.repositories,
             manifest_revision=snapshot.manifest_revision,
             scopes=frozenset(raw_scopes),
+            fallback_urls=snapshot.fallback_urls,
         )
+        version = f"{metadata.generate_time.isoformat()}:{snapshot.manifest_revision}"
         return SeerPublication(
-            f"{metadata.generate_time.isoformat()}:{snapshot.manifest_revision}",
+            version,
             assets,
         )
 
