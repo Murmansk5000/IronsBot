@@ -228,10 +228,7 @@ class DatabaseSync:
 
                     if entry.require_fingerprint:
                         _require_publication_fingerprint(fingerprint)
-                    remote = VersionInfo(
-                        fingerprint=fingerprint,
-                        timestamp=await _fetch_remote_timestamp(client, entry.sync_url),
-                    )
+                    remote = VersionInfo(fingerprint=fingerprint)
                     if self._load_matching_local_cache(
                         name,
                         entry,
@@ -257,6 +254,10 @@ class DatabaseSync:
                         )
                         return True
 
+                    remote = VersionInfo(
+                        fingerprint=fingerprint,
+                        timestamp=await _fetch_remote_timestamp(client, entry.sync_url),
+                    )
                     logger.info(f"开始从 {entry.sync_url} 同步数据库 '{name}'...")
                     content = bytearray()
                     async with download_response(client, entry.sync_url) as response:

@@ -587,13 +587,6 @@ def test_sync_database_uses_matching_local_cache(
     fingerprint = hashlib.sha256(db_path.read_bytes()).hexdigest()
     loaded: list[tuple[str, str]] = []
 
-    class FakeHeadResponse:
-        def __init__(self) -> None:
-            self.headers = {"last-modified": "Mon, 22 Jun 2026 12:00:00 GMT"}
-
-        def raise_for_status(self) -> None:
-            return None
-
     class FakeFingerprintResponse:
         text = f"{fingerprint}  data.sqlite\n"
 
@@ -610,8 +603,9 @@ def test_sync_database_uses_matching_local_cache(
         async def __aexit__(self, *args: object) -> None:
             return None
 
-        async def head(self, *_args: object, **_kwargs: object) -> FakeHeadResponse:
-            return FakeHeadResponse()
+        async def head(self, *_args: object, **_kwargs: object) -> object:
+            msg = "matching fingerprint must skip metadata requests"
+            raise AssertionError(msg)
 
         async def get(
             self,
