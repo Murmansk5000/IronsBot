@@ -382,10 +382,10 @@ def test_docker_image_runs_preflight_before_application() -> None:
     assert 'extra_args="--extra $IRONSBOT_RUNTIME_EXTRA"' in dockerfile
     assert dockerfile.startswith("# syntax=docker/dockerfile:1\n")
     assert "COPY --from=requirements_stage /wheel" not in dockerfile
-    assert (
-        "RUN --mount=type=bind,from=requirements_stage,source=/wheel,target=/wheel"
-        in dockerfile
-    )
+    assert "RUN --network=none set -eu" in dockerfile
+    assert "--prefix=/runtime-install -r /wheel/requirements.txt" in dockerfile
+    assert "-exec strip --strip-debug {} +" in dockerfile
+    assert "COPY --from=requirements_stage /runtime-install/ /usr/local/" in dockerfile
     assert "rm -rf /wheel" not in dockerfile
     assert "/site-packages/pip" in dockerfile
     assert "/site-packages/setuptools" in dockerfile

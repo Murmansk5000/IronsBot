@@ -45,6 +45,20 @@ RUN set -eu; \
     sed -i "s|^\./packages/litehtml_core$|ironsbot-litehtml-core==${native_version}|" /wheel/requirements.txt; \
     grep -Fx "ironsbot-litehtml-core==${native_version}" /wheel/requirements.txt
 
+# Locked codec wheels include large ELF debug sections. Remove only those
+# sections before copying dependencies into the runtime image.
+RUN --network=none set -eu; \
+    pip install --no-deps --no-cache-dir --no-compile --no-index --find-links=/wheel \
+        --prefix=/runtime-install -r /wheel/requirements.txt; \
+    site_packages="/runtime-install/lib/python$(python -c 'import sys; print(sys.version_info.major, sys.version_info.minor, sep=".")')/site-packages"; \
+    for package in astc_encoder etcpak lz4 texture2ddecoder UnityPy; do \
+        if [ -d "$site_packages/$package" ]; then \
+            find "$site_packages/$package" -type f -name '*.so*' -exec strip --strip-debug {} +; \
+        fi; \
+    done; \
+    find "$site_packages" -maxdepth 1 -type f -name '_brotli*.so' \
+        -exec strip --strip-debug {} +
+
 RUN python - <<'PY'
 import io
 from pathlib import Path
@@ -112,10 +126,8 @@ RUN apt-get update \
 
 # The container never installs packages at runtime. Keep its application
 # dependencies, but remove Python's packaging toolchain from the final layer.
-# Mount wheels for installation; copying then deleting them retains a large layer.
-RUN --mount=type=bind,from=requirements_stage,source=/wheel,target=/wheel \
-    pip install --no-deps --no-cache-dir --no-compile --no-index --find-links=/wheel -r /wheel/requirements.txt \
-    && rm -rf /usr/local/lib/python${PYTHON_VERSION}/site-packages/pip \
+COPY --from=requirements_stage /runtime-install/ /usr/local/
+RUN rm -rf /usr/local/lib/python${PYTHON_VERSION}/site-packages/pip \
         /usr/local/lib/python${PYTHON_VERSION}/site-packages/pip-*.dist-info \
         /usr/local/lib/python${PYTHON_VERSION}/site-packages/setuptools \
         /usr/local/lib/python${PYTHON_VERSION}/site-packages/setuptools-*.dist-info \
