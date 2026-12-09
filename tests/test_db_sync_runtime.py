@@ -1,12 +1,13 @@
 import asyncio
 import hashlib
 import sqlite3
+import ssl
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
 
 import httpx
-from pytest import MonkeyPatch
+from pytest import LogCaptureFixture, MonkeyPatch
 from typing_extensions import Self
 
 from ironsbot.config.models.operations import (
@@ -310,10 +311,11 @@ def test_startup_sync_triggers_build_and_loads_failed_cache(
     ) -> tuple[bool, dict[str, bool]]:
         assert not force_remote_build
         calls.append((github_token, trigger_remote_build))
-        return True, {"unit": False}
+        return True, {"unit": False, "healthy": True}
 
-    def load_failed(_self: DatabaseSync, results: dict[str, bool]) -> None:
+    def load_failed(_self: DatabaseSync, results: dict[str, bool]) -> dict[str, bool]:
         calls.append(("load_failed", results["unit"]))
+        return {"unit": False}
 
     monkeypatch.setattr(DatabaseSync, "run_sync_all_databases", run_all)
     monkeypatch.setattr(DatabaseSync, "load_failed_cached", load_failed)
@@ -335,6 +337,59 @@ def test_startup_sync_triggers_build_and_loads_failed_cache(
     assert calls == [("token", True), ("load_failed", False)]
     assert notice is not None
     assert "unit" in notice
+    assert "未能加载本地库" in notice
+    assert "healthy" not in notice
+
+
+def test_startup_failure_reports_root_cause_and_actual_cache_outcomes(
+    monkeypatch: MonkeyPatch,
+    tmp_path: Path,
+    caplog: LogCaptureFixture,
+) -> None:
+    local = tmp_path / "seerapi.sqlite"
+    with sqlite3.connect(local) as connection:
+        connection.execute("create table sample (id integer primary key)")
+    digest = hashlib.sha256(local.read_bytes()).hexdigest()
+    db_sync_runner._mark_cache(str(local), digest)
+    databases = DatabaseManager()
+    loaded: list[tuple[str, str]] = []
+    monkeypatch.setattr(databases, "load_from_file", lambda *args: loaded.append(args))
+    sync = DatabaseSync(databases)
+    sync.register("seerapi", _seer_source(local_path=str(local)))
+    sync.register("aliases", _source(local_path=str(tmp_path / "missing.sqlite")))
+
+    async def broken_fingerprint(_client: httpx.AsyncClient) -> str:
+        request = httpx.Request("GET", db_sync_runner.OFFICIAL_DIGEST_URL)
+        error = httpx.ConnectError(CONNECT_ERROR_MESSAGE, request=request)
+        raise error from ssl.SSLEOFError()
+
+    async def unavailable_download(_client: httpx.AsyncClient, url: str) -> None:
+        request = httpx.Request("GET", url)
+        endpoint = httpx.Response(503, request=request)
+        endpoint.raise_for_status()
+
+    monkeypatch.setattr(db_sync_runner, "_fetch_remote_timestamp", unavailable_download)
+    sync.registered_syncs["seerapi"] = sync.registered_syncs["seerapi"]._replace(
+        get_fingerprint=broken_fingerprint
+    )
+    service = DataSyncService(_config(on_startup=True), sync)
+    try:
+        notice = asyncio.run(service.startup(FakeScheduler()))
+    finally:
+        databases.close()
+
+    assert notice is not None
+    title, seerapi, aliases, identifier = notice.splitlines()
+    assert title == "启动数据同步失败："
+    assert seerapi == "SeerAPI：TLS 握手中断；继续使用本地库。"
+    assert aliases == "别名库：远端返回 HTTP 503；未能加载本地库。"
+    error_id = identifier.removeprefix("错误编号：")
+    assert error_id and identifier == f"错误编号：{error_id}"
+    assert f"error_id={error_id} database=seerapi local_reused=True" in caplog.text
+    assert f"error_id={error_id} database=aliases local_reused=False" in caplog.text
+    assert digest in caplog.text
+    assert "ConnectError -> SSLEOFError" in caplog.text
+    assert loaded == [("seerapi", str(local))]
 
 
 def test_manual_sync_runs_remote_build_pipeline_before_download(

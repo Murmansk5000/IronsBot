@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Protocol
 
-from ironsbot.services.error_diagnostics import DiagnosticFormatter, ErrorDiagnostic
+from ironsbot.services.error_diagnostics import ErrorDiagnostic
 from ironsbot.services.operations.scheduler import JobRegistry
 
 if TYPE_CHECKING:
@@ -43,7 +43,10 @@ class DataSyncBackend(Protocol):
     async def check_all_databases(self) -> tuple[bool, Mapping[str, object]]: ...
     def prepare_all(self) -> None: ...
     def load_all_cached(self) -> None: ...
-    def load_failed_cached(self, results: dict[str, bool]) -> None: ...
+    def load_failed_cached(self, results: dict[str, bool]) -> dict[str, bool]: ...
+    def format_startup_failure(
+        self, fallbacks: dict[str, bool], *, error_id: str
+    ) -> str: ...
     async def run_sync_database(self, name: str) -> bool: ...
     async def run_sync_all_databases(
         self,
@@ -209,21 +212,18 @@ class DataSyncService:
             trigger_remote_build=trigger_build,
         )
         if did_run:
-            self._backend.load_failed_cached(results)
+            fallbacks = self._backend.load_failed_cached(results)
+            if fallbacks:
+                diagnostic = ErrorDiagnostic.background("启动数据同步", "sync")
+                return self._backend.format_startup_failure(
+                    fallbacks, error_id=diagnostic.error_id
+                )
         else:
             self._backend.load_all_cached()
-        message = self._backend.format_sync_result_notice(
+        return self._backend.format_sync_result_notice(
             results if did_run else {},
             title_prefix="启动数据同步",
         )
-        if any(not ok for ok in results.values()):
-            return DiagnosticFormatter().format(
-                message,
-                ErrorDiagnostic.background(
-                    "启动数据同步", "sync", task=", ".join(results)
-                ),
-            )
-        return message
 
     def _register_jobs(self, scheduler: Scheduler) -> None:
         for name, minutes, second in self._backend.schedules():

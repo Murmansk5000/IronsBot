@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any
 
 from ironsbot.core.time import TZ_CN
@@ -37,6 +38,30 @@ def format_fingerprint(value: str | None) -> str:
         return "未知"
 
     return value[:12]
+
+
+def summarize_sync_failure(detail: str) -> str:
+    code = detail.partition(": ")[2].partition(";")[0]
+    if reason := {
+        "TLS_HANDSHAKE_EOF": "TLS 握手中断",
+        "TLS_CERTIFICATE_VERIFY_FAILED": "TLS 证书校验失败",
+        "DNS_LOOKUP_FAILED": "DNS 解析失败",
+        "NETWORK_TIMEOUT": "远端请求超时",
+        "NETWORK_REQUEST_FAILED": "网络请求失败",
+        "Verified database publication fingerprint is missing": "远端未返回校验指纹",
+        "Unreadable publication fingerprint": "无法读取远端校验指纹",
+        "SeerAPI download does not match its published fingerprint": (
+            "下载文件与发布校验指纹不符"
+        ),
+    }.get(code):
+        return reason
+    if re.fullmatch(r"HTTP [1-5][0-9]{2}", detail):
+        return f"远端返回 {detail}"
+    if detail in {"文件或导入错误", "已加载到内存，但本地缓存写入失败"}:
+        return detail
+    if detail.startswith("ValueError:"):
+        return "发布数据校验或导入失败"
+    return "数据同步出错，详情见日志"
 
 
 def format_local_versions(local_versions: dict[str, Any]) -> str:

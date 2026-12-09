@@ -169,10 +169,12 @@ class DatabaseSync:
         for name in self.registered_syncs:
             self.load_cached_database(name)
 
-    def load_failed_cached(self, results: dict[str, bool]) -> None:
-        for name, ok in results.items():
-            if not ok:
-                self.load_cached_database(name)
+    def load_failed_cached(self, results: dict[str, bool]) -> dict[str, bool]:
+        return {
+            name: self.load_cached_database(name)
+            for name, ok in results.items()
+            if not ok
+        }
 
     async def sync_database(  # noqa: C901, PLR0911, PLR0912, PLR0915
         self,
@@ -210,7 +212,12 @@ class DatabaseSync:
                             fingerprint = _normalize_fingerprint(
                                 await entry.get_fingerprint(client)
                             )
-                        except Exception as error:  # noqa: BLE001
+                        except Exception as error:
+                            if entry.require_fingerprint:
+                                if isinstance(error, httpx.HTTPError):
+                                    raise
+                                message = "Unreadable publication fingerprint"
+                                raise ValueError(message) from error
                             logger.warning(
                                 "数据库 '%s' 指纹检查失败，将继续执行同步：%s",
                                 name,
@@ -491,6 +498,35 @@ class DatabaseSync:
 
     def format_sync_check_statuses(self, statuses: Mapping[str, object]) -> str:
         return sync_formatting.format_sync_check_statuses(statuses)
+
+    def format_startup_failure(
+        self, fallbacks: dict[str, bool], *, error_id: str
+    ) -> str:
+        lines = ["启动数据同步失败："]
+        for name, restored in fallbacks.items():
+            status = self.last_sync_statuses.get(name)
+            build = self.remote_build_results.get(name)
+            build_failed = build is not None and not build.ok
+            detail = status.message if status else ""
+            reason = (
+                "远程构建失败"
+                if build_failed
+                else sync_formatting.summarize_sync_failure(detail)
+            )
+            logger.warning(
+                "Startup data sync failed: error_id=%s database=%s local_reused=%s "
+                "status=%r remote_build=%r",
+                error_id,
+                name,
+                restored,
+                status,
+                build if build_failed else None,
+            )
+            state = "继续使用本地库" if restored else "未能加载本地库"
+            label = {"seerapi": "SeerAPI", "aliases": "别名库"}.get(name, name)
+            lines.append(f"{label}：{reason}；{state}。")
+        lines.append(f"错误编号：{error_id}")
+        return "\n".join(lines)
 
     def format_sync_result_notice(
         self,
