@@ -6,9 +6,7 @@ import hashlib
 import json
 import logging
 import re
-from contextlib import contextmanager
 from functools import partial
-from time import monotonic
 from typing import TYPE_CHECKING, TypeVar
 from urllib.parse import urlsplit
 
@@ -18,7 +16,6 @@ from httpx import (
     ConnectTimeout,
     HTTPStatusError,
     NetworkError,
-    ReadTimeout,
     RemoteProtocolError,
     RequestError,
     TimeoutException,
@@ -26,10 +23,8 @@ from httpx import (
 )
 
 from ironsbot.services.seer.asset_diagnostics import (
-    AssetAttempt,
     asset_source,
     asset_stage,
-    current_asset_progress,
     pet_info_portrait_fetch,
 )
 from ironsbot.services.seer.images import (
@@ -45,9 +40,10 @@ from ironsbot.services.seer.images import (
 from ironsbot.services.seer.render_pipeline import render_step
 
 from .official_seer_assets import official_texture
+from .seer_image_attempts import asset_attempt, attempt_outcome
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator
+    from collections.abc import Awaitable, Callable
 
     from httpx import Response
 
@@ -264,7 +260,7 @@ class HttpSeerImageSource:
                 return error
 
         async def backup() -> bytes:
-            with _asset_attempt("official-unity"):
+            with asset_attempt("official-unity"):
                 assert self._official is not None
                 return await self._official.fetch(bundle, texture)
 
@@ -362,7 +358,7 @@ class HttpSeerImageSource:
         pinned_repository = f"{repository.repository}@{repository.revision}"
         url = f"{_VERIFIED_CDN_ROOT}{pinned_repository}/{path}"
         try:
-            with _asset_attempt("jsdelivr-fastly"):
+            with asset_attempt("jsdelivr-fastly"):
                 async with (
                     asyncio.timeout(_PET_INFO_BLOB_TIMEOUT_SECONDS),
                     self._clients.seer_mirror_slots,
@@ -378,7 +374,7 @@ class HttpSeerImageSource:
     async def _fetch_published_blob(self, digest: str) -> bytes:
         url = f"https://api.github.com/repos/{_AUDITED_PRIMARY_REPOSITORY}/git/blobs/{digest}"
         try:
-            with _asset_attempt("github-blob"):
+            with asset_attempt("github-blob"):
                 async with (
                     asyncio.timeout(_PET_INFO_BLOB_TIMEOUT_SECONDS),
                     self._clients.seer_blob_slots,
@@ -500,7 +496,7 @@ class HttpSeerImageSource:
         )
         for url in urls:
             try:
-                with _asset_attempt(
+                with asset_attempt(
                     "github-raw"
                     if url.startswith(_PINNED_ASSET_ROOTS[0].split("{")[0])
                     else "jsdelivr"
@@ -545,7 +541,7 @@ class HttpSeerImageSource:
                     "cnb" if alternate.startswith("https://cnb.cool/") else "seerh5"
                 )
                 try:
-                    with _asset_attempt(source):
+                    with asset_attempt(source):
                         async with asyncio.timeout(timeout):
                             data = await self._get(self._clients.cache, alternate)
                         asset_stage("校验与解码")
@@ -579,7 +575,7 @@ class HttpSeerImageSource:
             and (expected_blob := self._asset_blob_getter(kind, key, snapshot))
         ):
             try:
-                with _asset_attempt("cnb"):
+                with asset_attempt("cnb"):
                     async with asyncio.timeout(timeout):
                         data = await self._fetch_cnb(
                             kind,
@@ -659,9 +655,9 @@ class HttpSeerImageSource:
             raise ImageSourceError(_CNB_INVALID_LFS_POINTER_MESSAGE)
         oid = match.group(1).decode("ascii")
         size = int(match.group(2))
-        with _asset_attempt("cnb-lfs-batch"):
+        with asset_attempt("cnb-lfs-batch"):
             download_url = await self._cnb_lfs_download_url(oid, size)
-        with _asset_attempt("cnb-lfs-download"):
+        with asset_attempt("cnb-lfs-download"):
             data = await self._get(self._clients.cache, download_url)
             asset_stage("校验与解码")
             if len(data) != size or hashlib.sha256(data).hexdigest() != oid:
@@ -747,44 +743,8 @@ def _image_source_error(
     if isinstance(
         error, (NetworkError, RemoteProtocolError, TimeoutException, TimeoutError)
     ):
-        return RetryableImageSourceError(_attempt_outcome(error))
-    return ImageSourceError(_attempt_outcome(error))
-
-
-def _attempt_outcome(error: BaseException) -> str:
-    if isinstance(error, HTTPStatusError):
-        return f"HTTP {error.response.status_code}"
-    if isinstance(error, ConnectTimeout):
-        return "连接超时"
-    if isinstance(error, ReadTimeout):
-        return "读取超时"
-    if isinstance(error, TimeoutError):
-        return "单路时限耗尽"
-    if isinstance(error, ImageSourceError):
-        return "校验失败"
-    return type(error).__name__
-
-
-@contextmanager
-def _asset_attempt(source: str) -> Iterator[None]:
-    progress = current_asset_progress()
-    if progress is None:
-        yield
-        asset_source.set(source)
-        return
-    progress.enter("上游请求")
-    attempt = AssetAttempt(source)
-    progress.attempts.append(attempt)
-    try:
-        yield
-    except BaseException as error:
-        attempt.outcome = _attempt_outcome(error)
-        raise
-    else:
-        attempt.outcome = "成功"
-        asset_source.set(source)
-    finally:
-        attempt.elapsed = monotonic() - attempt.started
+        return RetryableImageSourceError(attempt_outcome(error))
+    return ImageSourceError(attempt_outcome(error))
 
 
 def _git_blob(data: bytes) -> str:
