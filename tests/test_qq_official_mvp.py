@@ -3238,7 +3238,7 @@ async def test_portable_router_runs_pool_aliases_through_the_same_image_query(
     path = "pvpcostmode" if expected == b"master-pool" else "pvpban"
     assert result.message.parts == (
         BinaryImagePart(expected, "image/png"),
-        TextPart(f"\n\n相关查询：https://seerinfo.yuyuqaq.cn/peak/{path}"),
+        TextPart(f"相关查询：https://seerinfo.yuyuqaq.cn/peak/{path}"),
     )
 
 

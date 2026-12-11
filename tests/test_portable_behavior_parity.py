@@ -27,6 +27,11 @@ from ironsbot.core.platform import (
 from ironsbot.integrations.onebot.message_rendering import (
     render_onebot_outbound_message,
 )
+from ironsbot.integrations.qq_official.message_rendering import (
+    QQOfficialImagePayload,
+    QQOfficialTextPayload,
+    render_qq_official_outbound_message,
+)
 from ironsbot.integrations.storage.team_resources import TeamResourceSubscriptionStore
 from ironsbot.services.operations.request_feedback import acknowledged_request_scope
 from ironsbot.services.portable_messaging_commands import build_portable_text_operation
@@ -374,7 +379,10 @@ async def test_peak_companion_links(
             command, _context(platform)
         )
         assert isinstance(reply, PortableReply)
-        expected = TextPart(f"\n\n相关查询：https://seerinfo.yuyuqaq.cn/peak/{suffix}")
+        separator = "\n\n" if method == "item_rank" else ""
+        expected = TextPart(
+            f"{separator}相关查询：https://seerinfo.yuyuqaq.cn/peak/{suffix}"
+        )
         assert reply.message.parts == (
             (*base_parts, expected) if enabled else base_parts
         )
@@ -382,7 +390,16 @@ async def test_peak_companion_links(
 
         if platform is Platform.ONEBOT and enabled:
             wire = render_onebot_outbound_message(reply.message)
+            if payload.image is not None:
+                assert wire[0]["type"] == "image"
             assert wire[-1] == {"type": "text", "data": {"text": expected.text}}
+        if platform is Platform.QQ_OFFICIAL and enabled:
+            wire = render_qq_official_outbound_message(reply.message)
+            if payload.image is not None:
+                assert isinstance(wire[0], QQOfficialImagePayload)
+            final = wire[-1]
+            assert isinstance(final, QQOfficialTextPayload)
+            assert final.content == payload.text + expected.text
 
     result.return_value = PeakQueryResult(message="查询失败", failed=True)
     reply = await build(service, SeerInfoReferences(ExternalReferencesConfig()))(

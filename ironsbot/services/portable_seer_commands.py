@@ -8,7 +8,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from ironsbot.core.command_catalog import CommandContext
-from ironsbot.core.outbound import OutboundMessage, TextPart
+from ironsbot.core.outbound import BinaryImagePart, OutboundMessage, TextPart
 from ironsbot.services.portable_data_commands import build_portable_data_operation
 from ironsbot.services.portable_query_operations import build_query_operation
 from ironsbot.services.portable_query_sessions import QueryOperationSpec
@@ -296,9 +296,10 @@ async def _peak_result(
         and not result.failed
         and (url := references.url_for(reference))
     ):
+        separator = "" if isinstance(outbound.parts[-1], BinaryImagePart) else "\n\n"
         return replace(
             outbound,
-            parts=(*outbound.parts, TextPart(f"\n\n相关查询：{url}")),
+            parts=(*outbound.parts, TextPart(f"{separator}相关查询：{url}")),
         )
     return outbound
 
